@@ -25,3 +25,4 @@ record supersedes the old one and both stay.
 | [0017](0017-the-journal-and-the-gate.md) | The journal and the gate | Accepted |
 | [0018](0018-attributes-in-one-form-and-a-state-that-is-counted.md) | Attributes in one form, and a state that is counted | Accepted |
 | [0019](0019-a-change-of-state-and-the-backend.md) | A change of state, and the backend | Accepted |
+| [0020](0020-an-object-in-two-parts-and-obliterate.md) | An object in two parts, and Obliterate | Accepted |

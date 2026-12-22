@@ -113,7 +113,7 @@ impl Folder {
 clients:
   - name: lab
     certificate_sha256: {}
-    operations: [DiscoverVersions, Query, Log, Create, Destroy, GetAttributes, Activate, Revoke]
+    operations: [DiscoverVersions, Query, Log, Create, Register, Get, GetAttributes, Activate, Revoke, Destroy, Obliterate]
 catalogue:
   host: 127.0.0.1
   port: 1
@@ -401,8 +401,8 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, the two of the plugin and the three of the catalogue.
-    assert_eq!(answer.operations.len(), 9);
+    // Its own four, the two of the plugin and the six of the catalogue.
+    assert_eq!(answer.operations.len(), 12);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -528,9 +528,10 @@ const CASES: [&str; 6] = [
     "SKFF-M-1", "SKFF-M-2", "SKFF-M-3", "SKFF-M-4", "SKLC-M-1", "SKLC-M-2",
 ];
 
-#[test]
-#[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
-fn the_oasis_cases_of_a_symmetric_key_pass() {
+/// Plays the mandatory cases of each version whose names have one of
+/// `only`, against a server of the test: what the player said of each
+/// version, the catalogue to look at, and the log of the server.
+fn played(only: &[String]) -> (Vec<String>, TestCatalogue, String) {
     let variable = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
     let (player, cases) = (
         variable("KMIPKIT_OASIS_PLAYER"),
@@ -552,8 +553,8 @@ fn the_oasis_cases_of_a_symmetric_key_pass() {
         play.arg("--ca").arg(folder.path.join("clients-ca.pem"));
         play.arg("--cert").arg(&certificate).arg("--key").arg(&key);
         play.args(["--cases", &mandatory]);
-        for case in CASES {
-            play.args(["--only", &format!("{case}-{}", version.replace('.', ""))]);
+        for case in only {
+            play.args(["--only", &case.replace("{}", &version.replace('.', ""))]);
         }
         let played = play.output().unwrap();
         let report = String::from_utf8_lossy(&played.stdout);
@@ -563,6 +564,14 @@ fn the_oasis_cases_of_a_symmetric_key_pass() {
     // The server is stopped before anything is said of the cases: one left
     // running would keep the output of the test open.
     stop(server, said, &mut log);
+    (reports, catalogue, log)
+}
+
+#[test]
+#[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
+fn the_oasis_cases_of_a_symmetric_key_pass() {
+    let only: Vec<String> = CASES.iter().map(|case| format!("{case}-{{}}")).collect();
+    let (reports, catalogue, log) = played(&only);
     for report in reports {
         println!("{report}");
         let all = format!("{0} cases: {0} passed, 0 failed", CASES.len());
@@ -586,6 +595,20 @@ fn the_oasis_cases_of_a_symmetric_key_pass() {
         count("SELECT count(*) FROM journal WHERE phase <> 'done'"),
         0
     );
+}
+
+/// Not a test: the table of what the server passes today of the
+/// mandatory cases of the first stage (the Baseline Server and the
+/// symmetric keys), for whoever writes the next piece. It prints, and
+/// fails for nothing. Run it as the test above, with `--nocapture`.
+#[test]
+#[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
+fn the_oasis_cases_of_the_first_stage_are_played_and_listed() {
+    let families = ["BL-M-*", "SKLC-M-*", "SKFF-M-*", "CS-BC-M-*"];
+    let (reports, _, _) = played(&families.map(str::to_owned));
+    for report in reports {
+        println!("{report}");
+    }
 }
 
 /// What the server says when it does not start.

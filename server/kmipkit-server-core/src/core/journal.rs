@@ -87,7 +87,7 @@ impl<'a> Asked<'a> {
         }
     }
 
-    fn context(&self, deadline: Instant) -> Context<'_> {
+    pub(super) fn context(&self, deadline: Instant) -> Context<'_> {
         let mut context = Context::new(self.request, deadline);
         context.tenant = TENANT;
         context.client = Some(self.identity);
@@ -314,7 +314,12 @@ impl Core {
     // --- A request that destroys -----------------------------------------------
 
     /// Destroys the key of an object in the backend, and says so in the
-    /// catalogue: its state, and no reference.
+    /// catalogue: its state, and no reference. Or, if `erase`, removes
+    /// the object from the catalogue (*Obliterate*).
+    ///
+    /// A row that is left open is a destruction for the task, whichever
+    /// was asked: it leaves the object destroyed, and an *Obliterate* is
+    /// asked again.
     ///
     /// `allowed` looks at what the catalogue has under `id`, which may be
     /// nothing, and answers the reference of its key, or why the client is
@@ -326,6 +331,7 @@ impl Core {
         asked: &Asked<'_>,
         id: &ObjectId,
         allowed: impl Fn(Option<&Stored>) -> Result<KeyRef, Refusal>,
+        erase: bool,
     ) -> Result<(), Refusal> {
         let deadline = self.deadline();
 
@@ -348,12 +354,11 @@ impl Core {
         // 3. The catalogue says so, with the result and the end of the row.
         let line = asked.line(id, Some(outcome(None)));
         let saved = self.save(
-            |tx| note_destroyed(tx, TENANT, id, row, &line),
+            |tx| note_destroyed(tx, TENANT, id, row, &line, erase),
             |tx, ()| self.hold(tx, row),
             |tx, ()| {
-                Ok(tx
-                    .object(TENANT, id)?
-                    .is_none_or(|stored| stored.object.key.is_none()))
+                let stored = tx.object(TENANT, id)?;
+                Ok(stored.is_none_or(|stored| !erase && stored.object.key.is_none()))
             },
         );
         match saved {
@@ -635,8 +640,8 @@ impl Core {
         match gone {
             Ok(_) => {
                 let line = own_line(request, entry, "success: finished by the journal");
-                let noted =
-                    self.transact(|tx| note_destroyed(tx, &entry.tenant, id, entry.id, &line));
+                let noted = self
+                    .transact(|tx| note_destroyed(tx, &entry.tenant, id, entry.id, &line, false));
                 if let Err(error) = noted {
                     log::warn!("the journal: {}: {error}", id.0);
                 }
@@ -685,30 +690,44 @@ fn open_row(tx: &mut dyn Transaction, id: &ObjectId) -> Result<Option<JournalId>
     Ok(tx.journal_open_on(TENANT, id)?.map(|entry| entry.id))
 }
 
-/// What the catalogue says of an object whose key was destroyed: its
-/// state, and no reference. With the line of the audit trail and the end
-/// of the row, in the transaction of the caller.
+/// An object once it is destroyed (KMIP 2.1, section 6.1.15): its state,
+/// its dates, and nothing of what it was made of. Its other attributes
+/// stay: "the meta-data SHALL be retained".
+pub(super) fn destroyed_now(object: &mut Object) -> Result<(), Refusal> {
+    object.state = destroyed(object.state.known()).into();
+    object.key = None;
+    object.public = None;
+    // Sections 4.20 and 4.29: both are set by a *Destroy*.
+    let now = attributes::now();
+    for date in [Given::DestroyDate(now), Given::LastChangeDate(now)] {
+        attributes::set(&mut object.attributes, &date)?;
+    }
+    Ok(())
+}
+
+/// What the catalogue says of an object whose key was destroyed: that it
+/// is destroyed; or nothing at all, if it is to `erase` it. With the line
+/// of the audit trail and the end of the row, in the transaction of the
+/// caller.
 fn note_destroyed(
     tx: &mut dyn Transaction,
     tenant: &str,
     id: &ObjectId,
     row: JournalId,
     line: &AuditLine,
+    erase: bool,
 ) -> Result<(), StoreError> {
     // Read here, not carried from the first step: the open row keeps every
     // other change of the key away, and a change of the catalogue alone
     // must not be written over.
     let stored = tx.object(tenant, id)?.ok_or(StoreError::NotFound)?;
-    let mut object = stored.object;
-    object.state = destroyed(object.state.known()).into();
-    object.key = None;
-    // KMIP 2.1, sections 4.20 and 4.29: both are set by a *Destroy*.
-    let now = attributes::now();
-    for date in [Given::DestroyDate(now), Given::LastChangeDate(now)] {
-        attributes::set(&mut object.attributes, &date)
-            .map_err(|refused| StoreError::Invalid(refused.message))?;
+    if erase {
+        tx.delete_object(tenant, stored.version, id)?;
+    } else {
+        let mut object = stored.object;
+        destroyed_now(&mut object).map_err(|refused| StoreError::Invalid(refused.message))?;
+        tx.replace_object(tenant, stored.version, &object)?;
     }
-    tx.replace_object(tenant, stored.version, &object)?;
     tx.audit(tenant, std::slice::from_ref(line))?;
     tx.journal_close(tenant, row, JournalEnd::Done, None)
 }

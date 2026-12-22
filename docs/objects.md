@@ -1,8 +1,10 @@
 # Objects, attributes and states
 
 What the server keeps of an object, what a client may give and read, and
-what state an object is in. The reasons are in
-[decision 0018](decisions/0018-attributes-in-one-form-and-a-state-that-is-counted.md).
+what state an object is in. The reasons are in decisions
+[0018](decisions/0018-attributes-in-one-form-and-a-state-that-is-counted.md),
+[0019](decisions/0019-a-change-of-state-and-the-backend.md) and
+[0020](decisions/0020-an-object-in-two-parts-and-obliterate.md).
 Where the attributes are kept is in [`catalogue.md`](catalogue.md).
 
 Section numbers are those of the KMIP 2.1 specification unless another
@@ -14,10 +16,13 @@ attributes; where they differ, this page says so.
 | Operation | What it does | Versions |
 |---|---|---|
 | *Create* | A new symmetric key in the backend, with the attributes the client gives | 2.0, 2.1, 3.0 |
+| *Register* | An object made elsewhere: a symmetric key, a secret datum, an opaque object, a public key, a certificate | 2.0, 2.1, 3.0 |
+| *Get* | The object, with its secret if it has one and it may leave | 2.0, 2.1, 3.0 |
 | *Get Attributes* | The attributes a client names, or all of them when it names none | 2.0, 2.1, 3.0 |
 | *Activate* | A Pre-Active object becomes Active | 2.0, 2.1, 3.0 |
 | *Revoke* | The object becomes Compromised, or Deactivated: see "The state" | 2.0, 2.1, 3.0 |
 | *Destroy* | The key is gone from the backend; the object stays, Destroyed | 2.0, 2.1, 3.0 |
+| *Obliterate* | The object is gone, with its key and its attributes. Its audit trail stays | 3.0 |
 
 - In KMIP 2.x a request that names no object means the *ID Placeholder*:
   the object an earlier item of the same batch left (section 6.1).
@@ -27,6 +32,82 @@ attributes; where they differ, this page says so.
   Their order means nothing (KMIP Profiles 2.1, section 4.1.2).
 - Each of them writes its line in the audit trail, with the object, also
   when it is refused.
+
+## What an object is made of
+
+An object is kept in two parts
+([decision 0020](decisions/0020-an-object-in-two-parts-and-obliterate.md)):
+
+- **What is secret is in the backend**, given to the plugin in the one
+  format of its class: the bytes of a symmetric key, of a secret datum,
+  of an opaque object.
+- **The rest is in the catalogue**: the object as KMIP 2.1 writes it,
+  without its secret. A certificate and a public key have nothing secret,
+  and are whole in the catalogue: no call to the backend is made for
+  them.
+
+| *Register* of | Formats taken | Where it is kept |
+|---|---|---|
+| A symmetric key | *Raw*, *Transparent Symmetric Key* | The key in the backend |
+| A secret datum | *Raw*, *Opaque* | Its bytes in the backend; its *Secret Data Type* in the catalogue |
+| An opaque object | — | Its bytes in the backend; its *Opaque Data Type* in the catalogue |
+| A public key | *PKCS#1*, *X.509*, and the four *Transparent* public formats (RSA, DSA, DH, EC) | The catalogue |
+| A certificate | X.509 | The catalogue |
+| A private key, and any other object | — | Not yet: *Feature Not Supported* |
+
+- **What cannot be seen to be public is not kept as a public key.** A
+  key in *PKCS#1* or *X.509* is opened, and one that is not a public key
+  is refused: *PKCS#1* is also the format of a private key. A public key
+  in *Raw* says nothing of itself, and is refused.
+- A key that comes wrapped, and one with attributes inside its *Key
+  Value*, are answered *Feature Not Supported*.
+- A key is registered with its *Cryptographic Algorithm*, its
+  *Cryptographic Length* and its *Cryptographic Usage Mask* (section
+  6.1.43). The first two may be in the *Key Block* alone. A secret datum,
+  an opaque object and a certificate need none: the test cases of the
+  Baseline Server register them so.
+- **What a request says twice it says alike.** An attribute the object
+  itself gives (the algorithm of a *Key Block*, the *Certificate Type*)
+  may also be among the attributes of the request, with the same value.
+  With another it is answered *Invalid Attribute Value*.
+- The server converts nothing yet. *Get* gives a key in the format it was
+  registered in, which is what section 6.1.19 asks; a symmetric key also
+  as *Raw* or as *Transparent Symmetric Key*, which are the same bytes.
+
+| *Get* of | The answer |
+|---|---|
+| An object that is not there, or that the client does not see | *Object Not Found* |
+| A destroyed object | *Object Destroyed* (section 11.46) |
+| An object whose *Sensitive* is true | *Sensitive*: "sensitive keys may not be retrieved unwrapped", and this server wraps nothing yet |
+| An object whose *Extractable* is false, or a key the backend does not give | *Not Extractable* |
+| A *Key Format Type* the object is not kept in | *Key Format Type Not Supported* |
+| A *Key Wrapping Specification* | *Feature Not Supported* |
+| A *Key Wrap Type* other than *Not Wrapped* | *Key Wrap Type Not Supported* |
+| A *Key Compression Type* | *Key Compression Type Not Supported* |
+
+- *Sensitive* and *Extractable* are obeyed for every object, a public key
+  and a certificate too: the test cases BL-M-12 expect it.
+- The first *Get* that gives an object sets its *Fresh* to false, in the
+  transaction that writes the line of the audit trail (section 4.24). If
+  that is not saved, nothing is given.
+
+***Obliterate*** (KMIP 3.0, section 6.1.41) removes the object: its key
+in the backend, if it still has one, through the journal as *Destroy*
+does, and then the object and its attributes from the catalogue. After
+it, whatever names that identifier is answered *Object Not Found*.
+
+- **The audit trail stays.** It says what was done to the object and who
+  asked, the *Obliterate* too. It is of the server, not of the object.
+- **It is its own permission.** A client may ask for it only if
+  `Obliterate` is among the `operations` written for it
+  ([`configuration.md`](configuration.md)): no client has it otherwise.
+- An object in any state is removed, an Active key too: the
+  specification names no state, and has no *Wrong Key Lifecycle State*
+  among its errors. A backend with states of its own may refuse to
+  destroy a key in use, and then nothing is removed.
+- KMIP 2.0 and 2.1 do not have the operation: a message of theirs that
+  names it is answered *Invalid Message*, and *Query* does not offer it
+  to them.
 
 ## The attributes
 
@@ -39,22 +120,26 @@ refused.
 | Activation Date | 4.1 | Client | One | See "The state". Refused when the backend keeps *State* |
 | Alternative Name | 4.2 | Client | Many | |
 | Always Sensitive | 4.3 | Server | One | The first value of *Sensitive* |
+| Certificate Subject CN, O, OU, Email, C, ST, L, UID, Serial Number, Title, DC, DN Qualifier; and the same of the issuer | 4.6 | Server | Many | Read from a certificate when it is registered. A part that is not text is left out |
+| Certificate Type | 4.7 | Server | One | X.509 |
+| Certificate Length | 4.8 | Server | One | The bytes of the *Certificate Value* |
 | Comment | 4.9 | Client | One | |
 | Compromise Date | 4.10 | Server | One | When a *Revoke* compromised it |
 | Compromise Occurrence Date | 4.11 | Server | One | The one of the *Revoke*, or else the *Initial Date* |
 | Contact Information | 4.12 | Client | One | |
-| Cryptographic Algorithm | 4.13 | Client | One | Needed by *Create*. Kept as the backend says it made the key |
+| Cryptographic Algorithm | 4.13 | Client | One | Needed by *Create*. Kept as the backend says it made the key. In a *Register*, the one of the *Key Block* |
 | Cryptographic Length | 4.15 | Client | One | The same |
 | Cryptographic Parameters | 4.16 | Client | Many | Kept. No operation uses a key yet |
 | Cryptographic Usage Mask | 4.17 | Client | One | Needed by *Create*, and given to the backend |
 | Deactivation Date | 4.18 | Client | One | See "The state". Refused when the backend keeps *State* |
 | Description | 4.19 | Client | One | |
 | Destroy Date | 4.20 | Server | One | When *Destroy* succeeded |
-| Digest | 4.21 | Server | Many | The one the backend gives. A backend that gives none leaves the object without it |
+| Digest | 4.21 | Server | Many | See "The Digest" |
+| Digital Signature Algorithm | 4.22 | Server | One | How a certificate is signed. Left out if KMIP has no name for it |
 | Extractable | 4.23 | Client | One | True unless the client says no. False when the backend would not give the key |
-| Fresh | 4.24 | Client | One | True unless the client says no |
+| Fresh | 4.24 | Client | One | True unless the client says no. False once a *Get* has given the object |
 | Initial Date | 4.25 | Server | One | When the object was made |
-| Key Format Type | 4.26 | Server | One | *Raw* for a symmetric key |
+| Key Format Type | 4.26 | Server | One | *Raw* for a key the server made. The format an object was registered in; *X.509* for a certificate and *Opaque* for an opaque object |
 | Key Value Location | 4.27 | Client | Many | |
 | Last Change Date | 4.29 | Server | One | When it was made, and each time an operation changes it |
 | Link | 4.31 | Client | Many | In KMIP 3.0, one attribute for each kind of link. The object it names is not looked for |
@@ -63,7 +148,8 @@ refused.
 | NIST Key Type | 4.34 | Client | Many | |
 | Object Group | 4.35 | Client | Many | KMIP 2.0 and 2.1 only |
 | Object Type | 4.36 | Server | One | |
-| Original Creation Date | 4.38 | Server | One | The *Initial Date* of a key the server made |
+| Opaque Data Type | 4.37 | Server | One | The one of the opaque object |
+| Original Creation Date | 4.38 | Client, in *Register* | One | The *Initial Date* of a key the server made, where a client that gives one is answered *Attribute Read Only*. A registered object has it only if the client gives it |
 | Process Start Date | 4.40 | Client | One | Kept. No operation uses a key yet |
 | Protect Stop Date | 4.41 | Client | One | Kept. In KMIP 3.0 it moves the state. Refused when the backend keeps *State* |
 | Protection Level | 4.42 | Client | One | |
@@ -80,9 +166,25 @@ refused.
 Any other attribute of the specification is answered *Unsupported
 Attribute*, the rest of the Baseline Server among them: *Lease Time*,
 *Protection Storage Mask*, *Random Number Generator*, *Key Value
-Present*, the attributes of a certificate, the counters and the rotation
-attributes of KMIP 3.0. They arrive with the operations that give them a
-meaning.
+Present*, the three *X.509 Certificate* structures, the counters and the
+rotation attributes of KMIP 3.0. They arrive with the operations that
+give them a meaning.
+
+### The Digest
+
+SHA-256 of the material, in the format the attribute names (section
+4.21). Who computes it:
+
+| The object | Who | Which |
+|---|---|---|
+| Registered | The server: the material passes through it | Of a symmetric key, the one of *Raw*, which is its default format, and the one of the format it came in if that is another. Of a secret datum and of a public key, the one of the format it came in. Of an opaque object and of a certificate, the one of its bytes, with no format |
+| Made by the backend, which gives its digest | The plugin | What it gives: the software plugin, the one of *Raw* |
+| Made by the backend, which gives none | Nobody | The object has no *Digest*: "if the server has access to the Digest Value or the Key Material" |
+
+- A material that is a structure is hashed as that structure in TTLV:
+  the *Key Material* item, tag and length included.
+- A public key has no digest in the default format of its algorithm
+  unless it came in it: the server does not convert yet.
 
 | The request gives | The answer |
 |---|---|
@@ -169,8 +271,15 @@ is answered, whatever the backend does.
 
 ## What it does not do yet
 
-- No *Register* or *Get*, and no change of an attribute once the object
-  is made.
+- No change of an attribute once the object is made.
+- No private key is registered, no key pair is made, and no key is given
+  in a format it is not kept in.
+- No key is wrapped, to register it or to give it. So an object whose
+  *Sensitive* is true cannot be read by any client: it can be used, when
+  the operations that use a key arrive.
+- A certificate is not checked: its dates, its chain and its signature
+  are not looked at. Nor is a public key matched with its algorithm and
+  its length.
 - A *Name* is not checked to be unique in the server.
 - The 3.0 transitions to Deactivated by a *Usage Limit* and by the
   operation *Deactivate*.

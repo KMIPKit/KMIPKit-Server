@@ -14,10 +14,11 @@ kmipkit-server run server.yaml               # serves until SIGTERM or SIGINT
 
 What works today: the server listens, knows its clients, opens its
 catalogue and its plugin, and answers *Discover Versions*, *Query*,
-*Interop*, *Log*, *Create* of a symmetric key, *Get Attributes*,
-*Activate*, *Revoke* and *Destroy* in KMIP 2.0, 2.1 and 3.0. Any other operation is answered
-*Operation Not Supported*. [`objects.md`](objects.md) has the attributes
-and the states of an object.
+*Interop*, *Log*, *Create* of a symmetric key, *Register*, *Get*, *Get
+Attributes*, *Activate*, *Revoke* and *Destroy* in KMIP 2.0, 2.1 and 3.0,
+and *Obliterate* in KMIP 3.0. Any other operation is answered *Operation
+Not Supported*. [`objects.md`](objects.md) has what an object is made of,
+its attributes and its states.
 
 ## How it starts
 
@@ -189,6 +190,12 @@ that is not in its `operations` is answered *Permission Denied*, whether
 the server performs the operation or not, and whether KMIP has it or not:
 the answer says nothing about the server. A client with no `operations`
 gets in and may do nothing.
+
+***Obliterate* is given by name, as any other.** It removes an object for
+good, with its key and its attributes, in any state
+([`objects.md`](objects.md)): write `Obliterate` in the `operations` of
+the clients that are to remove objects, and of no other. What it removed
+stays in the audit trail.
 
 A client sees the objects it owns. One it may not see is answered as one
 that does not exist: *Object Not Found*, with the same words.

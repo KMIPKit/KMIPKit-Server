@@ -627,11 +627,16 @@ fn a_backend_without_labels_may_keep_an_orphan_and_the_journal_says_so() {
 
 // --- Destroy: each place it can be cut -----------------------------------------
 
+/// The writes of a destruction: those of a creation, after the end of the
+/// reading that says whether the object has a key in the backend (1).
+const LOOKED: std::ops::RangeInclusive<u64> = 1..=4;
+const DESTROYED: std::ops::RangeInclusive<u64> = 5..=8;
+
 #[test]
 fn destroy_when_the_intention_is_not_saved_nothing_changes() {
     let lab = Lab::new();
     let id = lab.create().unwrap();
-    for write in INTENTION {
+    for write in LOOKED {
         lab.store.fail_at(write);
         assert_eq!(lab.destroy(&id).unwrap_err(), ResultReason::GeneralFailure);
         assert_eq!(lab.objects(), [(id.clone(), State::PreActive, true)]);
@@ -647,7 +652,7 @@ fn destroy_when_the_intention_is_not_saved_nothing_changes() {
 fn destroy_when_the_commit_of_the_intention_is_cut_half_way_is_finished() {
     let lab = Lab::new();
     let id = lab.create().unwrap();
-    lab.store.lose_the_answer_at(3);
+    lab.store.lose_the_answer_at(*LOOKED.end());
     lab.store.and_go_away();
     assert_eq!(lab.destroy(&id).unwrap_err(), ResultReason::GeneralFailure);
     lab.store.away(false);
@@ -678,7 +683,7 @@ fn destroy_when_the_backend_says_no_nothing_is_left_to_do() {
 #[test]
 fn destroy_when_the_catalogue_does_not_save_it_is_finished_by_the_task() {
     let lab = Lab::new();
-    for write in RESULT {
+    for write in DESTROYED {
         let id = lab.create().unwrap();
         lab.store.fail_at(write);
         assert_eq!(lab.destroy(&id).unwrap_err(), ResultReason::GeneralFailure);
@@ -707,12 +712,12 @@ fn destroy_when_the_catalogue_does_not_save_it_is_finished_by_the_task() {
 fn destroy_when_the_commit_is_cut_half_way() {
     let lab = Lab::new();
     let id = lab.create().unwrap();
-    lab.store.lose_the_answer_at(*RESULT.end());
+    lab.store.lose_the_answer_at(*DESTROYED.end());
     lab.destroy(&id).unwrap();
     assert_eq!(lab.objects(), [(id, State::Destroyed, false)]);
 
     let id = lab.create().unwrap();
-    lab.store.lose_the_answer_at(*RESULT.end());
+    lab.store.lose_the_answer_at(*DESTROYED.end());
     lab.store.and_go_away();
     assert_eq!(lab.destroy(&id).unwrap_err(), ResultReason::GeneralFailure);
     lab.store.away(false);
@@ -933,9 +938,12 @@ fn what_the_door_answers_itself_has_its_line_too() {
 fn query_offers_what_the_backend_declares() {
     // What only the catalogue answers is offered whatever the backend.
     let of_the_catalogue = [
+        Operation::Register,
+        Operation::Get,
         Operation::GetAttributes,
         Operation::Activate,
         Operation::Revoke,
+        Operation::Obliterate,
     ];
     let offered = |lab: &Lab| {
         let offered = lab.core.list();

@@ -12,15 +12,17 @@ pub use std::time::{Duration, Instant};
 pub use kmipkit::Version;
 pub use kmipkit::protocol::Identifier;
 pub use kmipkit::protocol::attributes::Attribute;
-pub use kmipkit::protocol::attributes::RevocationReason;
+pub use kmipkit::protocol::attributes::{Name, RevocationReason};
 pub use kmipkit::protocol::message::{RequestBatchItem, RequestMessage, ResponseMessage};
+pub use kmipkit::protocol::objects::ManagedObject;
 pub use kmipkit::protocol::operations::{
     ActivateRequest, CreateRequest, CreateResponse, DestroyRequest, GetAttributesRequest,
-    GetAttributesResponse, Payload, QueryRequest, RevokeRequest,
+    GetAttributesResponse, GetRequest, GetResponse, ObliterateRequest, Payload, QueryRequest,
+    RegisterRequest, RegisterResponse, RevokeRequest,
 };
 pub use kmipkit::spec::{
-    CryptographicAlgorithm, CryptographicUsageMask, Enumeration, ObjectType, Operation,
-    QueryFunction, ResultReason, ResultStatus, RevocationReasonCode, State, Tag,
+    CryptographicAlgorithm, CryptographicUsageMask, Enumeration, KeyFormatType, ObjectType,
+    Operation, QueryFunction, ResultReason, ResultStatus, RevocationReasonCode, State, Tag,
 };
 pub use kmipkit::ttlv;
 pub use kmipkit_plugin::{
@@ -91,8 +93,21 @@ impl Lab {
     // --- What a client asks ----------------------------------------------------
 
     pub fn ask_as(&self, client: &str, request: &RequestMessage) -> ResponseMessage {
+        self.ask_changed(client, request, |_| ())
+    }
+
+    /// As [`ask_as`](Lab::ask_as), with the message changed before it is
+    /// sent: what the library would not write.
+    pub fn ask_changed(
+        &self,
+        client: &str,
+        request: &RequestMessage,
+        change: impl FnOnce(&mut ttlv::Ttlv),
+    ) -> ResponseMessage {
         let client = Client::new(client, [7; 32], "CN=a client", "CN=the authority");
-        let bytes = ttlv::encode(&request.encode().unwrap()).unwrap();
+        let mut message = request.encode().unwrap();
+        change(&mut message);
+        let bytes = ttlv::encode(&message).unwrap();
         let response = self.desk.answer(&client, &bytes);
         ResponseMessage::decode(&ttlv::decode(&response).unwrap()).unwrap()
     }
@@ -203,6 +218,51 @@ impl Lab {
         };
         let item = RequestBatchItem::new(Operation::Revoke, request.encode(version).unwrap());
         self.one("lab", version, item).map(drop)
+    }
+
+    pub fn register(
+        &self,
+        version: Version,
+        object: &ManagedObject,
+        attributes: Vec<Attribute>,
+    ) -> Answer<String> {
+        let request = RegisterRequest {
+            object_type: object.object_type().into(),
+            attributes,
+            object: object.clone(),
+            protection_storage_masks: None,
+        };
+        let item = RequestBatchItem::new(Operation::Register, request.encode(version).unwrap());
+        let fields = self.one("lab", version, item)?;
+        match RegisterResponse::decode(&fields, version)
+            .unwrap()
+            .unique_identifier
+        {
+            Identifier::Id(id) => Ok(id),
+            other => panic!("not an identifier: {other:?}"),
+        }
+    }
+
+    /// *Get*, in this format or in the one the object has.
+    pub fn get(
+        &self,
+        version: Version,
+        id: &str,
+        format: Option<KeyFormatType>,
+    ) -> Answer<ManagedObject> {
+        let fields = self.one("lab", version, get_item(version, Some(id), format))?;
+        let response = GetResponse::decode(&fields, version).unwrap();
+        assert_eq!(response.unique_identifier, Identifier::Id(id.to_owned()));
+        assert_eq!(response.object_type, response.object.object_type());
+        Ok(response.object)
+    }
+
+    /// *Obliterate*, which only KMIP 3.0 has.
+    pub fn obliterate(&self, client: &str, id: &str) -> Answer<()> {
+        let version = Version::V3_0;
+        let fields = self.one(client, version, obliterate_item(version, id))?;
+        assert!(fields.is_empty());
+        Ok(())
     }
 
     /// The key of an object in the backend, and the backend, with nothing
@@ -361,9 +421,11 @@ impl Lab {
             of_objects,
             "the keys of the backend, and of the objects"
         );
+        // An object that is destroyed has no key. One that is not may
+        // have none: the catalogue keeps a public key and a certificate.
         for (id, state, has_key) in self.objects() {
             let gone = matches!(state, State::Destroyed | State::DestroyedCompromised);
-            assert_eq!(has_key, !gone, "{id} is {state:?}");
+            assert!(!(gone && has_key), "{id} is {state:?}");
         }
     }
 }
@@ -422,6 +484,26 @@ pub fn activate_item(version: Version, id: Option<&str>) -> RequestBatchItem {
         unique_identifier: id.map(|id| Identifier::Id(id.to_owned())),
     };
     RequestBatchItem::new(Operation::Activate, request.encode(version).unwrap())
+}
+
+pub fn get_item(
+    version: Version,
+    id: Option<&str>,
+    format: Option<KeyFormatType>,
+) -> RequestBatchItem {
+    let request = GetRequest {
+        unique_identifier: id.map(|id| Identifier::Id(id.to_owned())),
+        key_format_type: format.map(Into::into),
+        ..GetRequest::default()
+    };
+    RequestBatchItem::new(Operation::Get, request.encode(version).unwrap())
+}
+
+pub fn obliterate_item(version: Version, id: &str) -> RequestBatchItem {
+    let request = ObliterateRequest {
+        unique_identifier: Identifier::Id(id.to_owned()),
+    };
+    RequestBatchItem::new(Operation::Obliterate, request.encode(version).unwrap())
 }
 
 /// Seconds since 1970-01-01 UTC, as KMIP counts a date.

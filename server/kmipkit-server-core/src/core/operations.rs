@@ -1,22 +1,26 @@
-//! *Create* of a symmetric key, *Get Attributes* and *Destroy*: what a
-//! client asks, said to the catalogue and to the journal.
+//! *Create* of a symmetric key, *Register*, *Get*, *Get Attributes*,
+//! *Destroy* and *Obliterate*: what a client asks, said to the catalogue
+//! and to the journal.
 
 use std::time::Instant;
 
 use kmipkit::Version;
 use kmipkit::protocol::attributes::Attribute as Given;
-use kmipkit::protocol::operations::{CreateRequest, DestroyRequest, GetAttributesRequest, Payload};
-use kmipkit::protocol::{Error as Unreadable, Identifier};
+use kmipkit::protocol::operations::{
+    CreateRequest, DestroyRequest, GetAttributesRequest, GetRequest, GetResponse,
+    ObliterateRequest, Payload, Raw, RegisterRequest,
+};
+use kmipkit::protocol::{Enumerated, Error as Unreadable, Identifier};
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{
-    CryptographicAlgorithm, CryptographicUsageMask, Enumeration, KeyFormatType, ObjectType,
-    ResultReason, State, Tag, UniqueIdentifier,
+    CryptographicAlgorithm, CryptographicUsageMask, Enumeration, KeyFormatType, KeyWrapType,
+    ObjectType, ResultReason, State, Tag, UniqueIdentifier,
 };
 use kmipkit::ttlv::{Ttlv, Value};
-use kmipkit_plugin::{CreateKey, Created, KeyClass, KeySpec, ObjectId};
+use kmipkit_plugin::{CreateKey, Created, ImportKey, KeyClass, KeyRef, KeySpec, ObjectId};
 
-use super::journal;
-use super::{Core, TENANT, attributes, catalogue_refusal, outcome};
+use super::{Core, TENANT, attributes, backend_refusal, catalogue_refusal, outcome};
+use super::{journal, material};
 use crate::door::{Call, seen};
 use crate::store::{Attribute, AuditLine, JournalKind, Object, StoreError, Stored};
 
@@ -28,15 +32,14 @@ pub(super) fn invalid(error: Unreadable) -> Refusal {
     refusal(ResultReason::InvalidMessage, error.to_string())
 }
 
-/// What *Create* needs of its request.
+/// What the attributes of a request say of a new object.
 struct Wanted {
-    algorithm: CryptographicAlgorithm,
-    bits: u32,
-    usage: CryptographicUsageMask,
+    /// All of them, by the rules ([`attributes::given`]).
+    given: Vec<Given>,
     extractable: bool,
     sensitive: bool,
     fresh: bool,
-    /// The other attributes the client gives, as the catalogue keeps them.
+    /// Those the catalogue keeps as the client gave them.
     rows: Vec<Attribute>,
     /// Whether one of them is a date that moves the state by itself.
     dated: bool,
@@ -52,34 +55,11 @@ macro_rules! first {
     };
 }
 
-/// Reads the attributes of a *Create*: those a symmetric key cannot be
-/// made without, and any other this server keeps
+/// Reads the attributes of a *Create* or of a *Register*
 /// ([`attributes::given`]).
 fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
     let given = attributes::given(attributes)?;
-    let missing = |name: &str| {
-        let why = format!("a symmetric key needs the attribute {name}");
-        refusal(ResultReason::InvalidField, why)
-    };
-    let algorithm = first!(given, CryptographicAlgorithm)
-        .ok_or_else(|| missing("Cryptographic Algorithm"))?
-        .known()
-        .ok_or_else(|| {
-            let why = "unknown Cryptographic Algorithm";
-            refusal(ResultReason::InvalidAttributeValue, why)
-        })?;
-    let bits = first!(given, CryptographicLength)
-        .ok_or_else(|| missing("Cryptographic Length"))
-        .and_then(|bits| {
-            let bits = u32::try_from(bits).ok().filter(|bits| *bits > 0);
-            bits.ok_or_else(|| {
-                let why = "the Cryptographic Length is not a number of bits";
-                refusal(ResultReason::InvalidAttributeValue, why)
-            })
-        })?;
-    let usage =
-        first!(given, CryptographicUsageMask).ok_or_else(|| missing("Cryptographic Usage Mask"))?;
-    // These the server writes itself, with what the backend made.
+    // These the server writes itself, with what was made or what came.
     let written = |attribute: &&Given| {
         matches!(
             attribute,
@@ -92,9 +72,6 @@ fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
     };
     let rows = given.iter().filter(|attribute| !written(attribute));
     Ok(Wanted {
-        algorithm,
-        bits,
-        usage,
         // KMIP 2.1, sections 4.23, 4.55 and 4.24: true, false and true
         // "if not provided by the client".
         extractable: first!(given, Extractable).unwrap_or(true),
@@ -107,7 +84,64 @@ fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
                 Given::ActivationDate(_) | Given::DeactivationDate(_) | Given::ProtectStopDate(_)
             )
         }),
+        given,
     })
+}
+
+fn missing(what: &str, name: &str) -> Refusal {
+    let why = format!("{what} needs the attribute {name}");
+    refusal(ResultReason::InvalidField, why)
+}
+
+/// The size of a key, of an attribute a client gave.
+fn bits(length: i32) -> Result<u32, Refusal> {
+    let bits = u32::try_from(length).ok().filter(|bits| *bits > 0);
+    bits.ok_or_else(|| {
+        let why = "the Cryptographic Length is not a number of bits";
+        refusal(ResultReason::InvalidAttributeValue, why)
+    })
+}
+
+/// The three attributes a symmetric key cannot be made without.
+fn key_wanted(
+    given: &[Given],
+) -> Result<(CryptographicAlgorithm, u32, CryptographicUsageMask), Refusal> {
+    let missing = |name| missing("a symmetric key", name);
+    let algorithm = first!(given, CryptographicAlgorithm)
+        .ok_or_else(|| missing("Cryptographic Algorithm"))?
+        .known()
+        .ok_or_else(|| {
+            let why = "unknown Cryptographic Algorithm";
+            refusal(ResultReason::InvalidAttributeValue, why)
+        })?;
+    let length =
+        first!(given, CryptographicLength).ok_or_else(|| missing("Cryptographic Length"))?;
+    let usage =
+        first!(given, CryptographicUsageMask).ok_or_else(|| missing("Cryptographic Usage Mask"))?;
+    Ok((algorithm, bits(length)?, usage))
+}
+
+/// The answer to a date that moves the state by itself, when the backend
+/// has states of its own.
+// shortcut: a backend with states of its own is told of a change when an
+// operation makes it, and nothing tells it that a date has come. It gets
+// no such date until a task of the server does that: with the first
+// plugin that keeps State.
+fn no_dates() -> Refusal {
+    let why = "the backend keeps the state of its keys, and this server does not move it by a \
+               date yet";
+    refusal(ResultReason::FeatureNotSupported, why)
+}
+
+fn no_masks() -> Refusal {
+    let why = "this server does not choose where a key is protected";
+    refusal(ResultReason::FeatureNotSupported, why)
+}
+
+/// What the client is told when the object changed between the look that
+/// chose how to do what it asks and the doing.
+fn changed() -> Refusal {
+    catalogue_refusal("the object changed meanwhile: ask again")
 }
 
 /// The object a request names: by its *Unique Identifier* or, in KMIP
@@ -180,24 +214,23 @@ impl Core {
                     return Err(refusal(ResultReason::InvalidObjectType, why));
                 }
                 if request.protection_storage_masks.is_some() {
-                    let why = "this server does not choose where a key is protected";
-                    return Err(refusal(ResultReason::FeatureNotSupported, why));
+                    return Err(no_masks());
                 }
                 let wanted = wanted(&request.attributes)?;
-                // shortcut: a backend with states of its own is told of a
-                // change when an operation makes it, and nothing tells it
-                // that a date has come. It gets no such date until a task
-                // of the server does that: with the first plugin that
-                // keeps State.
-                if wanted.dated && self.keeps_state() {
-                    let why = "the backend keeps the state of its keys, and this server does \
-                               not move it by a date yet";
-                    return Err(refusal(ResultReason::FeatureNotSupported, why));
+                let key = key_wanted(&wanted.given)?;
+                // KMIP 2.1, section 4.38: of a key the server makes, "the
+                // Original Creation Date SHALL be set by the server".
+                if first!(wanted.given, OriginalCreationDate).is_some() {
+                    let why = "the Original Creation Date of a key this server makes is its own";
+                    return Err(refusal(ResultReason::AttributeReadOnly, why));
                 }
-                Ok(wanted)
+                if wanted.dated && self.keeps_state() {
+                    return Err(no_dates());
+                }
+                Ok((wanted, key))
             });
-        let wanted = match read {
-            Ok(wanted) => wanted,
+        let (wanted, (algorithm, bits, usage)) = match read {
+            Ok(read) => read,
             Err(refused) => return self.refuse(call, refused),
         };
 
@@ -215,22 +248,19 @@ impl Core {
             Err(refused) => return self.refuse(call, refused),
         };
 
-        let spec = KeySpec::new(
-            KeyClass::Symmetric,
-            Some(wanted.algorithm.into()),
-            wanted.bits,
-        );
-        let request = CreateKey::new(id.clone(), spec, wanted.usage, wanted.extractable);
+        let spec = KeySpec::new(KeyClass::Symmetric, Some(algorithm.into()), bits);
+        let request = CreateKey::new(id.clone(), spec, usage, wanted.extractable);
         let owner = call.client.to_owned();
         let now = attributes::now();
         let object = |created: &Created| {
             // What the backend made, which is what it was asked for
             // (`checked` sees to it).
             let facts = &created.facts;
-            let algorithm = facts.spec.algorithm.unwrap_or(wanted.algorithm.into());
+            let algorithm = facts.spec.algorithm.unwrap_or(algorithm.into());
+            let length = i32::try_from(facts.spec.length_bits).unwrap_or(0);
             let mut made = vec![
                 Given::CryptographicAlgorithm(algorithm),
-                Given::CryptographicLength(i32::try_from(facts.spec.length_bits).unwrap_or(0)),
+                Given::CryptographicLength(length),
                 // KMIP 2.1, section 4.26: the default of a symmetric key.
                 Given::KeyFormatType(KeyFormatType::Raw.into()),
                 // Section 4.38: the server made it, so it is when the
@@ -260,7 +290,8 @@ impl Core {
                 key: Some(created.key.clone()),
                 class: Some(KeyClass::Symmetric),
                 format: None,
-                public: None,
+                // What a Register of the same key would keep, for Get.
+                public: material::shell_of_a_new_key(algorithm, length),
                 attributes: made.chain(wanted.rows.iter().cloned()).collect(),
             }
         };
@@ -308,15 +339,16 @@ impl Core {
     /// line of the audit trail, and nothing for the backend.
     ///
     /// `change` is given what the catalogue has under `id`, which may be
-    /// nothing, and answers the object as it is to be, or why the client
-    /// is refused. While an operation of the journal has the object, the
+    /// nothing, and answers the object as it is to be, or `None` to
+    /// remove it, or why the client is refused. While an operation of the
+    /// journal has the object, the
     /// request waits, until its deadline: that operation looked at the
     /// object when it began, and ends with what it saw.
     pub(super) fn alter(
         &self,
         call: &Call<'_>,
         id: &ObjectId,
-        change: impl Fn(Option<&Stored>) -> Result<Object, Refusal>,
+        change: impl Fn(Option<&Stored>) -> Result<Option<Object>, Refusal>,
     ) -> Result<(), Refusal> {
         let deadline = Instant::now() + self.settings.call_timeout;
         let line = |refused: Option<&Refusal>| AuditLine {
@@ -340,7 +372,10 @@ impl Core {
                 if tx.journal_open_on(TENANT, id)?.is_some() {
                     return Err(StoreError::Busy);
                 }
-                tx.replace_object(TENANT, stored.version, object)?;
+                match object {
+                    Some(object) => tx.replace_object(TENANT, stored.version, object)?,
+                    None => tx.delete_object(TENANT, stored.version, id)?,
+                }
                 tx.audit(TENANT, &[line(None)])?;
                 Ok(Ok(()))
             });
@@ -417,31 +452,424 @@ impl Core {
             Err(refused) => return self.refuse(call, refused),
         };
 
-        let (permissions, client, version) = (call.permissions, call.client, call.version);
-        let allowed = |stored: Option<&Stored>| {
-            let found = stored.map(|stored| (stored.object.owner.as_str(), &stored.object));
-            let object = seen(permissions, client, found)?;
-            // KMIP 2.1, section 6.1.15: only a key that is not in use,
-            // which the dates may have made it since the last operation.
-            match attributes::state_of(object, version, attributes::now())? {
-                Some(State::PreActive | State::Deactivated | State::Compromised) => {}
-                Some(State::Destroyed | State::DestroyedCompromised) => {
-                    let why = "the object is destroyed already";
-                    return Err(refusal(ResultReason::ObjectDestroyed, why));
-                }
-                _ => {
-                    let why = "an object in use is deactivated before it is destroyed";
-                    return Err(refusal(ResultReason::WrongKeyLifecycleState, why));
-                }
+        // What is destroyed is the key in the backend, through the
+        // journal; an object the catalogue keeps whole has none.
+        let done = match self.keyed(call, &id) {
+            Ok(true) => {
+                let allowed = |stored: Option<&Stored>| {
+                    let key = destroyable(call, stored)?.key.clone();
+                    key.ok_or_else(changed)
+                };
+                self.journal_destroy(&journal::Asked::of(call), &id, allowed, false)
             }
-            // An object the catalogue keeps whole: no operation makes one
-            // yet, and nothing of it is in the backend.
-            let why = "this server cannot destroy this kind of object yet";
-            let no_key = || refusal(ResultReason::FeatureNotSupported, why);
-            object.key.clone().ok_or_else(no_key)
+            Ok(false) => self.alter(call, &id, |stored| {
+                let mut object = destroyable(call, stored)?.clone();
+                if object.key.is_some() {
+                    return Err(changed());
+                }
+                journal::destroyed_now(&mut object)?;
+                Ok(Some(object))
+            }),
+            Err(refused) => self.answer(call, &id, Err(refused)),
         };
-        self.journal_destroy(&journal::Asked::of(call), &id, allowed)?;
+        done?;
         *call.placeholder = Some(id.0);
         Ok(payload)
+    }
+
+    /// Whether an object has a key in the backend, to choose how an
+    /// operation on it is done. One that is not there, or is not the
+    /// client's, has none: the operation finds that out itself, and
+    /// answers it with its line.
+    pub(super) fn keyed(&self, call: &Call<'_>, id: &ObjectId) -> Result<bool, Refusal> {
+        match self.look(call, id) {
+            Ok(stored) => Ok(stored.object.key.is_some()),
+            Err(refused) if refused.reason == ResultReason::ObjectNotFound => Ok(false),
+            // The catalogue failed: nothing is known of the object.
+            Err(refused) => Err(refused),
+        }
+    }
+
+    /// *Register* (KMIP 2.1, section 6.1.43): an object made elsewhere.
+    /// What is secret of it goes to the backend, through the journal as a
+    /// creation does; a certificate and a public key have nothing secret,
+    /// and are one transaction of the catalogue ([`material`]).
+    pub(super) fn register(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let read = RegisterRequest::decode(&call.item.payload, call.version)
+            .map_err(invalid)
+            .and_then(|request| self.registered(&request));
+        let registered = match read {
+            Ok(registered) => registered,
+            Err(refused) => return self.refuse(call, refused),
+        };
+        let id = match new_id() {
+            Ok(id) => id,
+            Err(refused) => return self.refuse(call, refused),
+        };
+        let payload = match identifier(&id, call.version) {
+            // Asked before anything changes (decision 0013, point 8).
+            Ok(identifier) if call.fits(std::slice::from_ref(&identifier)) => vec![identifier],
+            Ok(_) => return self.refuse(call, too_large()),
+            Err(refused) => return self.refuse(call, refused),
+        };
+
+        let Registered {
+            mut brought,
+            wanted,
+            made,
+            spec,
+        } = registered;
+        let secret = brought.secret.take().zip(spec);
+        let class = secret.as_ref().map(|(secret, _)| secret.class);
+        let owner = call.client.to_owned();
+        let now = attributes::now();
+        let object = |key: Option<KeyRef>, extractable: bool| {
+            let mut made = made.clone();
+            made.extend(attributes::born(&attributes::Born {
+                id: &id,
+                now,
+                extractable,
+                sensitive: wanted.sensitive,
+                fresh: wanted.fresh,
+            }));
+            // As in a Create: a row that cannot be written is an
+            // attribute less, not an object lost.
+            let made = made.iter().filter_map(|made| attributes::kept(made).ok());
+            Object {
+                id: id.clone(),
+                object_type: brought.object_type.into(),
+                state: State::PreActive.into(),
+                owner: owner.clone(),
+                key,
+                class,
+                format: brought.format,
+                public: Some(brought.shell.clone()),
+                attributes: made.chain(wanted.rows.iter().cloned()).collect(),
+            }
+        };
+        match secret {
+            Some((secret, (spec, usage))) => {
+                let request = ImportKey::new(id.clone(), spec, usage, wanted.extractable, secret);
+                self.journal_create(
+                    &journal::Asked::of(call),
+                    &id,
+                    JournalKind::Import,
+                    |backend, context| backend.import_key(context, &request),
+                    // A key the backend would not give is not extractable,
+                    // whatever was asked.
+                    |created: &Created| {
+                        let extractable = wanted.extractable && created.facts.extractable;
+                        object(Some(created.key.clone()), extractable)
+                    },
+                )?;
+            }
+            None => self.keep(call, &object(None, wanted.extractable))?,
+        }
+        *call.placeholder = Some(id.0);
+        Ok(payload)
+    }
+
+    /// Reads a *Register*: its object taken apart, and its attributes by
+    /// the rules.
+    fn registered(&self, request: &RegisterRequest) -> Result<Registered, Refusal> {
+        if request.protection_storage_masks.is_some() {
+            return Err(no_masks());
+        }
+        let brought = material::brought(&request.object)?;
+        let said = &brought.said;
+        // What a request says twice, in its attributes and in its object,
+        // it says alike. Then it is the object that is heard: those are
+        // attributes the server sets.
+        let mut asked = Vec::new();
+        for attribute in &request.attributes {
+            let mut same = said.iter().filter(|said| said.tag() == attribute.tag());
+            match same.next() {
+                None => asked.push(attribute.clone()),
+                Some(first) if first == attribute || same.any(|said| said == attribute) => {}
+                Some(_) => {
+                    let name = attribute.tag();
+                    let why = format!("the attribute {name} is not what the object says");
+                    return Err(refusal(ResultReason::InvalidAttributeValue, why));
+                }
+            }
+        }
+        let wanted = wanted(&asked)?;
+        let given = &wanted.given;
+        let algorithm =
+            first!(said, CryptographicAlgorithm).or(first!(given, CryptographicAlgorithm));
+        let length = first!(said, CryptographicLength).or(first!(given, CryptographicLength));
+        let usage = first!(given, CryptographicUsageMask);
+        // Section 6.1.43: a key is registered with the three; the first
+        // two may be in its Key Block.
+        let what = match brought.object_type {
+            ObjectType::SymmetricKey => Some("a symmetric key"),
+            ObjectType::PublicKey => Some("a public key"),
+            _ => None,
+        };
+        if let Some(what) = what {
+            let needs = [
+                (algorithm.is_none(), "Cryptographic Algorithm"),
+                (length.is_none(), "Cryptographic Length"),
+                (usage.is_none(), "Cryptographic Usage Mask"),
+            ];
+            if let Some((_, name)) = needs.iter().find(|(lacks, _)| *lacks) {
+                return Err(missing(what, name));
+            }
+        }
+        let mut made = said.clone();
+        if first!(said, CryptographicAlgorithm).is_none() {
+            made.extend(algorithm.map(Given::CryptographicAlgorithm));
+        }
+        if first!(said, CryptographicLength).is_none() {
+            made.extend(length.map(Given::CryptographicLength));
+        }
+        // What the plugin is asked to keep.
+        let spec = match &brought.secret {
+            None => None,
+            Some(_) if wanted.dated && self.keeps_state() => return Err(no_dates()),
+            Some(secret) => {
+                let (algorithm, size) = match secret.class {
+                    KeyClass::Symmetric => (algorithm, bits(length.unwrap_or(0))?),
+                    // A secret datum and an opaque object: any number of
+                    // whole bytes, and no algorithm.
+                    _ => {
+                        let size = u32::try_from(secret.bytes.len()).ok();
+                        let size = size.and_then(|bytes| bytes.checked_mul(8));
+                        let too_long = || {
+                            let why = "the object is longer than a backend can be told";
+                            refusal(ResultReason::InvalidField, why)
+                        };
+                        (None, size.ok_or_else(too_long)?)
+                    }
+                };
+                let spec = KeySpec::new(secret.class, algorithm, size);
+                Some((spec, usage.unwrap_or_default()))
+            }
+        };
+        Ok(Registered {
+            brought,
+            wanted,
+            made,
+            spec,
+        })
+    }
+
+    /// Adds an object the catalogue keeps whole: one transaction, with
+    /// its line, and nothing for the backend.
+    fn keep(&self, call: &Call<'_>, object: &Object) -> Result<(), Refusal> {
+        let line = AuditLine {
+            request: call.request,
+            client: Some(call.client.to_owned()),
+            operation: call.item.operation.to_string(),
+            object: Some(object.id.clone()),
+            outcome: Some(outcome(None)),
+        };
+        let kept = self.transact(|tx| {
+            tx.insert_object(TENANT, object)?;
+            tx.audit(TENANT, std::slice::from_ref(&line))
+        });
+        kept.map_err(|error| {
+            // The object and its line are saved together or not at all,
+            // and a commit that is cut does not say which.
+            log::error!("request {}: the catalogue: {error}", call.correlation);
+            catalogue_refusal("the catalogue is not available")
+        })
+    }
+
+    /// *Get* (KMIP 2.1, section 6.1.19): the object, with its secret if
+    /// it has one and it may leave.
+    pub(super) fn get(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let read = GetRequest::decode(&call.item.payload, call.version)
+            .map_err(invalid)
+            .and_then(|request| {
+                // shortcut: a key is given in the clear or not at all:
+                // wrapping arrives with the operations that wrap.
+                if request.key_wrapping_specification.is_some() {
+                    let why = "this server does not wrap a key yet";
+                    return Err(refusal(ResultReason::FeatureNotSupported, why));
+                }
+                let wrapped =
+                    |wrap: Enumerated<KeyWrapType>| wrap.known() != Some(KeyWrapType::NotWrapped);
+                if request.key_wrap_type.is_some_and(wrapped) {
+                    let why = "this server gives no wrapped key yet";
+                    return Err(refusal(ResultReason::KeyWrapTypeNotSupported, why));
+                }
+                if request.key_compression_type.is_some() {
+                    let why = "this server does not compress a public key";
+                    return Err(refusal(ResultReason::KeyCompressionTypeNotSupported, why));
+                }
+                let id = named(call, request.unique_identifier)?;
+                Ok((id, request.key_format_type))
+            });
+        let (id, format) = match read {
+            Ok(read) => read,
+            Err(refused) => return self.refuse(call, refused),
+        };
+        let found = self
+            .look(call, &id)
+            .and_then(|stored| self.served(call, &stored.object, format));
+        let (payload, fresh) = match found {
+            Ok(found) => found,
+            Err(refused) => return self.answer(call, &id, Err(refused)),
+        };
+        // KMIP 2.1, section 4.24: Fresh is false "as soon as the object
+        // has been served via the Get operation". With the line of the
+        // audit trail: if neither is written, nothing is given.
+        match fresh {
+            true => self.alter(call, &id, |stored| {
+                let mut object = visible(call, stored)?.clone();
+                let now = attributes::now();
+                for served in [Given::Fresh(false), Given::LastChangeDate(now)] {
+                    attributes::set(&mut object.attributes, &served)?;
+                }
+                Ok(Some(object))
+            })?,
+            false => self.answer(call, &id, Ok(()))?,
+        }
+        *call.placeholder = Some(id.0);
+        Ok(payload)
+    }
+
+    /// What a *Get* answers, and whether the object was fresh.
+    fn served(
+        &self,
+        call: &Call<'_>,
+        object: &Object,
+        format: Option<Enumerated<KeyFormatType>>,
+    ) -> Result<(Vec<Ttlv>, bool), Refusal> {
+        let state = attributes::state_of(object, call.version, attributes::now())?;
+        if matches!(state, Some(State::Destroyed | State::DestroyedCompromised)) {
+            // Section 11.46: "object exists, but has already been
+            // destroyed". The test cases BL-M-8 expect it of a Get.
+            let why = "the object is destroyed";
+            return Err(refusal(ResultReason::ObjectDestroyed, why));
+        }
+        let kept = attributes::read_all(object)?;
+        // Section 11.46: "sensitive keys may not be retrieved unwrapped",
+        // and this server wraps nothing yet. Of any object: the test
+        // cases BL-M-12 have a public key.
+        if first!(kept, Sensitive) == Some(true) {
+            let why = "a sensitive object is not given in the clear";
+            return Err(refusal(ResultReason::Sensitive, why));
+        }
+        if first!(kept, Extractable) == Some(false) {
+            let why = "the object is not extractable";
+            return Err(refusal(ResultReason::NotExtractable, why));
+        }
+        let no_form = || catalogue_refusal("the catalogue does not have the form of this object");
+        let shell = object.public.as_deref().ok_or_else(no_form)?;
+        let secret = match &object.key {
+            None => None,
+            Some(key) => {
+                let deadline = Instant::now() + self.settings.call_timeout;
+                let asked = journal::Asked::of(call);
+                let context = asked.context(deadline);
+                let given = self.gate.call(deadline, |backend| {
+                    backend.export_key(&context, &object.id, key)
+                });
+                Some(given.map_err(|error| {
+                    log::warn!(
+                        "request {}: the backend did not give the key of {}: {error}",
+                        call.correlation,
+                        object.id.0
+                    );
+                    backend_refusal(&error, false)
+                })?)
+            }
+        };
+        let response = GetResponse {
+            object_type: object.object_type,
+            unique_identifier: Identifier::Id(object.id.0.clone()),
+            object: material::whole(shell, secret, format)?,
+            raw_ttlv: Raw::default(),
+            raw_json: Raw::default(),
+            raw_xml: Raw::default(),
+            extensions: Vec::new(),
+            unread_attributes: Vec::new(),
+        };
+        // An object this version cannot write: a format it does not have.
+        let payload = response
+            .encode(call.version)
+            .map_err(|error| refusal(ResultReason::KeyFormatTypeNotSupported, error.to_string()))?;
+        if !call.fits(&payload) {
+            return Err(too_large());
+        }
+        Ok((payload, first!(kept, Fresh) != Some(false)))
+    }
+
+    /// *Obliterate* (KMIP 3.0, section 6.1.41): the object is removed,
+    /// with its key if the backend still has it and with all its
+    /// attributes. After it "any attempt to reference an object with the
+    /// Unique Identifier SHALL return an Object Not Found error". The
+    /// audit trail stays: it is of the server, not of the object.
+    ///
+    /// The specification names no state, and its test case removes a key
+    /// that was never destroyed: an object in any state is removed, for
+    /// whoever has the permission, which is its own.
+    pub(super) fn obliterate(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        // Of KMIP 3.0 alone: a message of another version that names the
+        // operation is not read, and the door has answered it.
+        let id = ObliterateRequest::decode(&call.item.payload, call.version)
+            .map_err(invalid)
+            .and_then(|request| named(call, Some(request.unique_identifier)));
+        let id = match id {
+            Ok(id) => id,
+            Err(refused) => return self.refuse(call, refused),
+        };
+        // As a Destroy: the key through the journal, and then the object
+        // is removed where a Destroy would say it is destroyed.
+        let done = match self.keyed(call, &id) {
+            Ok(true) => {
+                let allowed = |stored: Option<&Stored>| {
+                    let key = visible(call, stored)?.key.clone();
+                    key.ok_or_else(changed)
+                };
+                self.journal_destroy(&journal::Asked::of(call), &id, allowed, true)
+            }
+            Ok(false) => self.alter(call, &id, |stored| match visible(call, stored)?.key {
+                Some(_) => Err(changed()),
+                None => Ok(None),
+            }),
+            Err(refused) => self.answer(call, &id, Err(refused)),
+        };
+        done?;
+        // The payload is empty, and nothing is left to be the object of
+        // the items that follow.
+        Ok(Vec::new())
+    }
+}
+
+/// A *Register* that was read, and may be done.
+struct Registered {
+    brought: material::Brought,
+    wanted: Wanted,
+    /// The attributes the object has from itself; its algorithm and its
+    /// length from the request, where its Key Block does not say them.
+    made: Vec<Given>,
+    /// What the plugin is asked to keep, if the object has a secret.
+    spec: Option<(KeySpec, CryptographicUsageMask)>,
+}
+
+/// The object a client names, if it may see it.
+fn visible<'a>(call: &Call<'_>, stored: Option<&'a Stored>) -> Result<&'a Object, Refusal> {
+    let found = stored.map(|stored| (stored.object.owner.as_str(), &stored.object));
+    seen(call.permissions, call.client, found)
+}
+
+/// The object of a *Destroy*, if the client sees it and it is not in use.
+fn destroyable<'a>(call: &Call<'_>, stored: Option<&'a Stored>) -> Result<&'a Object, Refusal> {
+    let object = visible(call, stored)?;
+    // KMIP 2.1, section 6.1.15: only a key that is not in use, which the
+    // dates may have made it since the last operation.
+    match attributes::state_of(object, call.version, attributes::now())? {
+        Some(State::PreActive | State::Deactivated | State::Compromised) => Ok(object),
+        Some(State::Destroyed | State::DestroyedCompromised) => {
+            let why = "the object is destroyed already";
+            Err(refusal(ResultReason::ObjectDestroyed, why))
+        }
+        _ => {
+            let why = "an object in use is deactivated before it is destroyed";
+            Err(refusal(ResultReason::WrongKeyLifecycleState, why))
+        }
     }
 }
