@@ -106,9 +106,9 @@ fn read(path: &Path) -> Result<Secret<Vec<u8>>, String> {
         return Err(not_a_key().to_owned());
     }
     let mut key = Zeroizing::new(Vec::with_capacity(KEY_BYTES));
-    for pair in line.chunks_exact(2) {
+    for &[high, low] in line.as_chunks::<2>().0 {
         let digit = |byte: u8| char::from(byte).to_digit(16);
-        let (Some(high), Some(low)) = (digit(pair[0]), digit(pair[1])) else {
+        let (Some(high), Some(low)) = (digit(high), digit(low)) else {
             return Err(not_a_key().to_owned());
         };
         key.push((high * 16 + low) as u8);

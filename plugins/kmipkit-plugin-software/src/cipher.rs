@@ -379,6 +379,9 @@ fn secret(mut bytes: Zeroizing<Vec<u8>>) -> Secret<Vec<u8>> {
     Secret::new(std::mem::take(&mut *bytes))
 }
 
+/// What the end of an encryption gives: the output, and the tag.
+pub(crate) type Ended = (Secret<Vec<u8>>, Option<Vec<u8>>);
+
 impl Work {
     /// Begins: the cipher is given its key, its IV and the additional data.
     pub(crate) fn begin(
@@ -417,10 +420,7 @@ impl Work {
 
     /// The last piece, or the whole data: the output, and the tag of what
     /// was encrypted by a cipher that authenticates.
-    pub(crate) fn end(
-        mut self,
-        req: &Crypt<'_>,
-    ) -> Result<(Secret<Vec<u8>>, Option<Vec<u8>>), BackendError> {
+    pub(crate) fn end(mut self, req: &Crypt<'_>) -> Result<Ended, BackendError> {
         check_tag(self.direction, self.tag, true, req.tag)?;
         let direction = self.direction;
         let output = self.run.finish(req.data, req.tag);
