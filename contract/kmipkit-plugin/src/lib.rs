@@ -152,7 +152,7 @@
 //! // Not written, so not declared, so refused before the backend sees it.
 //! assert_eq!(backend.random(&ctx, 16).unwrap_err().kind, ErrorKind::NotSupported);
 //! // A secret does not show in a debug text.
-//! assert!(!format!("{request:?}").contains("112"));
+//! assert!(format!("{:?}", request.material).contains("bytes: <redacted>"));
 //!
 //! assert_eq!(backend.destroy_key(&ctx, &id, &created.key)?, Destroyed::Now);
 //! assert_eq!(backend.destroy_key(&ctx, &id, &created.key)?, Destroyed::Now);
