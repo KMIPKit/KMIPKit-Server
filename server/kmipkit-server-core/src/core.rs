@@ -22,6 +22,7 @@ use crate::door::{Call, Operations};
 use crate::gate::Gate;
 use crate::store::{AuditLine, ObjectId, Store, StoreError, Transaction};
 
+mod attributes;
 mod journal;
 mod operations;
 
@@ -98,6 +99,8 @@ impl Core {
                  Destroy is not offered"
             ),
         }
+        // What only the catalogue answers is offered whatever the backend.
+        operations.push(Operation::GetAttributes);
         Core {
             store,
             gate,
@@ -304,6 +307,7 @@ impl Operations for Core {
         match call.item.operation.known() {
             Some(Operation::Create) => self.create(call),
             Some(Operation::Destroy) => self.destroy(call),
+            Some(Operation::GetAttributes) => self.get_attributes(call),
             // The door asks for nothing that is not in the list.
             _ => {
                 let why = format!("this server does not perform {}", call.item.operation);

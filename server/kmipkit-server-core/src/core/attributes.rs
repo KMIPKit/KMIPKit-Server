@@ -1,0 +1,692 @@
+//! The attributes of an object: which this server keeps, the one form the
+//! catalogue has them in, and how each version of KMIP is told them
+//! (decision 0018).
+//!
+//! - **One form.** An attribute is one row: its name as the specification
+//!   writes it, and its whole item in TTLV as KMIP 2.1 writes it. What
+//!   only KMIP 3.0 can write is kept as 3.0 writes it. A link is always a
+//!   *Link* of 2.1 when 2.1 has its type.
+//! - **Three are not rows.** *Unique Identifier*, *Object Type* and
+//!   *State* are what the object itself says.
+//! - **Each version is told in its own words.** A row is read back into
+//!   the model of `kmipkit` and written in the version of the request. An
+//!   attribute that version cannot write is left out.
+//! - **The state is counted, not waited for.** The catalogue keeps the
+//!   state the last operation left, and the dates. [`state_at`] says what
+//!   it is now.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use kmipkit::Version;
+use kmipkit::protocol::Identifier;
+use kmipkit::protocol::attributes::{Attribute as Given, VendorAttribute};
+use kmipkit::protocol::operations::AttributeReference;
+use kmipkit::s2c::Refusal;
+use kmipkit::spec::{Enumeration, ResultReason, State, Tag};
+use kmipkit::ttlv::{self, Value};
+
+use super::catalogue_refusal;
+use crate::store::{Attribute, Object, ObjectId, SearchKey};
+
+/// The version every attribute is kept in: one form, whatever the version
+/// of the request that brought it.
+pub(super) const KEPT_AS: Version = Version::V2_1;
+
+/// The longest name of a row, which is in an index of the catalogue
+/// (`docs/catalogue.md`, "Sizes and shapes").
+const MAX_NAME_BYTES: usize = 1024;
+
+/// Now, as KMIP counts a *Date-Time*: seconds since 1970-01-01 UTC.
+pub(super) fn now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| {
+        i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+    })
+}
+
+fn refusal(reason: ResultReason, why: impl Into<String>) -> Refusal {
+    Refusal::new(reason, why)
+}
+
+// --- The rules -------------------------------------------------------------------
+
+/// Who gives an attribute its first value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// The client may, in the request that makes the object.
+    Client,
+    /// The server alone.
+    Server,
+}
+
+/// What the table of rules of an attribute says, of what this server
+/// looks at when an object is made: "Initially set by" and "Multiple
+/// instances permitted".
+struct Rule {
+    tag: Tag,
+    by: By,
+    many: bool,
+}
+
+const fn once(tag: Tag) -> Rule {
+    let (by, many) = (By::Client, false);
+    Rule { tag, by, many }
+}
+
+const fn many(tag: Tag) -> Rule {
+    let (by, many) = (By::Client, true);
+    Rule { tag, by, many }
+}
+
+const fn server(tag: Tag) -> Rule {
+    let (by, many) = (By::Server, false);
+    Rule { tag, by, many }
+}
+
+/// The attributes this server keeps, each with the rules of its table in
+/// section 4 of the specification, which KMIP 2.0, 2.1 and 3.0 give alike.
+/// They are those of the Baseline Server (KMIP Profiles 2.1 and 3.0,
+/// section 5.1.2) that an object of this server can have today. Any other
+/// is refused with *Unsupported Attribute*: an attribute that is accepted
+/// and then not kept, or kept and not obeyed, would be a lie.
+///
+/// *Unique Identifier*, *Object Type* and *State* are here too, though
+/// they are no rows: a client cannot give them either.
+const RULES: &[Rule] = &[
+    once(Tag::ActivationDate),
+    many(Tag::AlternativeName),
+    server(Tag::AlwaysSensitive),
+    once(Tag::Comment),
+    server(Tag::CompromiseDate),
+    server(Tag::CompromiseOccurrenceDate),
+    once(Tag::ContactInformation),
+    // "Initially set by: Server", and yet the three a key is asked with.
+    once(Tag::CryptographicAlgorithm),
+    once(Tag::CryptographicLength),
+    many(Tag::CryptographicParameters),
+    once(Tag::CryptographicUsageMask),
+    once(Tag::DeactivationDate),
+    once(Tag::Description),
+    server(Tag::DestroyDate),
+    server(Tag::Digest),
+    once(Tag::Extractable),
+    once(Tag::Fresh),
+    server(Tag::InitialDate),
+    server(Tag::KeyFormatType),
+    many(Tag::KeyValueLocation),
+    server(Tag::LastChangeDate),
+    // The links of KMIP 3.0 that 2.1 has a type for are this one.
+    many(Tag::Link),
+    many(Tag::Name),
+    server(Tag::NeverExtractable),
+    many(Tag::NistKeyType),
+    many(Tag::ObjectGroup),
+    server(Tag::ObjectType),
+    server(Tag::OriginalCreationDate),
+    once(Tag::ProcessStartDate),
+    once(Tag::ProtectStopDate),
+    once(Tag::ProtectionLevel),
+    once(Tag::ProtectionPeriod),
+    once(Tag::QuantumSafe),
+    server(Tag::RevocationReason),
+    once(Tag::Sensitive),
+    server(Tag::ShortUniqueIdentifier),
+    server(Tag::State),
+    server(Tag::UniqueIdentifier),
+    once(Tag::UsageLimits),
+];
+
+/// The attributes a client gives for a new object, checked against the
+/// rules and written the way they are kept.
+///
+/// The reasons are those of *Create* and *Register* (KMIP 2.1, sections
+/// 6.1.8 and 6.1.43, with the meanings of section 11.46): *Unsupported
+/// Attribute* for one this server does not keep, *Attribute Read Only*
+/// for one only the server sets, *Attribute Single Valued* for a second
+/// value of one that has one.
+pub(super) fn given(attributes: &[Given]) -> Result<Vec<Given>, Refusal> {
+    let mut seen = Vec::new();
+    let mut checked = Vec::with_capacity(attributes.len());
+    for attribute in attributes {
+        // A link of KMIP 3.0 becomes the Link of 2.1 it is, unless 2.1
+        // cannot write it: one that names its object by its name.
+        let link = attribute.as_link().map(Given::Link);
+        let is_link = link.is_some();
+        let mut attribute = match link {
+            Some(link) if link.encode(KEPT_AS).is_ok() => link,
+            _ => attribute.clone(),
+        };
+        match &mut attribute {
+            Given::Vendor(vendor) => vendor_rules(vendor)?,
+            Given::UsageLimits(limits) => {
+                // KMIP 2.1, section 4.59: the count starts at the total,
+                // and "the server SHALL ignore the Usage Limits Count
+                // value" of an operation that creates.
+                limits.count = Some(limits.total);
+            }
+            Given::Name(name) if name.name_type.known().is_none() => {
+                let why = "unknown Name Type";
+                return Err(refusal(ResultReason::InvalidAttributeValue, why));
+            }
+            _ => {}
+        }
+        if !matches!(attribute, Given::Vendor(_)) {
+            let tag = match is_link {
+                true => Some(Tag::Link),
+                false => attribute.tag().known(),
+            };
+            let name = tag.map_or("of an unknown tag", Enumeration::name);
+            let Some(rule) = tag.and_then(|tag| RULES.iter().find(|rule| rule.tag == tag)) else {
+                let why = format!("this server does not keep the attribute {name}");
+                return Err(refusal(ResultReason::UnsupportedAttribute, why));
+            };
+            if rule.by == By::Server {
+                let why = format!("the attribute {name} is set by the server alone");
+                return Err(refusal(ResultReason::AttributeReadOnly, why));
+            }
+            if !rule.many && seen.contains(&rule.tag) {
+                let why = format!("the attribute {name} is given more than once");
+                return Err(refusal(ResultReason::AttributeSingleValued, why));
+            }
+            seen.push(rule.tag);
+        }
+        checked.push(attribute);
+    }
+    Ok(checked)
+}
+
+/// A *Vendor Attribute* a client may give (KMIP 2.1, section 4.60): its
+/// *Vendor Identification* is made of letters, digits, `_` and `.`, is
+/// not `y`, which is the server's, and it has a value.
+fn vendor_rules(vendor: &VendorAttribute) -> Result<(), Refusal> {
+    let id = &vendor.vendor_identification;
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    if id.is_empty() || !id.chars().all(allowed) {
+        let why = "a Vendor Identification is made of letters, digits, '_' and '.'";
+        return Err(refusal(ResultReason::InvalidAttributeValue, why));
+    }
+    if id == "y" {
+        let why = "the attributes of the Vendor Identification 'y' are the server's";
+        return Err(refusal(ResultReason::AttributeReadOnly, why));
+    }
+    if vendor.attribute_value.is_none() {
+        let why = "a vendor attribute has a value";
+        return Err(refusal(ResultReason::InvalidAttributeValue, why));
+    }
+    Ok(())
+}
+
+/// What the server knows of an object it is about to keep.
+pub(super) struct Born<'a> {
+    pub id: &'a ObjectId,
+    /// When: its *Initial Date*.
+    pub now: i64,
+    pub extractable: bool,
+    pub sensitive: bool,
+    pub fresh: bool,
+}
+
+/// The attributes the server gives every new object (KMIP 2.1, section
+/// 4): its dates (4.25 and 4.29), whether its value may leave and whether
+/// it ever could (4.23, 4.33, 4.55 and 4.3), whether a *Get* has served
+/// it (4.24), and the hash of its identifier (4.56).
+pub(super) fn born(born: &Born<'_>) -> Vec<Given> {
+    let short = openssl::sha::sha256(born.id.0.as_bytes());
+    vec![
+        Given::InitialDate(born.now),
+        Given::LastChangeDate(born.now),
+        Given::Extractable(born.extractable),
+        Given::NeverExtractable(!born.extractable),
+        Given::Sensitive(born.sensitive),
+        Given::AlwaysSensitive(born.sensitive),
+        Given::Fresh(born.fresh),
+        Given::ShortUniqueIdentifier(short.to_vec()),
+    ]
+}
+
+// --- The form they are kept in ---------------------------------------------------
+
+/// The name of the row of an attribute: the one the specification gives
+/// its tag. A vendor attribute is its *Vendor Identification*, `:`, and
+/// its *Attribute Name*: no name of the specification has a `:`, and no
+/// *Vendor Identification* either, so the two never meet.
+fn row_name(attribute: &Given) -> String {
+    match attribute {
+        Given::Vendor(vendor) => {
+            format!("{}:{}", vendor.vendor_identification, vendor.attribute_name)
+        }
+        other => other
+            .tag()
+            .known()
+            .map_or("?", Enumeration::name)
+            .to_owned(),
+    }
+}
+
+/// What a search compares of a value: a text, a number, or nothing when
+/// the value is a structure or bytes.
+fn search_key(value: &Value) -> SearchKey {
+    match value {
+        Value::TextString(text) => SearchKey::Text(text.clone()),
+        Value::Integer(number) => SearchKey::Number((*number).into()),
+        Value::LongInteger(number) | Value::DateTime(number) => SearchKey::Number(*number),
+        Value::Enumeration(number) | Value::Interval(number) => SearchKey::Number((*number).into()),
+        Value::Boolean(flag) => SearchKey::Number((*flag).into()),
+        _ => SearchKey::None,
+    }
+}
+
+/// An attribute as the catalogue keeps it. Refused if the catalogue
+/// cannot hold it, or would not give it back the same.
+pub(super) fn kept(attribute: &Given) -> Result<Attribute, Refusal> {
+    let cannot = |why: &str| {
+        let why = format!("the attribute {} {why}", row_name(attribute));
+        refusal(ResultReason::InvalidAttributeValue, why)
+    };
+    let item = attribute
+        .encode(KEPT_AS)
+        .or_else(|_| attribute.encode(Version::V3_0))
+        .map_err(|_| cannot("cannot be written"))?;
+    let key = match attribute {
+        Given::Name(name) => SearchKey::Text(name.value.clone()),
+        Given::Vendor(vendor) => vendor
+            .attribute_value
+            .as_ref()
+            .map_or(SearchKey::None, search_key),
+        _ => search_key(&item.value),
+    };
+    let row = Attribute {
+        name: row_name(attribute),
+        value: ttlv::encode(&item).map_err(|_| cannot("cannot be written"))?,
+        key,
+    };
+    if row.name.len() > MAX_NAME_BYTES {
+        return Err(cannot("has too long a name"));
+    }
+    // U+0000 is valid in a text of KMIP, and no text of PostgreSQL holds it.
+    let zero = |text: &str| text.contains('\0');
+    if zero(&row.name) || matches!(&row.key, SearchKey::Text(text) if zero(text)) {
+        return Err(cannot(
+            "has the character U+0000, which the catalogue cannot hold",
+        ));
+    }
+    if read(&row).as_ref() != Some(attribute) {
+        return Err(cannot("cannot be kept as it is given"));
+    }
+    Ok(row)
+}
+
+/// A row of the catalogue, read: as KMIP 2.1 reads it and, what 2.1
+/// cannot read, as 3.0 does. The same order [`kept`] writes in.
+fn read(row: &Attribute) -> Option<Given> {
+    let item = ttlv::decode(&row.value).ok()?;
+    Given::decode(&item, KEPT_AS)
+        .or_else(|_| Given::decode(&item, Version::V3_0))
+        .ok()
+}
+
+/// The rows of an object, read.
+pub(super) fn read_all(object: &Object) -> Result<Vec<Given>, Refusal> {
+    let read = |row| {
+        read(row).ok_or_else(|| {
+            log::error!(
+                "the object {} has an attribute {:?} that cannot be read",
+                object.id.0,
+                row.name
+            );
+            catalogue_refusal("the catalogue has an attribute the server cannot read")
+        })
+    };
+    object.attributes.iter().map(read).collect()
+}
+
+/// Gives an attribute that has one value this one: in the row it had, or
+/// in a new one at the end.
+pub(super) fn set(rows: &mut Vec<Attribute>, attribute: &Given) -> Result<(), Refusal> {
+    let row = kept(attribute)?;
+    match rows.iter_mut().find(|old| old.name == row.name) {
+        Some(old) => *old = row,
+        None => rows.push(row),
+    }
+    Ok(())
+}
+
+// --- What each version is told ---------------------------------------------------
+
+/// An attribute as `version` writes it, if it can.
+fn spoken(attribute: &Given, version: Version) -> Option<Given> {
+    let attribute = match attribute {
+        // One attribute for each kind of link in KMIP 3.0.
+        Given::Link(link) => link.to_attribute(version).ok()?,
+        other => other.clone(),
+    };
+    attribute.encode(version).is_ok().then_some(attribute)
+}
+
+/// Every attribute of an object that has a value, as `version` says them
+/// at the time `now`.
+pub(super) fn all(object: &Object, version: Version, now: i64) -> Result<Vec<Given>, Refusal> {
+    let kept = read_all(object)?;
+    let state = state_at(object.state.known(), &kept, version, now);
+    let mut all = vec![
+        Given::UniqueIdentifier(Identifier::Id(object.id.0.clone())),
+        Given::ObjectType(object.object_type),
+        Given::State(state.map_or(object.state, Into::into)),
+    ];
+    all.extend(kept.iter().filter_map(|kept| spoken(kept, version)));
+    Ok(all)
+}
+
+/// Whether a reference of *Get Attributes* names this attribute.
+pub(super) fn names(reference: &AttributeReference, attribute: &Given) -> bool {
+    match (reference, attribute) {
+        (
+            AttributeReference::Vendor {
+                vendor_identification,
+                attribute_name,
+            },
+            Given::Vendor(vendor),
+        ) => {
+            *vendor_identification == vendor.vendor_identification
+                && *attribute_name == vendor.attribute_name
+        }
+        (AttributeReference::Standard(tag), other) => {
+            !matches!(other, Given::Vendor(_)) && other.tag() == *tag
+        }
+        _ => false,
+    }
+}
+
+// --- The state -------------------------------------------------------------------
+
+/// The state of an object now: the one the last operation left, moved by
+/// the dates that have come since.
+///
+/// The transitions are those of the attribute *State* (KMIP 2.0, section
+/// 4.50; 2.1, section 4.57; 3.0, section 4.67) that happen by themselves:
+///
+/// - Pre-Active to Active when "the Activation Date is reached".
+/// - Active to Deactivated when "the object's Deactivation Date is
+///   reached" and, in KMIP 3.0 alone, when "the object's Protect Stop Date
+///   is reached": so `version` is that of the request that asks.
+///
+/// "Only the transitions described above are permitted": a Deactivation
+/// Date moves no object that is not Active.
+pub(super) fn state_at(
+    left: Option<State>,
+    attributes: &[Given],
+    version: Version,
+    now: i64,
+) -> Option<State> {
+    let reached = |date: fn(&Given) -> Option<i64>| {
+        let date = attributes.iter().find_map(date);
+        date.is_some_and(|date| date <= now)
+    };
+    let mut state = left?;
+    if state == State::PreActive
+        && reached(|attribute| match attribute {
+            Given::ActivationDate(date) => Some(*date),
+            _ => None,
+        })
+    {
+        state = State::Active;
+    }
+    if state == State::Active {
+        let deactivation = reached(|attribute| match attribute {
+            Given::DeactivationDate(date) => Some(*date),
+            _ => None,
+        });
+        let protect_stop = version == Version::V3_0
+            && reached(|attribute| match attribute {
+                Given::ProtectStopDate(date) => Some(*date),
+                _ => None,
+            });
+        if deactivation || protect_stop {
+            state = State::Deactivated;
+        }
+    }
+    Some(state)
+}
+
+/// The state of an object of the catalogue, as `version` says it now.
+pub(super) fn state_of(
+    object: &Object,
+    version: Version,
+    now: i64,
+) -> Result<Option<State>, Refusal> {
+    let kept = read_all(object)?;
+    Ok(state_at(object.state.known(), &kept, version, now))
+}
+
+#[cfg(test)]
+mod tests {
+    use kmipkit::protocol::attributes::{Link, Name, UsageLimits};
+    use kmipkit::spec::{LinkType, NameType, ObjectType, UsageLimitsUnit};
+    use kmipkit::ttlv::Ttlv;
+    use kmipkit_plugin::ObjectId;
+
+    use super::*;
+
+    fn object(attributes: &[Given]) -> Object {
+        Object {
+            id: ObjectId("an-object".to_owned()),
+            object_type: ObjectType::SymmetricKey.into(),
+            state: State::PreActive.into(),
+            owner: "lab".to_owned(),
+            key: None,
+            class: None,
+            format: None,
+            public: None,
+            attributes: attributes
+                .iter()
+                .map(|given| kept(given).unwrap())
+                .collect(),
+        }
+    }
+
+    /// The whole item of a row.
+    fn item_of(row: &Attribute) -> Ttlv {
+        ttlv::decode(&row.value).expect("a row is TTLV")
+    }
+
+    fn reason<T: std::fmt::Debug>(answer: Result<T, Refusal>) -> ResultReason {
+        answer.unwrap_err().reason
+    }
+
+    /// What a request in `from` gives is what a request in `to` reads.
+    fn carried(given_in: &Given, from: Version, to: Version) -> Vec<Ttlv> {
+        // As it arrives: written and read in the version of the request.
+        let arrived = Given::decode(&given_in.encode(from).unwrap(), from).unwrap();
+        let checked = given(&[arrived]).unwrap();
+        let all = all(&object(&checked), to, 0).unwrap();
+        // Without the three that the object itself says.
+        let rows = all[3..].iter();
+        rows.map(|attribute| attribute.encode(to).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_name_given_in_one_version_is_read_in_the_others() {
+        let name = Given::Name(Name::new("a key"));
+        for from in Version::ALL {
+            let row = kept(&given(std::slice::from_ref(&name)).unwrap()[0]).unwrap();
+            // One form, whoever brought it: the structure of KMIP 2.1.
+            assert_eq!(item_of(&row), name.encode(Version::V2_1).unwrap());
+            assert_eq!(row.name, "Name");
+            assert_eq!(row.key, SearchKey::Text("a key".to_owned()));
+            for to in Version::ALL {
+                assert_eq!(carried(&name, from, to), [name.encode(to).unwrap()]);
+            }
+        }
+        // A structure in KMIP 2.x and a text in 3.0.
+        let item = |version| carried(&name, Version::V2_1, version).remove(0);
+        assert!(matches!(item(Version::V2_0).value, Value::Structure(_)));
+        assert_eq!(item(Version::V3_0).value, Value::TextString("a key".into()));
+    }
+
+    #[test]
+    fn a_name_that_is_a_uri_is_not_said_in_3_0_which_cannot_write_it() {
+        let name = Given::Name(Name {
+            value: "urn:a-key".to_owned(),
+            name_type: NameType::Uri.into(),
+        });
+        assert_eq!(carried(&name, Version::V2_0, Version::V2_1).len(), 1);
+        assert!(carried(&name, Version::V2_1, Version::V3_0).is_empty());
+    }
+
+    #[test]
+    fn a_link_is_one_attribute_in_2_x_and_one_per_kind_in_3_0() {
+        let old = Given::Link(Link::new(LinkType::PublicKeyLink, "another"));
+        let new = Given::PublicKeyLink(Identifier::Id("another".to_owned()));
+        for (given_in, from) in [(&old, Version::V2_1), (&new, Version::V3_0)] {
+            let item = |to| carried(given_in, from, to).remove(0);
+            assert_eq!(item(Version::V2_0), old.encode(Version::V2_0).unwrap());
+            assert_eq!(item(Version::V2_1), old.encode(Version::V2_1).unwrap());
+            assert_eq!(item(Version::V3_0), new.encode(Version::V3_0).unwrap());
+        }
+        let row = kept(&given(&[new]).unwrap()[0]).unwrap();
+        assert_eq!(row.name, "Link");
+    }
+
+    #[test]
+    fn what_only_3_0_can_write_is_kept_as_3_0_writes_it_and_not_said_in_2_x() {
+        // A link by the name of its object: KMIP 2.x has no such value.
+        let link = Given::PublicKeyLink(Identifier::Name("the other key".to_owned()));
+        assert_eq!(
+            carried(&link, Version::V3_0, Version::V3_0),
+            [link.encode(Version::V3_0).unwrap()]
+        );
+        assert!(carried(&link, Version::V3_0, Version::V2_1).is_empty());
+        // And what KMIP 3.0 no longer has is not said in 3.0.
+        let group = Given::ObjectGroup("a group".to_owned());
+        assert_eq!(carried(&group, Version::V2_0, Version::V2_1).len(), 1);
+        assert!(carried(&group, Version::V2_1, Version::V3_0).is_empty());
+    }
+
+    #[test]
+    fn a_vendor_attribute_has_a_row_of_its_own_name() {
+        let vendor = |id: &str, value: Option<Value>| {
+            Given::Vendor(VendorAttribute {
+                vendor_identification: id.to_owned(),
+                attribute_name: "colour".to_owned(),
+                attribute_value: value,
+            })
+        };
+        let text = || Some(Value::TextString("blue".to_owned()));
+        let row = kept(&given(&[vendor("x", text())]).unwrap()[0]).unwrap();
+        assert_eq!(row.name, "x:colour");
+        assert_eq!(row.key, SearchKey::Text("blue".to_owned()));
+        for version in Version::ALL {
+            assert_eq!(carried(&vendor("x", text()), version, version).len(), 1);
+        }
+        let refused = |id: &str, value| reason(given(&[vendor(id, value)]));
+        assert_eq!(refused("a:b", text()), ResultReason::InvalidAttributeValue);
+        assert_eq!(refused("", text()), ResultReason::InvalidAttributeValue);
+        assert_eq!(refused("x", None), ResultReason::InvalidAttributeValue);
+        assert_eq!(refused("y", text()), ResultReason::AttributeReadOnly);
+    }
+
+    #[test]
+    fn the_rules_of_what_a_client_gives() {
+        let twice = [Given::Comment("one".into()), Given::Comment("two".into())];
+        assert_eq!(reason(given(&twice)), ResultReason::AttributeSingleValued);
+        let names = [Given::Name(Name::new("a")), Given::Name(Name::new("b"))];
+        assert_eq!(given(&names).unwrap().len(), 2);
+        for read_only in [Given::InitialDate(1), Given::State(State::Active.into())] {
+            assert_eq!(reason(given(&[read_only])), ResultReason::AttributeReadOnly);
+        }
+        // Valid in the specification, and not kept here.
+        let not_kept = Given::LeaseTime(60);
+        assert_eq!(
+            reason(given(&[not_kept])),
+            ResultReason::UnsupportedAttribute
+        );
+        let unknown = Given::Other(Ttlv::new(Tag::KeyBlock, Value::Integer(1)));
+        assert_eq!(
+            reason(given(&[unknown])),
+            ResultReason::UnsupportedAttribute
+        );
+        // The count of a new object is its total, whatever the client says.
+        let limits = |count| {
+            Given::UsageLimits(UsageLimits {
+                total: 16,
+                count,
+                unit: UsageLimitsUnit::Byte.into(),
+            })
+        };
+        assert_eq!(given(&[limits(Some(3))]).unwrap(), [limits(Some(16))]);
+    }
+
+    #[test]
+    fn a_text_the_catalogue_cannot_hold_is_refused_before_it_gets_there() {
+        let comment = Given::Comment("a\0b".to_owned());
+        assert_eq!(reason(kept(&comment)), ResultReason::InvalidAttributeValue);
+    }
+
+    #[test]
+    fn a_number_and_a_date_are_searched_as_numbers() {
+        assert_eq!(kept(&Given::Fresh(true)).unwrap().key, SearchKey::Number(1));
+        let date = kept(&Given::ActivationDate(-5)).unwrap();
+        assert_eq!(
+            (date.name.as_str(), date.key),
+            ("Activation Date", SearchKey::Number(-5))
+        );
+    }
+
+    #[test]
+    fn set_changes_the_one_value_in_its_place() {
+        let mut rows = object(&[Given::Fresh(true), Given::Comment("a".into())]).attributes;
+        set(&mut rows, &Given::Fresh(false)).unwrap();
+        set(&mut rows, &Given::DestroyDate(9)).unwrap();
+        let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["Fresh", "Comment", "Destroy Date"]);
+        assert_eq!(read(&rows[0]), Some(Given::Fresh(false)));
+    }
+
+    #[test]
+    fn the_dates_move_the_state_as_each_version_says() {
+        use State::{Active, Compromised, Deactivated, PreActive};
+        let at = |left, attributes: &[Given], version| {
+            state_at(Some(left), attributes, version, 100).unwrap()
+        };
+        let v21 = Version::V2_1;
+        // The Activation Date: reached, and not yet.
+        assert_eq!(at(PreActive, &[], v21), PreActive);
+        assert_eq!(at(PreActive, &[Given::ActivationDate(100)], v21), Active);
+        assert_eq!(at(PreActive, &[Given::ActivationDate(101)], v21), PreActive);
+        // The Deactivation Date moves an Active object, and no other.
+        let both = [Given::ActivationDate(1), Given::DeactivationDate(100)];
+        assert_eq!(at(PreActive, &both, v21), Deactivated);
+        assert_eq!(at(Active, &both[1..], v21), Deactivated);
+        assert_eq!(at(Active, &[Given::DeactivationDate(101)], v21), Active);
+        assert_eq!(at(PreActive, &both[1..], v21), PreActive);
+        // No date moves what an operation settled.
+        assert_eq!(at(Compromised, &both, v21), Compromised);
+        // The Protect Stop Date deactivates in KMIP 3.0 alone.
+        let stop = [Given::ProtectStopDate(50)];
+        assert_eq!(at(Active, &stop, Version::V2_0), Active);
+        assert_eq!(at(Active, &stop, v21), Active);
+        assert_eq!(at(Active, &stop, Version::V3_0), Deactivated);
+    }
+
+    #[test]
+    fn the_object_says_its_identifier_its_type_and_its_state() {
+        let mut object = object(&[Given::ActivationDate(5)]);
+        let said = all(&object, Version::V3_0, 10).unwrap();
+        assert_eq!(
+            said[0],
+            Given::UniqueIdentifier(Identifier::Id("an-object".into()))
+        );
+        assert_eq!(said[1], Given::ObjectType(ObjectType::SymmetricKey.into()));
+        assert_eq!(said[2], Given::State(State::Active.into()));
+        assert_eq!(said.len(), 4);
+        let reference = AttributeReference::from(Tag::State);
+        assert!(names(&reference, &said[2]) && !names(&reference, &said[1]));
+        // A row nobody can read is an error, not an attribute less.
+        object.attributes[0].value = vec![1, 2, 3];
+        assert_eq!(
+            reason(all(&object, Version::V2_1, 10)),
+            ResultReason::GeneralFailure
+        );
+    }
+}

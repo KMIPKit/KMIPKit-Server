@@ -104,3 +104,16 @@ released yet.
   *Client Correlation Value*, as the OASIS test cases have it; the log
   has both. The cases SKFF-M-1 to SKFF-M-4 of KMIP 2.0, 2.1 and 3.0 pass
   against the server with the software plugin, in continuous integration.
+- The attributes of an object. *Create* takes the attributes of the
+  Baseline Server that an object can have today, a *Name* and vendor
+  attributes among them, and refuses any other (*Unsupported Attribute*,
+  *Attribute Read Only*, *Attribute Single Valued*). The server sets the
+  dates, *Extractable*, *Sensitive*, *Fresh*, the *Digest* the backend
+  gives and the rest of what only a server sets. *Get Attributes* reads
+  them in KMIP 2.0, 2.1 and 3.0, each in its own shape: an object made in
+  one version is read in the others. An *Activation Date* and a
+  *Deactivation Date* move the state when they come, and *Destroy* sets
+  the *Destroy Date*. A client needs `GetAttributes` among its
+  `operations` to read them. [`docs/objects.md`](docs/objects.md) has
+  the list, and decision 0018 the reasons. The case SKLC-M-1 of KMIP
+  2.0, 2.1 and 3.0 passes, in continuous integration.

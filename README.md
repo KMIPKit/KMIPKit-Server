@@ -93,4 +93,6 @@ not protect, before anything else. The server does not load it yet.
 The catalogue, where the server keeps what it knows of every object, is
 PostgreSQL behind an interface. [`docs/catalogue.md`](docs/catalogue.md)
 describes its tables, its settings and how to run its tests, which need a
-PostgreSQL.
+PostgreSQL. [`docs/objects.md`](docs/objects.md) has the attributes the
+server keeps of an object, how each version of KMIP is told them, and the
+states of an object.
