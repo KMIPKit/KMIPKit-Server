@@ -1,0 +1,15 @@
+# Decision records
+
+Each record explains one decision: the context, what was decided, and its
+consequences. A record is never rewritten to change a decision; a new
+record supersedes the old one and both stay.
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-scope-kmip-2-0-2-1-and-3-0-no-1-x.md) | Scope: KMIP 2.0, 2.1 and 3.0, no 1.x | Accepted |
+| [0002](0002-licences-the-apache-boundary-and-outside-contributions.md) | Licences, the Apache boundary and contributions from outside | Accepted |
+| [0003](0003-a-synchronous-core-one-thread-per-connection.md) | A synchronous core, one thread per connection | Accepted |
+| [0004](0004-the-trait-is-the-contract.md) | The trait is the contract | Accepted |
+| [0005](0005-always-postgresql-behind-store.md) | Always PostgreSQL, behind `Store` | Accepted |
+| [0006](0006-how-the-server-depends-on-kmipkit.md) | How the server depends on `kmipkit` | Accepted |
+| [0007](0007-one-server-one-plugin.md) | One server, one plugin | Accepted |

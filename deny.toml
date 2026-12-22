@@ -1,0 +1,36 @@
+# What a dependency must be to be one of ours. Checked by cargo-deny in
+# .github/workflows/ci.yml; locally: `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+# A known vulnerability or an unmaintained crate fails the check. An
+# exception goes here with its identifier and the reason.
+ignore = []
+
+[licenses]
+# Permissive licences only, the list of KMIPKit: with a GPL dependency the
+# core could not be offered under another licence, and what is in contract/
+# could not stay Apache-2.0.
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.93
+# The packages of this workspace are not dependencies: their licences
+# (AGPL-3.0-only, and Apache-2.0 in contract/) are checked by
+# `cargo xtask check`.
+private = { ignore = true }
+
+[bans]
+# Two versions of one crate are not an error, but they are worth seeing.
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace's own packages depend on each other by path.
+allow-wildcard-paths = true
+
+[sources]
+# Crates come from crates.io. The one exception is a commit of KMIPKit,
+# while a change the server needs is not published yet
+# (docs/decisions/0006-how-the-server-depends-on-kmipkit.md).
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/garaguv/KMIPKit"]

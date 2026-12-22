@@ -1,0 +1,12 @@
+[package]
+name = "kmipkit-plugin"
+description = "The contract between KMIPKit-Server and a plugin: the trait and its types."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
