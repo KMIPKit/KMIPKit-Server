@@ -95,8 +95,12 @@ pub trait Transaction {
     /// Removes the object and its attributes. Its audit lines and its rows
     /// of the journal stay. The errors of
     /// [`replace_object`](Transaction::replace_object).
-    fn delete_object(&mut self, tenant: &str, version: u64, id: &ObjectId)
-    -> Result<(), StoreError>;
+    fn delete_object(
+        &mut self,
+        tenant: &str,
+        version: u64,
+        id: &ObjectId,
+    ) -> Result<(), StoreError>;
 
     /// The objects of the tenant that meet every condition, the most
     /// recently created first, which is the order KMIP asks of *Locate*.
@@ -409,9 +413,9 @@ impl fmt::Display for StoreError {
                 f.write_str("another change to the catalogue won: read again and retry")
             }
             StoreError::Busy => f.write_str("the object has an operation open in the journal"),
-            StoreError::Aborted => f.write_str(
-                "an earlier step of this transaction failed: nothing of it is saved",
-            ),
+            StoreError::Aborted => {
+                f.write_str("an earlier step of this transaction failed: nothing of it is saved")
+            }
             StoreError::Invalid(why) => write!(f, "the catalogue cannot hold this: {why}"),
             StoreError::WrongPlugin {
                 catalogue,

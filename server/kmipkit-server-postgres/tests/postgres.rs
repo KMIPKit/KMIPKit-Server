@@ -5,8 +5,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use kmipkit_server_core::store::{Store, StoreError};
+use kmipkit_server_postgres::PgStore;
 use kmipkit_server_postgres::testing::{TestCatalogue, client};
-use kmipkit_server_postgres::{PgStore, PostgresConfig};
 
 /// What must never be read in an error or in a `Debug`.
 const PASSWORD: &str = "hunter2-MARK";
@@ -53,7 +53,14 @@ fn the_first_opening_makes_the_tables_and_the_next_changes_nothing() {
             .collect()
     };
     let mut client = catalogue.client();
-    let expected = ["attributes", "audit", "journal", "meta", "objects", "schema_migrations"];
+    let expected = [
+        "attributes",
+        "audit",
+        "journal",
+        "meta",
+        "objects",
+        "schema_migrations",
+    ];
     assert_eq!(tables(&mut client), expected);
     let applied = |client: &mut postgres::Client| -> Vec<(i64, String, String)> {
         client
@@ -137,15 +144,24 @@ fn the_password_is_in_no_error_and_in_no_log() {
     let mut nowhere = wrong.clone();
     nowhere.port = 1;
     nowhere.connect_timeout = Duration::from_secs(2);
-    says_nothing("a closed port", refused(PgStore::open(&nowhere, "software")));
+    says_nothing(
+        "a closed port",
+        refused(PgStore::open(&nowhere, "software")),
+    );
 
     // Settings that are refused before connecting.
     let mut bad_schema = wrong.clone();
     bad_schema.schema = "No".to_owned();
-    says_nothing("a bad schema", refused(PgStore::open(&bad_schema, "software")));
+    says_nothing(
+        "a bad schema",
+        refused(PgStore::open(&bad_schema, "software")),
+    );
     let mut no_ca = wrong.clone();
     no_ca.ca_file = Some("/nonexistent/ca.pem".into());
-    says_nothing("a CA file that is not there", refused(PgStore::open(&no_ca, "software")));
+    says_nothing(
+        "a CA file that is not there",
+        refused(PgStore::open(&no_ca, "software")),
+    );
 
     // A text that PostgreSQL refuses, in the middle of a transaction.
     let store = catalogue.open("software").expect("opening");
@@ -165,12 +181,15 @@ fn the_password_is_in_no_error_and_in_no_log() {
     // that ran at the same time: not this one, and not the real one.
     let records = RECORDS.0.lock().unwrap_or_else(PoisonError::into_inner);
     assert!(
-        records.iter().any(|record| record.contains("BEGIN")),
+        records.iter().any(|record| record.contains("FROM objects")),
         "the libraries logged nothing: this test reads nothing"
     );
     for record in records.iter() {
         assert!(!record.contains("hunter2"), "{record}");
-        assert!(!record.contains(good.password.as_str()), "a record has the real password");
+        assert!(
+            !record.contains(good.password.as_str()),
+            "a record has the real password"
+        );
     }
 }
 
@@ -190,7 +209,10 @@ fn a_server_that_is_not_local_is_reached_over_tls_and_checked() {
     );
     let encrypted = |client: &mut postgres::Client| -> bool {
         client
-            .query_one("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", &[])
+            .query_one(
+                "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                &[],
+            )
             .expect("the state of the connection")
             .get(0)
     };
@@ -222,11 +244,18 @@ fn a_server_that_is_not_local_is_reached_over_tls_and_checked() {
         .begin()
         .and_then(|transaction| transaction.commit())
         .expect("a transaction over TLS");
-    assert!(encrypted(&mut client(&by_name).expect("connecting over TLS")));
+    assert!(encrypted(
+        &mut client(&by_name).expect("connecting over TLS")
+    ));
 
-    // The certificate is for `localhost` and for no other name.
-    by_name.host = "localhost.".to_owned();
-    assert!(PgStore::open(&by_name, "software").is_err());
+    // The certificate is for the name `localhost` and for nothing else:
+    // not for the address, which asks for TLS because it has a CA file.
+    by_name.host = "127.0.0.1".to_owned();
+    let error = refused(PgStore::open(&by_name, "software"));
+    assert!(
+        matches!(&error, StoreError::Unavailable(why) if why.contains("certificate")),
+        "{error}"
+    );
     let _ = std::fs::remove_file(ca_file);
 }
 
@@ -237,7 +266,10 @@ fn end_connections(catalogue: &TestCatalogue) {
     let name = format!("kmipkit-server/{}", catalogue.config().schema);
     let others = "FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()";
     client
-        .query(&format!("SELECT pg_terminate_backend(pid) {others}"), &[&name])
+        .query(
+            &format!("SELECT pg_terminate_backend(pid) {others}"),
+            &[&name],
+        )
         .expect("ending the connections");
     for _ in 0..100 {
         let left: i64 = client

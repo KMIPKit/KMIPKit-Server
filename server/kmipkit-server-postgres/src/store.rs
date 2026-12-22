@@ -217,7 +217,11 @@ impl Transaction for PgTransaction<'_> {
                 ],
             );
             if changed.map_err(error)? == 0 {
-                return Err(why_not(client, sql::OBJECT_EXISTS, &[&tenant, &object.id.0]));
+                return Err(why_not(
+                    client,
+                    sql::OBJECT_EXISTS,
+                    &[&tenant, &object.id.0],
+                ));
             }
             client
                 .execute(sql::DELETE_ATTRIBUTES, &[&tenant, &object.id.0])
@@ -255,25 +259,25 @@ impl Transaction for PgTransaction<'_> {
             // numbers of its parameters. Every value is a parameter.
             let mut statement = sql::FIND.to_owned();
             let mut values: Vec<&(dyn ToSql + Sync)> = vec![&tenant];
+            let (s, v) = (&mut statement, &mut values);
             for condition in conditions {
-                let comparisons: Vec<(&str, &(dyn ToSql + Sync))> = match &condition.matches {
-                    Match::Text(text) => vec![(sql::FIND_TEXT, text)],
-                    Match::Number(number) => vec![(sql::FIND_NUMBER, number)],
-                    Match::Between(from, to) => vec![(sql::FIND_FROM, from), (sql::FIND_TO, to)],
-                    Match::Bits(bits) => vec![(sql::FIND_BITS, bits), (sql::FIND_BITS_ARE, bits)],
+                find_part(s, v, sql::FIND_ATTRIBUTE, &condition.name);
+                match &condition.matches {
+                    Match::Text(text) => find_part(s, v, sql::FIND_TEXT, text),
+                    Match::Number(number) => find_part(s, v, sql::FIND_NUMBER, number),
+                    Match::Between(from, to) => {
+                        find_part(s, v, sql::FIND_FROM, from);
+                        find_part(s, v, sql::FIND_TO, to);
+                    }
+                    Match::Bits(bits) => {
+                        find_part(s, v, sql::FIND_BITS, bits);
+                        find_part(s, v, sql::FIND_BITS_ARE, bits);
+                    }
                     _ => return Err(unknown("kind of comparison")),
-                };
-                for (part, value) in [(sql::FIND_ATTRIBUTE, &condition.name as _)]
-                    .into_iter()
-                    .chain(comparisons)
-                {
-                    values.push(value);
-                    statement.push_str(part);
-                    statement.push_str(&values.len().to_string());
                 }
-                statement.push(')');
+                s.push(')');
             }
-            statement.push_str(sql::FIND_ORDER);
+            s.push_str(sql::FIND_ORDER);
             let rows = client.query(&statement, &values).map_err(error)?;
             rows.iter().map(|row| get(row, 0).map(ObjectId)).collect()
         })
@@ -291,7 +295,12 @@ impl Transaction for PgTransaction<'_> {
             name("the identifier of the object", &object.0)?;
             let row = client.query_one(
                 sql::JOURNAL_OPEN,
-                &[&tenant, &object.0, &kind_text(kind)?, &milliseconds(deadline)?],
+                &[
+                    &tenant,
+                    &object.0,
+                    &kind_text(kind)?,
+                    &milliseconds(deadline)?,
+                ],
             );
             Ok(JournalId(get(&row.map_err(error)?, 0)?))
         })
@@ -532,6 +541,19 @@ fn insert_attributes(client: &mut Client, tenant: &str, object: &Object) -> Resu
     Ok(())
 }
 
+/// Adds to a search a constant of sql.rs, the value it compares with, and
+/// the number of the parameter that value is.
+fn find_part<'a>(
+    statement: &mut String,
+    values: &mut Vec<&'a (dyn ToSql + Sync)>,
+    part: &str,
+    value: &'a (dyn ToSql + Sync),
+) {
+    values.push(value);
+    statement.push_str(part);
+    statement.push_str(&values.len().to_string());
+}
+
 /// A text that is in an index: not empty and not long.
 fn name(what: &str, value: &str) -> Result<(), StoreError> {
     if value.is_empty() {
@@ -607,9 +629,7 @@ fn get<'a, T: postgres::types::FromSql<'a>>(row: &'a Row, column: usize) -> Resu
 
 /// A row that is not as this package writes them.
 fn shape() -> StoreError {
-    StoreError::Unavailable(
-        "a row of the catalogue is not as this program writes them".to_owned(),
-    )
+    StoreError::Unavailable("a row of the catalogue is not as this program writes them".to_owned())
 }
 
 fn unsigned(number: i64) -> Result<u64, StoreError> {

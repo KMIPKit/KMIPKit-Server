@@ -215,7 +215,10 @@ mod tests {
             assert_eq!(mode(host, Some("ca.pem")), SslMode::Require, "{host}");
         }
         assert_eq!(mode("/var/run/postgresql", None), SslMode::Disable);
-        assert_eq!(mode("/var/run/postgresql", Some("ca.pem")), SslMode::Disable);
+        assert_eq!(
+            mode("/var/run/postgresql", Some("ca.pem")),
+            SslMode::Disable
+        );
     }
 
     #[test]
@@ -238,7 +241,10 @@ mod tests {
             assert!(!valid_schema(bad), "{bad}");
             let mut config = PostgresConfig::new("127.0.0.1", "kmipkit", "kmipkit", "secret");
             config.schema = bad.to_owned();
-            assert!(matches!(config.connection(), Err(StoreError::Invalid(_))), "{bad}");
+            assert!(
+                matches!(config.connection(), Err(StoreError::Invalid(_))),
+                "{bad}"
+            );
         }
     }
 

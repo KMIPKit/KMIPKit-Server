@@ -87,7 +87,10 @@ fn prepare_locked(client: &mut Client, schema: &str, plugin: &str) -> Result<(),
         .map_err(unavailable)?;
 
     let applied: Vec<(i64, String)> = client
-        .query("SELECT version, name FROM schema_migrations ORDER BY version", &[])
+        .query(
+            "SELECT version, name FROM schema_migrations ORDER BY version",
+            &[],
+        )
         .map_err(unavailable)?
         .iter()
         .map(|row| (row.get(0), row.get(1)))
@@ -206,8 +209,17 @@ mod tests {
     fn an_old_server_or_another_encoding_is_refused() {
         assert_eq!(check_server(180_007, "UTF8"), Ok(()));
         assert_eq!(check_server(190_000, "UTF8"), Ok(()));
-        assert!(matches!(check_server(170_012, "UTF8"), Err(StoreError::Invalid(_))));
-        assert!(matches!(check_server(180_007, "LATIN1"), Err(StoreError::Invalid(_))));
-        assert!(matches!(check_server(180_007, "SQL_ASCII"), Err(StoreError::Invalid(_))));
+        assert!(matches!(
+            check_server(170_012, "UTF8"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            check_server(180_007, "LATIN1"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            check_server(180_007, "SQL_ASCII"),
+            Err(StoreError::Invalid(_))
+        ));
     }
 }

@@ -325,6 +325,7 @@ dependencies = [
  "kmipkit",
  "kmipkit-server-core",
  "kmipkit-server-postgres",
+ "log",
  "openssl",
  "postgres",
  "postgres-openssl",

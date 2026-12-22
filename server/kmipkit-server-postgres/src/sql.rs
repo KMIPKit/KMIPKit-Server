@@ -108,7 +108,10 @@ mod tests {
     /// The statements of this file: the name of each constant and its text.
     fn statements() -> Vec<(&'static str, &'static str)> {
         let source = include_str!("sql.rs");
-        let source = source.split("#[cfg(test)]").next().expect("the part before the tests");
+        let source = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the part before the tests");
         source
             .split("pub(crate) const ")
             .skip(1)
@@ -133,7 +136,10 @@ mod tests {
                 all_tenants.push(name);
                 assert!(!text.contains("tenant = "), "{name} is not for all tenants");
             } else if name != "BEGIN" && !part {
-                assert!(names_it, "{name} does not name the tenant as its first parameter");
+                assert!(
+                    names_it,
+                    "{name} does not name the tenant as its first parameter"
+                );
             }
         }
         assert_eq!(all_tenants, ["JOURNAL_DUE_ALL_TENANTS"]);
