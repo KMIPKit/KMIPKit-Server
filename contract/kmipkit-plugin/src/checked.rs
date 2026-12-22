@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use kmipkit::Secret;
-use kmipkit::spec::Tag;
+use kmipkit::protocol::Enumerated;
+use kmipkit::spec::{BlockCipherMode, CryptographicAlgorithm, Tag};
 
 use crate::backend::Backend;
 use crate::error::{BackendError, ErrorKind};
@@ -30,6 +31,11 @@ use crate::types::{
 ///   [`NoSpace`](ErrorKind::NoSpace). The size of a message is the bytes of
 ///   its data: the material of a key, or the data, IV, additional data and
 ///   tag of a [`Crypt`].
+/// - **An IV that AES cannot have in its mode** answers
+///   [`BadParameters`](ErrorKind::BadParameters): in CBC, CFB and OFB the
+///   IV is one block, 16 bytes. The rule holds when the parameters name
+///   AES and the mode. A backend may take a shorter IV and fill it by
+///   itself, so the rule is here and not in each plugin.
 ///
 /// An answer of the backend larger than its own limit is turned into
 /// [`Internal`](ErrorKind::Internal).
@@ -95,6 +101,27 @@ impl Checked {
             .keeps
             .iter()
             .any(|kept| *kept != Tag::State && tag == *kept)
+    }
+}
+
+/// The IV of AES in a mode whose IV is one block is 16 bytes.
+fn iv_fits(req: &Crypt<'_>) -> Result<(), BackendError> {
+    let parameters = req.parameters;
+    let aes =
+        parameters.cryptographic_algorithm == Some(Enumerated::Known(CryptographicAlgorithm::Aes));
+    let one_block = [
+        BlockCipherMode::Cbc,
+        BlockCipherMode::Cfb,
+        BlockCipherMode::Ofb,
+    ]
+    .iter()
+    .any(|mode| parameters.block_cipher_mode == Some(Enumerated::Known(*mode)));
+    match req.iv {
+        Some(iv) if aes && one_block && iv.len() != 16 => Err(BackendError::new(
+            ErrorKind::BadParameters,
+            format!("the IV has {} bytes; AES takes 16 in this mode", iv.len()),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -197,6 +224,7 @@ impl Backend for Checked {
         self.declared(ctx, Call::Crypt, "crypt")?;
         let request = req.data.len() + length(req.iv) + length(req.aad) + length(req.tag);
         self.fits(request, ErrorKind::NoSpace, "the request")?;
+        iv_fits(req)?;
         let crypted = self.backend.crypt(ctx, id, key, req)?;
         let answer =
             crypted.data.len() + length(crypted.iv.as_deref()) + length(crypted.tag.as_deref());
@@ -221,7 +249,7 @@ impl Backend for Checked {
         self.backend.list_keys(ctx, after, limit)
     }
 
-    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Option<Found>, BackendError> {
+    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
         self.declared(ctx, Call::FindKey, "find_key")?;
         self.backend.find_key(ctx, id)
     }
@@ -343,8 +371,8 @@ mod tests {
         ) -> Result<KeyPage, BackendError> {
             self.called(KeyPage::new(Vec::new(), None))
         }
-        fn find_key(&self, _: &Context<'_>, _: &ObjectId) -> Result<Option<Found>, BackendError> {
-            self.called(None)
+        fn find_key(&self, _: &Context<'_>, _: &ObjectId) -> Result<Vec<Found>, BackendError> {
+            self.called(Vec::new())
         }
         fn refresh_ref(
             &self,
@@ -585,6 +613,33 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::NoSpace);
 
         assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn an_iv_that_aes_cannot_have_does_not_reach_the_backend() {
+        let (backend, calls) = wrap(everything_declared(), 8);
+        let ctx = context(&[]);
+        let (id, key) = (ObjectId("id".to_owned()), KeyRef(vec![1]));
+        let cbc = CryptographicParameters::new()
+            .cryptographic_algorithm(CryptographicAlgorithm::Aes)
+            .block_cipher_mode(BlockCipherMode::Cbc);
+        let gcm = cbc.clone().block_cipher_mode(BlockCipherMode::Gcm);
+        // The algorithm is not named: the key says it, and the wrapper
+        // does not know the key.
+        let unnamed = CryptographicParameters::new().block_cipher_mode(BlockCipherMode::Cbc);
+
+        let crypt = |parameters, iv| {
+            let mut crypt = Crypt::new(Direction::Encrypt, parameters, &[]);
+            crypt.iv = iv;
+            backend.crypt(&ctx, &id, &key, &crypt).map_err(|e| e.kind)
+        };
+        assert_eq!(crypt(&cbc, Some(&[0; 3])), Err(ErrorKind::BadParameters));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(crypt(&cbc, Some(&[0; 16])).is_ok());
+        assert!(crypt(&cbc, None).is_ok());
+        assert!(crypt(&gcm, Some(&[0; 3])).is_ok());
+        assert!(crypt(&unnamed, Some(&[0; 3])).is_ok());
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
     }
 
     #[test]

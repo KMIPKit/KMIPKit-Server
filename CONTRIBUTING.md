@@ -37,7 +37,7 @@ is built on, uses OpenSSL).
 | Folder | Licence |
 |---|---|
 | `contract/` | Apache-2.0 |
-| Everything else: `server/`, `plugins/`, `xtask/` | AGPL-3.0-only |
+| Everything else: `server/`, `plugins/`, `spikes/`, `xtask/` | AGPL-3.0-only |
 
 - Each package writes its licence in its own `Cargo.toml`, with
   `publish = false` until it is released.

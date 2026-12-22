@@ -7,6 +7,7 @@ members = [
     "server/kmipkit-server-postgres",
     "server/kmipkit-server",
     "plugins/kmipkit-plugin-software",
+    "spikes/spike-bridge",
     "xtask",
 ]
 resolver = "3"

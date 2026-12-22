@@ -35,12 +35,13 @@
 //! 3. A reference is good after the backend is closed and opened again; and
 //!    after `refresh_ref`, the old one and the new one both are.
 //! 4. With labels, a repeated creation answers `AlreadyExists` and creates
-//!    no second key, and `find_key` finds the first.
+//!    no second key, and `find_key` finds that key and no other.
 //! 5. Destroying twice is not an error, and afterwards `describe_key`
 //!    answers `KeyNotFound`.
 //! 6. What is encrypted decrypts to the same, whole and in pieces, and
 //!    impossible parameters answer `UnsupportedParameters` or
-//!    `BadParameters`.
+//!    `BadParameters`. A backend with states is asked to activate the key
+//!    first, as the server does.
 //! 7. A call with a feature the backend does not understand answers
 //!    `MustUnderstand` and creates nothing. A plugin passes it by returning
 //!    its backend wrapped in `kmipkit_plugin::checked`.
