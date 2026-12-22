@@ -56,6 +56,9 @@ is built on, uses OpenSSL).
 - What may hold a secret is a `kmipkit` `Secret`.
 - Nothing that arrives from outside (a client, a backend, a file) makes
   the server crash: it ends in an error.
+- No SQL outside `kmipkit-server-postgres`, and none built from text
+  that comes from outside: a statement is a constant, and values are its
+  parameters ([`docs/catalogue.md`](docs/catalogue.md)).
 - What `kmipkit` lacks is added in KMIPKit, with its own pull request, and
   never copied here
   ([decision 0006](docs/decisions/0006-how-the-server-depends-on-kmipkit.md)).
@@ -88,6 +91,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo test --workspace --locked
 cargo deny check        # cargo install --locked cargo-deny
 ```
+
+The tests of the catalogue need a PostgreSQL, and fail without one. They
+do not start it: `eval "$(scripts/test-postgres.sh start)"` does, in a
+container, and sets the variable they read
+([`docs/catalogue.md`](docs/catalogue.md), "Running the tests"). The other
+tests need no database.
 
 `git config core.hooksPath .githooks` turns on a hook that runs the first
 two before each push.

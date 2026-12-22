@@ -1,0 +1,434 @@
+//! The catalogue, as the core sees it: what the server knows of every
+//! object, the audit trail, and the journal of operations not finished.
+//!
+//! The core speaks to the catalogue through two traits and never writes SQL
+//! (decision 0005). [`Store`] is the catalogue; [`Transaction`] is one
+//! change to it, whole or not at all. The implementation on PostgreSQL is
+//! the package `kmipkit-server-postgres`. Another database enters by
+//! implementing the two traits and passing the battery of this module
+//! (`battery`, with the feature `testing`).
+//!
+//! # The rules every implementation keeps
+//!
+//! 1. **All or nothing.** What a transaction writes is saved at
+//!    [`commit`](Transaction::commit), together, or it is not saved. A
+//!    transaction that is dropped saves nothing.
+//! 2. **A step that fails ends the transaction.** After a method answers an
+//!    error, every other method answers [`StoreError::Aborted`], `commit`
+//!    too, and nothing of the transaction is saved. Forgetting to look at
+//!    an error cannot save half a change.
+//! 3. **Nothing is overwritten in silence.** An object has a version, which
+//!    grows with each change. A change names the version it read; if the
+//!    object has changed since, it answers [`StoreError::Conflict`]. What
+//!    a transaction read stays true until it commits, or the commit answers
+//!    `Conflict`: two transactions that check a rule and then write cannot
+//!    both pass.
+//! 4. **A client's query names its tenant.** It is the first argument of
+//!    every method but one, [`journal_due_all_tenants`], which is for the
+//!    server's own task and says so in its name. What belongs to another
+//!    tenant is not there: not found, not listed, not changed.
+//! 5. **A value is stored whole or refused.** What the catalogue cannot hold
+//!    answers [`StoreError::Invalid`], which says what and why. Nothing is
+//!    cut, and nothing is changed on the way.
+//! 6. **A catalogue belongs to one plugin** (decision 0007). It is opened
+//!    with the name of the plugin, and one made with another name does not
+//!    open: [`StoreError::WrongPlugin`].
+//!
+//! # Key material
+//!
+//! The catalogue holds no key material of the server's own. What it holds of
+//! a key is the reference of the plugin ([`KeyRef`]), which only the plugin
+//! understands. A plugin that keeps its keys inside the reference wraps
+//! them itself, before the server sees them. A reference is still not for
+//! other eyes: it is never written to an error or a log, and its `Debug`
+//! shows its length only.
+//!
+//! [`journal_due_all_tenants`]: Transaction::journal_due_all_tenants
+
+use std::fmt;
+use std::time::{Duration, SystemTime};
+
+use kmipkit::protocol::Enumerated;
+use kmipkit::spec::{KeyFormatType, ObjectType, State};
+pub use kmipkit_plugin::{KeyClass, KeyRef, ObjectId, RequestId};
+
+#[cfg(feature = "testing")]
+pub mod battery;
+#[cfg(feature = "testing")]
+mod failing;
+#[cfg(feature = "testing")]
+pub use failing::FailingStore;
+
+/// The catalogue. One per server; every thread of the server uses the same.
+pub trait Store: Send + Sync {
+    /// Starts a change. Reading goes through a transaction too: what it
+    /// reads is one moment of the catalogue.
+    fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError>;
+}
+
+/// One change to the catalogue, whole or not at all. The rules are in the
+/// [module](self).
+pub trait Transaction {
+    // --- Objects ---------------------------------------------------------------
+
+    /// Adds an object, at version 1. [`StoreError::AlreadyExists`] if an
+    /// object has that identifier, in any tenant.
+    fn insert_object(&mut self, tenant: &str, object: &Object) -> Result<(), StoreError>;
+
+    /// The object and its version. `None` if this tenant has no such
+    /// object.
+    fn object(&mut self, tenant: &str, id: &ObjectId) -> Result<Option<Stored>, StoreError>;
+
+    /// Replaces everything of the object `object.id` but its identifier:
+    /// its fields and all its attributes. `version` is the one that was
+    /// read; the object then has the next one.
+    ///
+    /// [`StoreError::Conflict`] if the object has another version now;
+    /// [`StoreError::NotFound`] if this tenant has no such object.
+    fn replace_object(
+        &mut self,
+        tenant: &str,
+        version: u64,
+        object: &Object,
+    ) -> Result<(), StoreError>;
+
+    /// Removes the object and its attributes. Its audit lines and its rows
+    /// of the journal stay. The errors of
+    /// [`replace_object`](Transaction::replace_object).
+    fn delete_object(&mut self, tenant: &str, version: u64, id: &ObjectId)
+    -> Result<(), StoreError>;
+
+    /// The objects of the tenant that meet every condition, the most
+    /// recently created first, which is the order KMIP asks of *Locate*.
+    /// With no condition, all of them.
+    fn find_objects(
+        &mut self,
+        tenant: &str,
+        conditions: &[Condition],
+    ) -> Result<Vec<ObjectId>, StoreError>;
+
+    // --- The journal -----------------------------------------------------------
+
+    /// Notes that an operation on the object starts. Until `deadline` has
+    /// passed the row belongs to the request that opened it; after that,
+    /// the server's task finds it in
+    /// [`journal_due_all_tenants`](Transaction::journal_due_all_tenants).
+    ///
+    /// [`StoreError::Busy`] if the object already has an operation open, in
+    /// any tenant: an object has one at a time.
+    fn journal_open(
+        &mut self,
+        tenant: &str,
+        object: &ObjectId,
+        kind: JournalKind,
+        deadline: Duration,
+    ) -> Result<JournalId, StoreError>;
+
+    /// Ends an operation, with how it ended and, if it failed, why.
+    ///
+    /// [`StoreError::Conflict`] if it is not open any more: someone else
+    /// ended it. [`StoreError::NotFound`] if this tenant has no such row.
+    fn journal_close(
+        &mut self,
+        tenant: &str,
+        entry: JournalId,
+        end: JournalEnd,
+        error: Option<&str>,
+    ) -> Result<(), StoreError>;
+
+    /// Notes one more attempt that did not settle the operation, and why.
+    /// The row stays open and is due again after `again`. The errors of
+    /// [`journal_close`](Transaction::journal_close).
+    ///
+    /// This is how the server keeps looking for some time: a backend that
+    /// says "no such key" right after a call whose outcome nobody knows
+    /// may still create it.
+    fn journal_retry(
+        &mut self,
+        tenant: &str,
+        entry: JournalId,
+        error: &str,
+        again: Duration,
+    ) -> Result<(), StoreError>;
+
+    /// The operation open on the object, if there is one.
+    fn journal_open_on(
+        &mut self,
+        tenant: &str,
+        object: &ObjectId,
+    ) -> Result<Option<JournalEntry>, StoreError>;
+
+    /// The open operations whose time has come, of **every tenant**, the
+    /// longest due first, `limit` at most. For the server's own task, never
+    /// for the request of a client.
+    fn journal_due_all_tenants(&mut self, limit: u32) -> Result<Vec<JournalEntry>, StoreError>;
+
+    // --- The audit trail -------------------------------------------------------
+
+    /// Adds lines to the audit trail, in this order. The catalogue writes
+    /// the time of each.
+    fn audit(&mut self, tenant: &str, lines: &[AuditLine]) -> Result<(), StoreError>;
+
+    /// The audit lines about an object, the oldest first. They stay after
+    /// the object is removed.
+    fn audit_of_object(
+        &mut self,
+        tenant: &str,
+        object: &ObjectId,
+    ) -> Result<Vec<Audited>, StoreError>;
+
+    // ---------------------------------------------------------------------------
+
+    /// Saves everything the transaction wrote, together.
+    ///
+    /// [`StoreError::Conflict`] if what it read has changed: nothing is
+    /// saved, and the whole transaction can be tried again.
+    /// [`StoreError::Unavailable`] here, and only here, may leave the
+    /// outcome unknown (the catalogue stopped answering in the middle):
+    /// read again before deciding.
+    fn commit(self: Box<Self>) -> Result<(), StoreError>;
+}
+
+/// What the catalogue knows of an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    /// Its *Unique Identifier*. No two objects of a catalogue share it,
+    /// whatever their tenants: it is also the label of the key in the
+    /// backend.
+    pub id: ObjectId,
+    /// What it is.
+    pub object_type: Enumerated<ObjectType>,
+    /// Its state in KMIP.
+    pub state: Enumerated<State>,
+    /// The client it belongs to.
+    pub owner: String,
+    /// The reference of the plugin to its key. `None` for an object the
+    /// catalogue keeps whole, such as a certificate or a public key.
+    pub key: Option<KeyRef>,
+    /// The class of the key behind the reference.
+    pub class: Option<KeyClass>,
+    /// The format it was registered in, if it was registered.
+    pub format: Option<Enumerated<KeyFormatType>>,
+    /// What of it is public and is kept here: the public key of a key
+    /// pair, a certificate. Never anything secret.
+    pub public: Option<Vec<u8>>,
+    /// Its attributes, in the order the core gives them.
+    pub attributes: Vec<Attribute>,
+}
+
+/// An object as the catalogue has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    /// Which change of the object this is: 1 when added, one more with each
+    /// change.
+    pub version: u64,
+    /// The object.
+    pub object: Object,
+}
+
+/// One value of one attribute of an object.
+///
+/// The catalogue does not understand attributes. The core names them and
+/// encodes their values, in one form for every version of KMIP, and says
+/// what a search may match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute {
+    /// Which attribute, as the core names it. An attribute with several
+    /// values is several of these with one name.
+    pub name: String,
+    /// The whole value, as the core encodes it.
+    pub value: Vec<u8>,
+    /// What [`find_objects`](Transaction::find_objects) compares.
+    pub key: SearchKey,
+}
+
+/// What a search compares of an attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SearchKey {
+    /// Nothing: a search does not find the object by this attribute.
+    None,
+    /// A text, compared whole and exactly.
+    Text(String),
+    /// A number: an integer, an enumeration, a mask, a boolean, or a date
+    /// as KMIP counts it. Any date of KMIP fits.
+    Number(i64),
+}
+
+/// One thing [`find_objects`](Transaction::find_objects) asks of an object:
+/// that it has an attribute with this name whose [`SearchKey`] matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Condition {
+    /// The name of the attribute.
+    pub name: String,
+    /// What its search key must be.
+    pub matches: Match,
+}
+
+/// How a search key is compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Match {
+    /// The text is exactly this one.
+    Text(String),
+    /// The number is this one.
+    Number(i64),
+    /// The number is between the two, both included: a range of dates.
+    Between(i64, i64),
+    /// The number has every bit of this one: a mask.
+    Bits(i64),
+}
+
+/// What an operation in the journal has to finish or undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JournalKind {
+    /// The backend creates a key.
+    Create,
+    /// The backend takes a key that comes from outside.
+    Import,
+    /// The backend destroys a key.
+    Destroy,
+    /// A change of state is taken to the backend.
+    State,
+    /// A change of attributes is taken to the backend.
+    Attributes,
+}
+
+/// How an operation in the journal ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JournalEnd {
+    /// It was finished.
+    Done,
+    /// It did not happen, and nothing of it is left.
+    Failed,
+    /// It happened, or may have, and was undone.
+    Undone,
+}
+
+/// The number of a row of the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JournalId(pub i64);
+
+/// An operation that is open in the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    /// Its number.
+    pub id: JournalId,
+    /// The tenant of the object.
+    pub tenant: String,
+    /// The object. It is also the label to look for in the backend.
+    pub object: ObjectId,
+    /// What has to be finished or undone.
+    pub kind: JournalKind,
+    /// How many attempts did not settle it.
+    pub attempts: u32,
+    /// Why the last attempt did not.
+    pub last_error: Option<String>,
+    /// How long ago it was opened, by the clock of the catalogue.
+    pub open_for: Duration,
+    /// How long until it is due: until then it belongs to the request that
+    /// opened it, or the server waits to look again. Zero once due.
+    pub due_in: Duration,
+}
+
+/// One line of the audit trail: who, what, on which object, and how it
+/// went. Never data and never key material: it has no field for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLine {
+    /// The number of the request, the one the plugin receives too.
+    pub request: RequestId,
+    /// The name of the client. `None` when the server acts on its own, as
+    /// its task that settles the journal does.
+    pub client: Option<String>,
+    /// What was asked: the name of the operation.
+    pub operation: String,
+    /// The object it was about.
+    pub object: Option<ObjectId>,
+    /// How it went: `None` on the line written before the backend is
+    /// called, which says what is about to be tried.
+    pub outcome: Option<String>,
+}
+
+/// A line of the audit trail, as the catalogue has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Audited {
+    /// When it was written, by the clock of the catalogue.
+    pub at: SystemTime,
+    /// The line.
+    pub line: AuditLine,
+}
+
+/// Why the catalogue did not do what it was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// What was named is not there, for this tenant.
+    NotFound,
+    /// An object with this identifier exists.
+    AlreadyExists,
+    /// Another change won. Nothing was overwritten: read again, and try the
+    /// whole transaction again.
+    Conflict,
+    /// The object has an operation open in the journal.
+    Busy,
+    /// An earlier step of this transaction failed, so nothing of it is
+    /// saved.
+    Aborted,
+    /// A value the catalogue cannot hold, or a setting it cannot use. The
+    /// text says which and why, and never repeats the value.
+    Invalid(String),
+    /// The catalogue was made with another plugin.
+    WrongPlugin {
+        /// The plugin the catalogue was made with.
+        catalogue: String,
+        /// The plugin the server is configured with.
+        configured: String,
+    },
+    /// The catalogue was changed by a newer version of the server.
+    NewerSchema {
+        /// The last schema change the catalogue has.
+        catalogue: u32,
+        /// The last schema change this program knows.
+        program: u32,
+    },
+    /// The catalogue could not be reached, or failed. The text is for the
+    /// operator's log; it holds no password, no reference and no value.
+    Unavailable(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::NotFound => f.write_str("the catalogue has no such thing for this tenant"),
+            StoreError::AlreadyExists => {
+                f.write_str("the catalogue already has an object with this identifier")
+            }
+            StoreError::Conflict => {
+                f.write_str("another change to the catalogue won: read again and retry")
+            }
+            StoreError::Busy => f.write_str("the object has an operation open in the journal"),
+            StoreError::Aborted => f.write_str(
+                "an earlier step of this transaction failed: nothing of it is saved",
+            ),
+            StoreError::Invalid(why) => write!(f, "the catalogue cannot hold this: {why}"),
+            StoreError::WrongPlugin {
+                catalogue,
+                configured,
+            } => write!(
+                f,
+                "the catalogue was made with the plugin \"{catalogue}\" and the server is \
+                 configured with \"{configured}\": a catalogue belongs to one plugin"
+            ),
+            StoreError::NewerSchema { catalogue, program } => write!(
+                f,
+                "the catalogue is at schema change {catalogue} and this program knows up to \
+                 {program}: a newer server has used it, run that version or a later one"
+            ),
+            StoreError::Unavailable(why) => write!(f, "the catalogue is not available: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}

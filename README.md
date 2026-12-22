@@ -80,3 +80,8 @@ Version 0.1 is closed: a change to it takes a written decision
 ([decision 0009](docs/decisions/0009-contract-0-1-is-closed.md)).
 [`docs/contract-notes.md`](docs/contract-notes.md) says what changed in it
 on the way, and why.
+
+The catalogue, where the server keeps what it knows of every object, is
+PostgreSQL behind an interface. [`docs/catalogue.md`](docs/catalogue.md)
+describes its tables, its settings and how to run its tests, which need a
+PostgreSQL.

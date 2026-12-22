@@ -22,7 +22,7 @@ jobs:
   checks:
     name: fmt, repository rules, clippy, doc, tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,8 +43,19 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
+      # The tests of the catalogue need a PostgreSQL and fail without one
+      # (docs/catalogue.md). The script is the one used locally: the same
+      # image, pinned by its digest, with a password made for this run.
+      - name: Start PostgreSQL
+        run: |
+          eval "$(scripts/test-postgres.sh start)"
+          echo "::add-mask::$KMIPKIT_SERVER_TEST_POSTGRES"
+          echo "KMIPKIT_SERVER_TEST_POSTGRES=$KMIPKIT_SERVER_TEST_POSTGRES" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace --locked
+      - name: The log of PostgreSQL
+        if: failure()
+        run: docker logs kmipkit-server-test-postgres 2>&1 | tail -200
 
   # The Developer Certificate of Origin (CONTRIBUTING.md): every commit of
   # a pull request carries `Signed-off-by:` with the address of its author.

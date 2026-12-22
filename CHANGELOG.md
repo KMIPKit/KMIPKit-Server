@@ -35,3 +35,17 @@ released yet.
   the fake backend, on Cosmian KMS and on SoftHSM.
   [`docs/contract.md`](docs/contract.md) describes the whole contract for a
   vendor. A change to it now takes a written decision.
+- The catalogue: the interface `Store` of the core
+  (`kmipkit_server_core::store`) and its implementation on PostgreSQL,
+  `kmipkit-server-postgres`, with the tables `meta`, `objects`,
+  `attributes`, `journal`, `audit` and `schema_migrations`. An object, its
+  audit line and its row of the journal are saved together or not at all;
+  a change to an object names the version it read and is refused if the
+  object changed since; every query names its tenant; a catalogue made
+  with one plugin does not open with another, and one changed by a newer
+  server does not open with an older one. The connection to PostgreSQL is
+  over TLS unless the server is local. PostgreSQL 18 or later, through
+  the crate `postgres` (decisions 0010, 0011 and 0012).
+  [`docs/catalogue.md`](docs/catalogue.md) describes it.
+- The tests of the catalogue need a PostgreSQL and fail without one:
+  `scripts/test-postgres.sh start` runs it in a container.
