@@ -96,6 +96,8 @@ const RULES: &[Rule] = &[
     once(Tag::ActivationDate),
     many(Tag::AlternativeName),
     server(Tag::AlwaysSensitive),
+    server(Tag::CertificateLength),
+    server(Tag::CertificateType),
     once(Tag::Comment),
     server(Tag::CompromiseDate),
     server(Tag::CompromiseOccurrenceDate),
@@ -109,6 +111,7 @@ const RULES: &[Rule] = &[
     once(Tag::Description),
     server(Tag::DestroyDate),
     server(Tag::Digest),
+    server(Tag::DigitalSignatureAlgorithm),
     once(Tag::Extractable),
     once(Tag::Fresh),
     server(Tag::InitialDate),
@@ -122,7 +125,10 @@ const RULES: &[Rule] = &[
     many(Tag::NistKeyType),
     many(Tag::ObjectGroup),
     server(Tag::ObjectType),
-    server(Tag::OriginalCreationDate),
+    server(Tag::OpaqueDataType),
+    // Of the client in a Register, and of the server in a Create
+    // (section 4.38), which refuses it there.
+    once(Tag::OriginalCreationDate),
     once(Tag::ProcessStartDate),
     once(Tag::ProtectStopDate),
     once(Tag::ProtectionLevel),
@@ -135,6 +141,19 @@ const RULES: &[Rule] = &[
     server(Tag::UniqueIdentifier),
     once(Tag::UsageLimits),
 ];
+
+/// The rule of an attribute, if this server keeps it.
+fn rule(tag: Tag) -> Option<&'static Rule> {
+    // The parts of the names of a certificate (KMIP 2.1, section 4.6) are
+    // twenty-four tags in a row with one table of rules: the server sets
+    // them, from the certificate.
+    const PART: Rule = server(Tag::CertificateSubjectCn);
+    let parts = Tag::CertificateSubjectCn.value()..=Tag::CertificateIssuerDnQualifier.value();
+    if parts.contains(&tag.value()) {
+        return Some(&PART);
+    }
+    RULES.iter().find(|rule| rule.tag == tag)
+}
 
 /// The attributes a client gives for a new object, checked against the
 /// rules and written the way they are kept.
@@ -176,7 +195,7 @@ pub(super) fn given(attributes: &[Given]) -> Result<Vec<Given>, Refusal> {
                 false => attribute.tag().known(),
             };
             let name = tag.map_or("of an unknown tag", Enumeration::name);
-            let Some(rule) = tag.and_then(|tag| RULES.iter().find(|rule| rule.tag == tag)) else {
+            let Some(rule) = tag.and_then(rule) else {
                 let why = format!("this server does not keep the attribute {name}");
                 return Err(refusal(ResultReason::UnsupportedAttribute, why));
             };

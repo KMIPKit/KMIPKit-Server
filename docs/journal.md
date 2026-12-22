@@ -18,18 +18,21 @@ The one exception is written below, under "The three kinds of plugin".
 The code is `kmipkit_server_core::core` (the journal) and
 `kmipkit_server_core::gate` (the calls to the plugin). The reasons are in
 [decision 0017](decisions/0017-the-journal-and-the-gate.md). Today the
-journal carries *Create* of a symmetric key and *Destroy*, and the
-changes of state of a key whose backend has states of its own:
-*Activate* and *Revoke*
+journal carries *Create* of a symmetric key, *Register* of what has a
+secret, *Destroy* and *Obliterate*, and the changes of state of a key
+whose backend has states of its own: *Activate* and *Revoke*
 ([decision 0019](decisions/0019-a-change-of-state-and-the-backend.md)).
+A certificate and a public key have nothing in the backend: registering
+one, destroying it and removing it are one transaction of the catalogue
+each, with its audit line, and nothing can be cut in between.
 
 ## The steps
 
 | Step | What | Where |
 |---|---|---|
 | 1 | **The intention.** The row of the journal and the audit line with no outcome, in one transaction | Catalogue |
-| 2 | **The call.** `create_key` or `destroy_key`, with the deadline of the request | Backend |
-| 3 | **The result.** What changes in the catalogue (the new object; or the state *Destroyed* and no reference), the audit line with the outcome and the end of the row, in one transaction | Catalogue |
+| 2 | **The call.** `create_key`, `import_key` or `destroy_key`, with the deadline of the request | Backend |
+| 3 | **The result.** What changes in the catalogue (the new object; or the state *Destroyed* and no reference; or, for an *Obliterate*, no object), the audit line with the outcome and the end of the row, in one transaction | Catalogue |
 
 - The identifier of a new object is made by the server before step 1: a
   random UUID. It is the label of the key in the backend, and what the
@@ -55,7 +58,14 @@ against a real PostgreSQL and the fake backend, each behind a wrapper that
 fails on purpose. Every test ends by checking that no row is open and that
 the keys of the backend are exactly those of the objects of the catalogue.
 
-### *Create*
+### *Create* and *Register*
+
+A *Register* of an object with a secret is a creation whose call is
+`import_key`, in a row of kind `import`: every row of this table is its
+own, and the task undoes it the same way
+(`a_register_that_is_cut_leaves_no_key_and_no_object`, in
+`tests/register.rs`). The journal never repeats it either: the client has
+the key, and registers it again.
 
 | Where it is cut | The client is told | What is left | Who repairs it | Test |
 |---|---|---|---|---|
@@ -85,6 +95,22 @@ the keys of the backend are exactly those of the objects of the catalogue.
 
 A client that was told a destruction failed may find the object destroyed
 a moment later. That is the rule: it asked to destroy it.
+
+### *Obliterate*
+
+An *Obliterate* of an object with a key is a *Destroy* whose last step
+deletes the object instead of saying it is destroyed: the same row, the
+same call. So every row of the table of *Destroy* is its own, with one
+difference: **the task does not know that a row was an *Obliterate***.
+It finishes it as a destruction.
+
+| Where it is cut | The client is told | What is left | Who repairs it | Test |
+|---|---|---|---|---|
+| Nobody knows whether the backend destroyed; or it did, and step 3 is not saved | *General Failure* | The object, with its key or without | The task finishes the destruction: the object is *Destroyed*, and still there. The client asks again, and an object with no key is removed in one transaction | `an_obliterate_that_is_cut_leaves_the_object_destroyed_and_is_asked_again` |
+
+The audit lines and the rows of the journal of an object that was
+removed stay
+(`obliterate_removes_the_object_and_its_key_and_the_audit_trail_stays`).
 
 ### A change of state: *Activate* and *Revoke*
 
@@ -255,8 +281,8 @@ the configuration file ([`configuration.md`](configuration.md)).
 
 ## What it does not do yet
 
-- *Register*, *Create Key Pair* and the changes of attributes: the
-  journal has their kinds, and they arrive with their operations.
+- *Create Key Pair* and the changes of attributes: the journal has
+  their kinds, and they arrive with their operations.
 - A change of state by a date is not taken to a backend that keeps
   *State*: such a backend gets no date
   ([`objects.md`](objects.md)).

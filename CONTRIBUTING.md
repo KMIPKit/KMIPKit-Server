@@ -107,8 +107,12 @@ at the commit `.github/workflows/ci.yml` names.
 cargo build --manifest-path ../KMIPKit/Cargo.toml -p kmipkit-oasis-player --locked
 export KMIPKIT_OASIS_PLAYER="$PWD/../KMIPKit/target/debug/kmipkit-oasis-player"
 export KMIPKIT_OASIS_CASES="$PWD/../KMIPKit/tests/vectors/oasis"
-cargo test -p kmipkit-server --locked --test server -- --ignored
+cargo test -p kmipkit-server --locked --test server -- --ignored --nocapture
 ```
+
+A second one, ignored too, plays every mandatory case of the first stage
+and prints which pass: it fails for nothing, and is the table to look at
+before and after a piece that should pass more of them.
 
 `git config core.hooksPath .githooks` turns on a hook that runs the first
 two before each push.

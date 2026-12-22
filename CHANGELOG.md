@@ -131,3 +131,16 @@ released yet.
   [`docs/journal.md`](docs/journal.md)). A client needs `Activate` and
   `Revoke` among its `operations`. The case SKLC-M-2 of KMIP 2.0, 2.1 and
   3.0 passes, in continuous integration.
+- *Register*, *Get* and *Obliterate*. A symmetric key, a secret datum and
+  an opaque object are registered in the backend, through the journal; a
+  public key and an X.509 certificate, in the catalogue, which keeps
+  nothing secret: what cannot be seen to be a public key is not taken as
+  one. *Get* gives an object in the format it was registered in, and
+  refuses one that is sensitive, not extractable or destroyed. The server
+  computes the *Digest* of what is registered, and reads the attributes
+  of a certificate from it. *Destroy* also destroys an object the
+  catalogue keeps whole. *Obliterate*, of KMIP 3.0, removes an object
+  with its key and its attributes, and leaves its audit trail; a client
+  needs `Obliterate` among its `operations`, as it needs `Register` and
+  `Get` (decision 0020, and "What an object is made of" in
+  [`docs/objects.md`](docs/objects.md)).

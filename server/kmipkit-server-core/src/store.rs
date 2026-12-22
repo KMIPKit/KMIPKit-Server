@@ -224,8 +224,10 @@ pub struct Object {
     pub class: Option<KeyClass>,
     /// The format it was registered in, if it was registered.
     pub format: Option<Enumerated<KeyFormatType>>,
-    /// What of it is public and is kept here: the public key of a key
-    /// pair, a certificate. Never anything secret.
+    /// What of it is not secret, which the core writes and reads: the
+    /// object as KMIP writes it, without the secret the plugin keeps. A
+    /// certificate and a public key are whole here. Never anything
+    /// secret.
     pub public: Option<Vec<u8>>,
     /// Its attributes, in the order the core gives them.
     pub attributes: Vec<Attribute>,

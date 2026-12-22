@@ -106,8 +106,14 @@ by this interface. What it holds of a key is the reference of the plugin,
 which only the plugin understands. A plugin that keeps its keys inside
 the reference, as the software plugin does, wraps them itself before the
 server sees them: what reaches the table is already wrapped. Secret data
-and opaque objects go to the plugin too. The public part of a key pair
-and certificates are kept here, and are public.
+and opaque objects go to the plugin too.
+
+The column `public_part` is the object as KMIP 2.1 writes it, in TTLV,
+**without its secret**: its type, its format, the algorithm and the
+length it came with. A public key and a certificate have nothing secret
+and are whole there, in the clear. The core writes it and reads it
+([`objects.md`](objects.md), "What an object is made of"); a destroyed
+object has none.
 
 A reference is still not shown: no error and no log holds one.
 

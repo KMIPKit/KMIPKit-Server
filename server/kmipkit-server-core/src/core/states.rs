@@ -197,13 +197,9 @@ impl Core {
         // an object that had none, so what is read here still holds when
         // the change is made; one that is destroyed meanwhile is seen then.
         let of_the_backend = self.keeps_state()
-            && match self.look(call, id) {
-                Ok(stored) => stored.object.key.is_some(),
-                // Not there, or not this client's: answered below, with
-                // its line, as any refusal.
-                Err(refused) if refused.reason == ResultReason::ObjectNotFound => false,
-                // The catalogue failed: nothing is known of the object,
-                // and nothing is done to it.
+            && match self.keyed(call, id) {
+                Ok(keyed) => keyed,
+                // The catalogue failed: nothing is done to the object.
                 Err(refused) => return self.answer(call, id, Err(refused)),
             };
         if of_the_backend {
@@ -218,7 +214,7 @@ impl Core {
         self.alter(call, id, |stored| {
             let (change, mut object) = wanted(stored)?;
             change.apply(&mut object)?;
-            Ok(object)
+            Ok(Some(object))
         })
     }
 

@@ -24,6 +24,7 @@ use crate::store::{AuditLine, ObjectId, Store, StoreError, Transaction};
 
 mod attributes;
 mod journal;
+mod material;
 mod operations;
 mod states;
 
@@ -102,9 +103,12 @@ impl Core {
         }
         // What only the catalogue answers is offered whatever the backend.
         operations.extend([
+            Operation::Register,
+            Operation::Get,
             Operation::GetAttributes,
             Operation::Activate,
             Operation::Revoke,
+            Operation::Obliterate,
         ]);
         Core {
             store,
@@ -312,6 +316,9 @@ impl Operations for Core {
         match call.item.operation.known() {
             Some(Operation::Create) => self.create(call),
             Some(Operation::Destroy) => self.destroy(call),
+            Some(Operation::Register) => self.register(call),
+            Some(Operation::Get) => self.get(call),
+            Some(Operation::Obliterate) => self.obliterate(call),
             Some(Operation::GetAttributes) => self.get_attributes(call),
             Some(Operation::Activate) => self.activate(call),
             Some(Operation::Revoke) => self.revoke(call),

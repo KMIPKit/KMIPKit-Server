@@ -576,8 +576,50 @@ The contract is closed, so none of this changed it.
 - **`keeps` with *Cryptographic Usage Mask*** has no consequence yet: the
   mask reaches the backend in `create_key`, and nothing changes it later.
 
+### `import_key` and `export_key`, when the core came to call them
+
+Written with *Register* and *Get*
+([decision 0020](decisions/0020-an-object-in-two-parts-and-obliterate.md)).
+The contract is closed, so none of this changed it.
+
+- **A secret datum and an opaque object have no *Cryptographic Usage
+  Mask*** in the test cases of the Baseline Server, and `ImportKey::usage`
+  is not optional. They are imported with the empty mask. A backend that
+  keeps *Cryptographic Usage Mask* then has a secret that may be used for
+  nothing, which is right for a password.
+- **Their size is `length_bits`**, eight times their bytes, with no
+  algorithm. The software plugin and the fake take them so. The software
+  plugin refuses an opaque object of no bytes, `UnsupportedParameters`,
+  which a client reads as *Unsupported Cryptographic Parameters*: a
+  strange answer for an empty object, and the contract does not say what
+  the least size is.
+- **`KeyFacts::digests` is not used after `import_key`.** The material
+  passed through the core, which hashes it in the format it came in: the
+  plugin knows one format, and not that one.
+- **`export_key` gives the bytes and their class**, and the core checks
+  the class against the object before it gives them to a client. A key
+  the backend does not give (`NotExtractable`) is *Not Extractable* for
+  the client, whatever the attribute *Extractable* says.
+- **A backend that does not import** answers `NotSupported`, *Operation
+  Not Supported* for the client. *Register* is offered in *Query* all the
+  same, because a certificate and a public key need no backend. The
+  capabilities do say which classes a backend imports
+  (`Support::keys(Call::ImportKey, ..)`), and *Query* has no place to
+  say "Register, but not of keys".
+- **Nothing tells a backend that keeps *Fresh* or any attribute but
+  *State* that it changed.** `keeps` may name them, and no call carries
+  them: for contract 0.2, with the first plugin that keeps attributes.
+
 ### Different from the design
 
+- **A registered object is kept in two parts, and the catalogue has the
+  one that is not secret** in `public_part`, a public key and a
+  certificate whole. Section 8.2 has that column for "the public part of
+  a key pair, a certificate"; it now also has the type and the format of
+  everything, so that *Get* gives an object as it came.
+- **An *Obliterate* that is cut is finished as a *Destroy*** by the task,
+  and asked again by the client (section 12.1 said "through the journal,
+  as *Destroy*", and no more). The journal has no kind of row for it.
 - **A change of state by a date is not taken to the backend** (section
   3.6 says every change is). See above.
 - **"The more restrictive state wins and is in the report"** (section
