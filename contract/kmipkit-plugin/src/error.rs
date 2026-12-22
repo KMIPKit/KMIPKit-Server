@@ -79,6 +79,13 @@ pub enum ErrorKind {
     /// The cryptographic operation itself failed: a tag that does not
     /// verify, a padding that is wrong.
     CryptoFailure,
+    /// The settings of the plugin are wrong, or the backend refuses what
+    /// they say: a text that is not the settings, a file that is not there,
+    /// a PIN the device does not take. Only
+    /// [`open`](crate::Plugin::open) answers it. The administrator must
+    /// change the configuration: the server does not start, and does not
+    /// try again by itself, because a wrong PIN tried again locks a token.
+    BadSettings,
     /// Anything else, a defect of the plugin included.
     Internal,
 }
@@ -91,8 +98,10 @@ impl ErrorKind {
     /// [`OutcomeUnknown`](ErrorKind::OutcomeUnknown) *Protection Storage
     /// Unavailable*; in any other operation they are *General Failure*.
     ///
-    /// `None` for [`AlreadyExists`](ErrorKind::AlreadyExists), which never
-    /// reaches a client: the server treats it as a repeat.
+    /// `None` for the two kinds that never reach a client:
+    /// [`AlreadyExists`](ErrorKind::AlreadyExists), which the server treats
+    /// as a repeat, and [`BadSettings`](ErrorKind::BadSettings), with which
+    /// the server does not start.
     ///
     /// ```
     /// use kmipkit_plugin::ErrorKind;
@@ -111,7 +120,7 @@ impl ErrorKind {
             ErrorKind::WrongState => ResultReason::WrongKeyLifecycleState,
             ErrorKind::NotExtractable => ResultReason::NotExtractable,
             ErrorKind::KeyNotFound => ResultReason::KeyValueNotPresent,
-            ErrorKind::AlreadyExists => return None,
+            ErrorKind::AlreadyExists | ErrorKind::BadSettings => return None,
             ErrorKind::NoSpace => ResultReason::ServerLimitExceeded,
             ErrorKind::Unavailable | ErrorKind::OutcomeUnknown if creating => {
                 ResultReason::ProtectionStorageUnavailable
@@ -183,8 +192,10 @@ mod tests {
             assert_eq!(kind.result_reason(true), Some(creating), "{kind:?}");
             assert_eq!(kind.result_reason(false), Some(otherwise), "{kind:?}");
         }
-        assert_eq!(K::AlreadyExists.result_reason(true), None);
-        assert_eq!(K::AlreadyExists.result_reason(false), None);
+        for kind in [K::AlreadyExists, K::BadSettings] {
+            assert_eq!(kind.result_reason(true), None);
+            assert_eq!(kind.result_reason(false), None);
+        }
     }
 
     #[test]

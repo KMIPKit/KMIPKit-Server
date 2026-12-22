@@ -189,7 +189,7 @@ impl Settings {
         ];
         let wrong = |why: String| {
             error(
-                ErrorKind::Internal,
+                ErrorKind::BadSettings,
                 format!("the settings of the bridge: {why}"),
             )
         };

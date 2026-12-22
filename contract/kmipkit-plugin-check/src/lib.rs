@@ -29,7 +29,9 @@
 //! # The checks
 //!
 //! 1. What is declared works, and what is not declared answers
-//!    `NotSupported`. The capabilities do not contradict themselves.
+//!    `NotSupported`. The capabilities do not contradict themselves. `open`
+//!    answers `BadSettings` to settings that are not JSON, unless the plugin
+//!    reads none.
 //! 2. The facts `create_key` gives are what was asked, and `describe_key`
 //!    gives the same.
 //! 3. A reference is good after the backend is closed and opened again; and

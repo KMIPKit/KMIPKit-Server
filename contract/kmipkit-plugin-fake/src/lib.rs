@@ -82,6 +82,8 @@ const STREAM_LIFE: Duration = Duration::from_secs(60);
 pub enum Fault {
     /// `random` gives one byte less than asked (1).
     ShortRandom,
+    /// `open` answers `Internal` to settings that are not its settings (1).
+    SettingsAsInternal,
     /// `describe_key` states another size than the creation did (2).
     FactsDiffer,
     /// The keys are lost when the backend is closed (3).
@@ -186,10 +188,18 @@ impl Plugin for FakePlugin {
         PluginInfo::new("fake", "KMIPKit", env!("CARGO_PKG_VERSION"))
     }
 
-    /// Opens a backend on the keys of the plugin. The settings are not
-    /// read. A server that speaks another version of the contract is
-    /// refused.
+    /// Opens a backend on the keys of the plugin. The fake has no setting:
+    /// its settings are the empty object, `{}`, and anything else is
+    /// [`BadSettings`](ErrorKind::BadSettings). A server that speaks
+    /// another version of the contract is refused.
     fn open(&self, config: &Config) -> Result<Box<dyn Backend>, BackendError> {
+        if config.settings.trim() != "{}" {
+            let kind = match self.fault {
+                Some(Fault::SettingsAsInternal) => ErrorKind::Internal,
+                _ => ErrorKind::BadSettings,
+            };
+            return Err(error(kind, "the fake has no setting: write {}"));
+        }
         if !self.info().contract.contains(&config.core) {
             return Err(error(
                 ErrorKind::NotSupported,
