@@ -279,7 +279,7 @@ escaped: a client cannot write a line of its own in the log.
 
 | What arrives | The answer |
 |---|---|
-| A request in KMIP 2.0, 2.1 or 3.0 | A response in the same version, with *Time Stamp* and *Server Correlation Value* |
+| A request in KMIP 2.0, 2.1 or 3.0 | A response in the same version, with *Time Stamp*, and with *Server Correlation Value* unless the request has a *Client Correlation Value*, as the OASIS test cases have it (decision 0017). The log has both, at `debug` |
 | A request in another version, KMIP 1.x among them | *Unsupported Protocol Version*, in the nearest version the server speaks: 2.0 for KMIP 1.x. The connection stays open |
 | What is not a request | *Invalid Message*, in KMIP 2.0 if it does not say its version |
 | A batch | Its items in order. After a failure the batch stops, or goes on if the request says *Continue* |

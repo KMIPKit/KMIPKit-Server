@@ -244,6 +244,14 @@ impl Responder {
             header: response_header(version, correlation),
             batch_items: Vec::new(),
         };
+        // A client that names its request is answered with no name of the
+        // server's: the response of an OASIS case has a *Server Correlation
+        // Value* when its request has no *Client Correlation Value*, and
+        // the Profiles permit no other item in a header (decision 0017).
+        // The log has both on one line.
+        if header.client_correlation_value.is_some() {
+            response.header.server_correlation_value = None;
+        }
         if let Some(refusal) = unsupported(request) {
             // The whole request is refused: every item of it fails.
             response.batch_items = request
@@ -519,7 +527,8 @@ fn not_supported(operation: Enumerated<Operation>) -> Refusal {
     Refusal::new(ResultReason::OperationNotSupported, why)
 }
 
-/// Every response has a *Time Stamp* and a *Server Correlation Value*.
+/// A *Time Stamp* and a *Server Correlation Value*. `answer` takes the
+/// second away from the response to a request that names itself.
 fn response_header(version: Version, correlation: &str) -> ResponseHeader {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(i64::MAX));

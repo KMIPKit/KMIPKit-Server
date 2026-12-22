@@ -109,12 +109,11 @@ fn bytes(request: &RequestMessage) -> Vec<u8> {
 }
 
 /// The response to these bytes, which is always a response the library
-/// reads, with its *Time Stamp* and its *Server Correlation Value*.
+/// reads, with its *Time Stamp*.
 fn answer_to(responder: &Responder, client: &str, request: &[u8]) -> ResponseMessage {
     let response = responder.respond(&who(client), request);
     let response = ResponseMessage::decode(&ttlv::decode(&response).unwrap()).unwrap();
     assert!(response.header.time_stamp > 1_700_000_000);
-    assert!(response.header.server_correlation_value.is_some());
     response
 }
 
@@ -168,9 +167,27 @@ fn every_response_has_a_time_stamp_and_a_correlation_value_of_its_own() {
         let request = request(version, vec![item(Operation::DiscoverVersions)]);
         let first = send(&door, &request).header.server_correlation_value;
         let second = send(&door, &request).header.server_correlation_value;
+        assert!(first.is_some());
         assert_ne!(first, second);
-        // A refusal has them too: `answer_to` looks.
-        answer_to(&door, "lab", b"not a message");
+        // A refusal has them too.
+        let refused = answer_to(&door, "lab", b"not a message");
+        assert!(refused.header.server_correlation_value.is_some());
+    }
+}
+
+/// As the OASIS cases have it: SKFF-M-1 names its requests and its
+/// responses have no *Server Correlation Value*; BL-M-1 does not, and they
+/// have one.
+#[test]
+fn a_request_that_brings_its_own_correlation_value_is_answered_with_none() {
+    let door = door();
+    for version in Version::ALL {
+        let mut named = request(version, vec![item(Operation::DiscoverVersions)]);
+        named.header.client_correlation_value = Some("SKFF-M-1 step=0".to_owned());
+        let header = send(&door, &named).header;
+        assert_eq!(header.server_correlation_value, None);
+        assert_eq!(header.client_correlation_value, None);
+        assert!(header.time_stamp > 1_700_000_000);
     }
 }
 

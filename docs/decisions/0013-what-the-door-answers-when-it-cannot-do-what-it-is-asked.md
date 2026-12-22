@@ -73,7 +73,9 @@ named.
 9. **Every response has *Time Stamp* and *Server Correlation Value*.** The
    value is `<run>-<number>`: 64 random bits taken when the server starts,
    in hexadecimal, and the number of the request. The log has it on every
-   line about the request.
+   line about the request. (Decision 0017 changed this for a request that
+   has a *Client Correlation Value*: its response has none of the
+   server's.)
 10. **Query tells what the server does today.** The operations are the
     four of the door and what the rest of the core lists, and no operation
     is performed that is not listed. The other functions answer nothing

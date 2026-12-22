@@ -147,11 +147,70 @@ Usage Mask*, each once. Any other is refused with *Unsupported
 Attribute* until the model of attributes exists: an attribute accepted
 and not kept would be a lie.
 
+### The program
+
+`kmipkit-server run` opens the catalogue, then the plugin, then the door,
+and stops at the first that fails: a catalogue made with another plugin
+stops the server before that plugin is opened. The plugins are compiled
+in, and `plugin.name` chooses one; today there is one, `software`.
+
+The settings of the plugin are written in the YAML of the server, under
+`plugin.settings`, and given to the plugin as the JSON document the
+contract asks for. A value without quotes that is a whole number, `true`
+or `false` is that in JSON, and any other is a text; a value between
+quotes is a text. A path of the software plugin that is not absolute is
+taken from the folder of the configuration file, as every other path of
+the file is, because the plugin takes only absolute ones. `validate`
+checks them and opens nothing.
+
+A master key is made by `kmipkit-server create-master-key <new file>`
+and by nothing else: a server that made one when it found none would
+start, after a restore that forgot the file, with a key that opens
+nothing.
+
+### A request that has a *Client Correlation Value* is answered without a *Server Correlation Value*
+
+It changes point 9 of decision 0013, which gave one to every response.
+
+The OASIS cases compare whole responses, and the Profiles say which
+differences are permitted: the value of a *Server Correlation Value*,
+not whether it is there ("Other variations not explicitly noted in this
+section SHALL be deemed non-conformant", KMIP Profiles 2.1, section 4.1).
+The cases do not agree with each other. Of their 3,732 responses, 3,092
+answer a request that has a *Client Correlation Value* and have none of
+the server's (SKFF-M among them); 528 answer one that has none and have
+it (BL-M, the baseline); 90 have both and 22 neither. No rule passes
+them all. This one passes 264 of the 267 mandatory cases of the
+Profiles as far as this item goes; "always" passes 48 and "never" 218.
+
+The specification asks for the value with a SHOULD (KMIP 2.1, section
+9.10), and the server keeps what it is for: the log has the two values on
+one line, and the audit trail has the number of the request. A response
+the server cannot write, and the refusal of what is not a message, still
+have it.
+
+Left for later: AX-M-1-30, AX-M-2-30 and CS-BC-M-GCM-3-20 are the three
+mandatory cases the rule does not pass, and the test case of the
+correlation value itself, TC-CS-CORVAL-1, expects both values.
+
+### The OASIS cases are played in continuous integration, and are not here
+
+SKFF-M-1 to SKFF-M-4 of KMIP 2.0, 2.1 and 3.0 are played against the
+program with the software plugin and a real catalogue, by
+`kmipkit-oasis-player` (KMIPKit, decision 0051 there). The player is not
+published and the cases are documents of OASIS that KMIPKit carries
+unchanged. Neither is copied here and neither is a dependency: the job
+checks out KMIPKit at a pinned commit, builds the player there, and a
+test of the program that is ignored without them runs it. `deny.toml`
+does not change.
+
 ### Dependencies
 
-None is added to what the server ships. The tests of the core use the
-catalogue on PostgreSQL and the fake backend, as development
-dependencies: packages of this repository.
+The program names `serde_json`, to write the settings of the plugin as
+JSON. It was already in what the server ships: the software plugin reads
+its settings with it. Nothing else is added. The tests of the core and
+of the program use the catalogue on PostgreSQL and the fake backend, as
+development dependencies: packages of this repository.
 
 ## Consequences
 

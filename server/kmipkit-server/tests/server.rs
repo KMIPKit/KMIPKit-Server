@@ -513,6 +513,72 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
 }
 
+/// The OASIS cases that create a symmetric key and destroy it, SKFF-M-1 to
+/// 4 of the profiles of KMIP 2.0, 2.1 and 3.0, played by
+/// `kmipkit-oasis-player` against the server with the software plugin.
+///
+/// The player and the cases are of the repository of KMIPKit, and neither
+/// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
+/// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
+/// of the continuous integration sets both (`CONTRIBUTING.md`).
+#[test]
+#[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
+fn the_oasis_cases_that_create_and_destroy_a_symmetric_key_pass() {
+    let variable = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let (player, cases) = (
+        variable("KMIPKIT_OASIS_PLAYER"),
+        variable("KMIPKIT_OASIS_CASES"),
+    );
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let (certificate, key) = folder.lab.write(&folder.path, "lab");
+    let (server, said, mut log, port) = folder.start(&folder.served(&catalogue));
+
+    let mut reports = Vec::new();
+    for (profiles, version) in [
+        ("2.0/kmip-profiles-v2.0-os", "2.0"),
+        ("2.1/kmip-profiles-v2.1-os", "2.1"),
+        ("3.0/kmip-profiles-v3.0", "3.0"),
+    ] {
+        let mandatory = format!("{cases}/{profiles}/test-cases/kmip-v{version}/mandatory");
+        let mut play = Command::new(&player);
+        play.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
+        play.arg("--ca").arg(folder.path.join("clients-ca.pem"));
+        play.arg("--cert").arg(&certificate).arg("--key").arg(&key);
+        play.args(["--cases", &mandatory]);
+        for case in 1..=4 {
+            play.args([
+                "--only",
+                &format!("SKFF-M-{case}-{}", version.replace('.', "")),
+            ]);
+        }
+        let played = play.output().unwrap();
+        let report = String::from_utf8_lossy(&played.stdout);
+        let errors = String::from_utf8_lossy(&played.stderr);
+        reports.push(format!("KMIP {version}:\n{report}{errors}"));
+    }
+    // The server is stopped before anything is said of the cases: one left
+    // running would keep the output of the test open.
+    stop(server, said, &mut log);
+    for report in reports {
+        println!("{report}");
+        assert!(report.contains("4 cases: 4 passed, 0 failed"), "{report}");
+    }
+    assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
+
+    // Twelve keys were made, and none is left.
+    let mut sql = catalogue.client();
+    let mut count = |query: &str| -> i64 { sql.query_one(query, &[]).unwrap().get(0) };
+    assert_eq!(count("SELECT count(*) FROM objects WHERE state = 5"), 12);
+    assert_eq!(
+        count("SELECT count(*) FROM objects WHERE key_ref IS NOT NULL"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM journal WHERE phase <> 'done'"),
+        0
+    );
+}
+
 /// What the server says when it does not start.
 fn does_not_start(folder: &Folder, configuration: &str) -> String {
     let output = folder.command("run", configuration).output().unwrap();

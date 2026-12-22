@@ -180,13 +180,14 @@ Every call to the plugin goes through `Gate`:
 
 ## Settings
 
-They are fields of `kmipkit_server_core::core::Settings`.
+They are fields of `kmipkit_server_core::core::Settings`, and settings of
+the configuration file ([`configuration.md`](configuration.md)).
 
-| What | Default | Why |
-|---|---|---|
-| The time one call to the plugin may take, its wait for a place included | 30 seconds | A cloud KMS answers in tenths of a second; a busy HSM in seconds |
-| How often the task runs | 5 seconds | A row that was left to it is settled soon |
-| How long the task keeps looking for the key of a creation whose outcome nobody knows | 300 seconds | A real server was seen to create a key six seconds after the plugin gave up ([`contract-notes.md`](contract-notes.md)). Shorter, and a key that arrives late is an orphan |
+| What | Setting | Default | Why |
+|---|---|---|---|
+| The time one call to the plugin may take, its wait for a place included | `plugin.timeout_seconds` | 30 seconds | A cloud KMS answers in tenths of a second; a busy HSM in seconds |
+| How often the task runs | `journal.interval_seconds` | 5 seconds | A row that was left to it is settled soon |
+| How long the task keeps looking for the key of a creation whose outcome nobody knows | `journal.look_for_seconds` | 300 seconds | A real server was seen to create a key six seconds after the plugin gave up ([`contract-notes.md`](contract-notes.md)). Shorter, and a key that arrives late is an orphan |
 
 ## What it does not do yet
 
