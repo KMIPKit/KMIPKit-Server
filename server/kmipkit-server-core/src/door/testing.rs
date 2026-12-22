@@ -1,5 +1,6 @@
 //! Certificates for the tests of the door, made when a test runs: no key
-//! is kept in the repository.
+//! is kept in the repository. And the door without a connection, for the
+//! tests of what is behind it.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -136,4 +137,34 @@ fn make(name: &str, issuer: Option<&Identity>, days: (i64, i64)) -> Result<Ident
         certificate: certificate.build(),
         key,
     })
+}
+
+/// The door without a connection: what it answers a request of a client
+/// it has let in, with the limits of [`Limits::default`](super::Limits).
+pub struct Desk(super::request::Responder);
+
+impl Desk {
+    /// A door in front of these operations.
+    pub fn new(
+        permissions: Box<dyn super::Permissions>,
+        operations: Box<dyn super::Operations>,
+    ) -> Desk {
+        let limits = super::Limits::default();
+        let mut sizes = kmipkit::ttlv::Limits::default();
+        sizes.max_message_size = limits.max_request_bytes;
+        sizes.max_depth = limits.max_depth;
+        Desk(super::request::Responder {
+            limits: sizes,
+            max_batch_items: limits.max_batch_items,
+            permissions,
+            operations,
+            run: 0x7E57,
+            answered: std::sync::atomic::AtomicU64::new(1),
+        })
+    }
+
+    /// The response to a request of `client`, as its bytes in TTLV.
+    pub fn answer(&self, client: &kmipkit_plugin::Client, request: &[u8]) -> Vec<u8> {
+        self.0.respond(client, request)
+    }
 }

@@ -1,0 +1,365 @@
+//! The core: the door, the catalogue and the plugin, joined by the
+//! journal.
+//!
+//! [`Core`] is what the door gives the operations it does not perform
+//! itself. An operation that changes something in the backend goes through
+//! the journal (the module `journal`, and `docs/journal.md`): the
+//! intention is saved, the backend is called, and the result is saved, so
+//! that whatever cuts it in between leaves a row that says what to finish
+//! or undo. [`Core::run`] is the task that does it.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use kmipkit::s2c::Refusal;
+use kmipkit::spec::{Operation, ResultReason};
+use kmipkit::ttlv::Ttlv;
+use kmipkit_plugin::{BackendError, Call as Declared, Context, DestroyKind, ErrorKind, Health};
+
+use crate::door::{Call, Operations};
+use crate::gate::Gate;
+use crate::store::{AuditLine, ObjectId, Store, StoreError, Transaction};
+
+mod journal;
+mod operations;
+
+/// The one tenant, while the server has one.
+const TENANT: &str = Context::DEFAULT_TENANT;
+
+/// How many times a transaction is tried again when another change wins
+/// (decision 0012: `Conflict` is ordinary).
+const CONFLICT_RETRIES: u32 = 5;
+
+/// How many times, and how far apart, the catalogue is read again after a
+/// failure that does not say whether a transaction was saved.
+const READ_AGAIN: u32 = 2;
+const READ_AGAIN_EVERY: Duration = Duration::from_millis(200);
+
+/// What the operator decides of the core. Each is a setting of the
+/// configuration file, with this default (`docs/configuration.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// How long one call to the plugin may take, its wait for a place
+    /// among the calls of the others included. 30 seconds.
+    pub call_timeout: Duration,
+    /// How often the task of the journal looks at what was left half done,
+    /// and at the health of the backend. 5 seconds.
+    pub journal_interval: Duration,
+    /// How long the journal keeps looking for a key in the backend, after
+    /// a creation whose outcome nobody knows, before it decides that
+    /// nothing was made. 300 seconds: a real server was seen to create a
+    /// key six seconds after the plugin gave up.
+    pub journal_look_for: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            call_timeout: Duration::from_secs(30),
+            journal_interval: Duration::from_secs(5),
+            journal_look_for: Duration::from_secs(300),
+        }
+    }
+}
+
+/// The catalogue and the plugin of a server, and what joins them.
+pub struct Core {
+    store: Box<dyn Store>,
+    gate: Gate,
+    settings: Settings,
+    /// What [`Operations::list`] answers: what this backend can do.
+    operations: Vec<Operation>,
+    /// The objects a thread of this process is changing in the backend.
+    /// The catalogue says the same to every node, by the time a row of the
+    /// journal is due; this says it exactly, inside one process, so that
+    /// the task never calls the backend about a key while a request does.
+    working: Mutex<HashSet<ObjectId>>,
+}
+
+impl Core {
+    /// Joins a catalogue, opened with the name of the plugin, and the
+    /// backend that plugin opened.
+    pub fn new(store: Box<dyn Store>, gate: Gate, settings: Settings) -> Core {
+        // *Query* says what this plugin declares (decision 0007).
+        let capabilities = gate.capabilities();
+        let mut operations = Vec::new();
+        if capabilities.declares(Declared::CreateKey) {
+            operations.push(Operation::Create);
+        }
+        // A backend that erases a key some days later is accepted "only if
+        // the configuration allows it" (the contract), and no setting
+        // allows it yet: its keys are not destroyed through KMIP.
+        match capabilities.destroy {
+            DestroyKind::Immediate => operations.push(Operation::Destroy),
+            _ => log::warn!(
+                "the backend destroys its keys later, which this server does not accept yet: \
+                 Destroy is not offered"
+            ),
+        }
+        Core {
+            store,
+            gate,
+            settings,
+            operations,
+            working: Mutex::default(),
+        }
+    }
+
+    /// The plugin of the server.
+    pub fn gate(&self) -> &Gate {
+        &self.gate
+    }
+
+    /// The task of the server: until `stop` is set, a [`pass`](Core::pass)
+    /// now and one every [`Settings::journal_interval`].
+    pub fn run(&self, stop: &AtomicBool) {
+        let mut before = Health::Ok;
+        while !stop.load(Ordering::SeqCst) {
+            let health = self.pass();
+            if health != before {
+                match &health {
+                    Health::Ok => log::info!("the backend is well again"),
+                    Health::Degraded(why) => log::warn!("the backend is degraded: {why}"),
+                    Health::Down(why) => log::error!(
+                        "the backend is down: {why}. What needs it fails until it is back"
+                    ),
+                }
+                before = health;
+            }
+            let until = Instant::now() + self.settings.journal_interval;
+            while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// One pass of the task: asks the backend how it is and, unless it is
+    /// down, settles the rows of the journal that are due. Only then do
+    /// requests reach a backend that was down: what it left half done is
+    /// settled before it is used again.
+    pub fn pass(&self) -> Health {
+        let health = self
+            .gate
+            .ask_health(Instant::now() + self.settings.call_timeout);
+        if !matches!(health, Health::Down(_)) {
+            self.settle();
+            self.gate.reopen();
+        }
+        health
+    }
+
+    /// One transaction, whole, tried again while another change wins.
+    fn transact<T>(
+        &self,
+        work: impl Fn(&mut dyn Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut tries = 0;
+        loop {
+            let mut transaction = self.store.begin()?;
+            let done = match work(&mut *transaction) {
+                Ok(value) => transaction.commit().map(|()| value),
+                Err(error) => Err(error),
+            };
+            match done {
+                Err(StoreError::Conflict) if tries < CONFLICT_RETRIES => tries += 1,
+                done => return done,
+            }
+        }
+    }
+
+    /// Saves `work`, and when its commit fails finds out whether it was
+    /// saved all the same.
+    ///
+    /// A commit that is cut half way, the connection lost while it was on
+    /// its way, may have been saved or not, and **may still be saved**:
+    /// the catalogue may be at it when it is read on another connection.
+    /// So nothing is decided by reading alone. First `held` writes, in a
+    /// transaction that is never saved, something the lost transaction
+    /// wrote too, its row of the journal: the catalogue answers that write
+    /// only when the lost transaction is over, saved or not (`store`,
+    /// rule 3; `tests/journal.rs` holds PostgreSQL to it). Only then
+    /// `saved` reads what the catalogue has.
+    ///
+    /// When the catalogue cannot be asked either, the answer is
+    /// [`Saved::Unknown`], which the caller must treat as both.
+    fn save<T>(
+        &self,
+        work: impl Fn(&mut dyn Transaction) -> Result<T, StoreError>,
+        held: impl Fn(&mut dyn Transaction, &T) -> Result<(), StoreError>,
+        saved: impl Fn(&mut dyn Transaction, &T) -> Result<bool, StoreError>,
+    ) -> Saved<T> {
+        let mut tries = 0;
+        let (failure, sent) = loop {
+            let mut transaction = match self.store.begin() {
+                Ok(transaction) => transaction,
+                Err(error) => return Saved::No(error),
+            };
+            // What the transaction wrote, once it was sent to be saved.
+            let (failure, sent) = match work(&mut *transaction) {
+                Ok(value) => match transaction.commit() {
+                    Ok(()) => return Saved::Yes(value),
+                    Err(error) => (error, Some(value)),
+                },
+                Err(error) => (error, None),
+            };
+            if failure != StoreError::Conflict || tries >= CONFLICT_RETRIES {
+                break (failure, sent);
+            }
+            tries += 1;
+        };
+        // Any other failure says that nothing was saved (`store`, rules 1
+        // and 2).
+        let (Some(value), StoreError::Unavailable(_)) = (sent, &failure) else {
+            return Saved::No(failure);
+        };
+        for attempt in 0..READ_AGAIN {
+            if attempt > 0 {
+                std::thread::sleep(READ_AGAIN_EVERY);
+            }
+            // shortcut: this waits for as long as the catalogue takes to
+            // give up a connection that died, since a statement of the
+            // catalogue has no deadline; it gets one with that setting.
+            let over = self.store.begin().and_then(|mut transaction| {
+                // Dropped, not saved: it was only to wait.
+                match held(&mut *transaction, &value) {
+                    Err(error @ StoreError::Unavailable(_)) => Err(error),
+                    _ => Ok(()),
+                }
+            });
+            if over.is_err() {
+                continue;
+            }
+            match self.transact(|tx| saved(tx, &value)) {
+                Ok(true) => return Saved::Yes(value),
+                Ok(false) => return Saved::No(failure),
+                Err(_) => {}
+            }
+        }
+        Saved::Unknown(failure)
+    }
+
+    /// Takes an object for this thread, if no other thread of the process
+    /// has it. Dropping the answer gives it back.
+    fn work_on(&self, id: &ObjectId) -> Option<Working<'_>> {
+        let mut working = self.working.lock().unwrap_or_else(PoisonError::into_inner);
+        working.insert(id.clone()).then(|| Working {
+            core: self,
+            id: id.clone(),
+        })
+    }
+
+    /// Writes one line of the audit trail by itself: for what changes
+    /// nothing in the backend. What cannot be audited is refused.
+    fn audit_line(&self, line: &AuditLine) -> Result<(), Refusal> {
+        self.transact(|tx| tx.audit(TENANT, std::slice::from_ref(line)))
+            .map_err(|error| {
+                log::error!(
+                    "request {}: the audit trail cannot be written: {error}",
+                    line.request
+                );
+                let why = "the audit trail cannot be written, so nothing is answered";
+                Refusal::new(ResultReason::GeneralFailure, why)
+            })
+    }
+
+    /// Answers `refused` after its line of the audit trail is written.
+    fn refuse<T>(&self, call: &Call<'_>, refused: Refusal) -> Result<T, Refusal> {
+        self.audit(call, Some(&refused))?;
+        Err(refused)
+    }
+}
+
+/// What became of a transaction that was sent to be saved.
+enum Saved<T> {
+    /// It is in the catalogue: what it answered.
+    Yes(T),
+    /// Nothing of it is in the catalogue.
+    No(StoreError),
+    /// The catalogue failed and could not be read again: either.
+    Unknown(StoreError),
+}
+
+/// An object that a thread of this process is changing in the backend.
+struct Working<'a> {
+    core: &'a Core,
+    id: ObjectId,
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        let working = &self.core.working;
+        let mut working = working.lock().unwrap_or_else(PoisonError::into_inner);
+        working.remove(&self.id);
+    }
+}
+
+impl Operations for Core {
+    fn list(&self) -> &[Operation] {
+        &self.operations
+    }
+
+    fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        match call.item.operation.known() {
+            Some(Operation::Create) => self.create(call),
+            Some(Operation::Destroy) => self.destroy(call),
+            // The door asks for nothing that is not in the list.
+            _ => {
+                let why = format!("this server does not perform {}", call.item.operation);
+                self.refuse(call, Refusal::new(ResultReason::OperationNotSupported, why))
+            }
+        }
+    }
+
+    fn audit(&self, call: &Call<'_>, refused: Option<&Refusal>) -> Result<(), Refusal> {
+        // shortcut: one transaction for each line; written in groups when
+        // the operations that only use a key arrive and are measured.
+        self.audit_line(&AuditLine {
+            request: call.request,
+            client: Some(call.client.to_owned()),
+            operation: call.item.operation.to_string(),
+            object: None,
+            outcome: Some(outcome(refused)),
+        })
+    }
+}
+
+/// How an item went, as the audit trail says it: the reason of a refusal,
+/// never its message, which may repeat what a client sent.
+fn outcome(refused: Option<&Refusal>) -> String {
+    match refused {
+        None => "success".to_owned(),
+        Some(refusal) => format!("failed: {:?}", refusal.reason),
+    }
+}
+
+/// What a client is told when the backend says no: the reason of the
+/// contract for that kind, and a text of ours. The detail of the backend
+/// goes to the log of the server, and never to the client.
+fn backend_refusal(error: &BackendError, creating: bool) -> Refusal {
+    let reason = error.kind.result_reason(creating);
+    let message = match error.kind {
+        ErrorKind::Unavailable => "the backend is not available: nothing was done".to_owned(),
+        ErrorKind::OutcomeUnknown | ErrorKind::AlreadyExists => {
+            "the backend did not answer in time: nobody knows whether it did it, and the server \
+             finds out"
+                .to_owned()
+        }
+        ErrorKind::NoSpace => "the backend has no room for it".to_owned(),
+        kind => format!("the backend refused: {kind:?}"),
+    };
+    Refusal::new(reason.unwrap_or(ResultReason::GeneralFailure), message)
+}
+
+/// What a client is told when the catalogue fails.
+fn catalogue_refusal(what: &str) -> Refusal {
+    Refusal::new(ResultReason::GeneralFailure, what)
+}
+
+/// The text of a backend's error, for the journal: with nothing a text of
+/// the catalogue cannot hold, and no longer than a line of a report.
+fn told(error: &BackendError) -> String {
+    let text = error.to_string().replace('\0', " ");
+    text.chars().take(500).collect()
+}

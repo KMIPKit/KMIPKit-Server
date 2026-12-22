@@ -62,6 +62,11 @@ fn responder(operations: Box<dyn Operations>) -> Responder {
     }
 }
 
+/// A client with this name, and a certificate nobody looks at here.
+fn who(name: &str) -> Client {
+    Client::new(name, [0; 32], "", "")
+}
+
 fn door() -> Responder {
     responder(Box::new(NoOperations))
 }
@@ -106,7 +111,7 @@ fn bytes(request: &RequestMessage) -> Vec<u8> {
 /// The response to these bytes, which is always a response the library
 /// reads, with its *Time Stamp* and its *Server Correlation Value*.
 fn answer_to(responder: &Responder, client: &str, request: &[u8]) -> ResponseMessage {
-    let response = responder.respond(client, request);
+    let response = responder.respond(&who(client), request);
     let response = ResponseMessage::decode(&ttlv::decode(&response).unwrap()).unwrap();
     assert!(response.header.time_stamp > 1_700_000_000);
     assert!(response.header.server_correlation_value.is_some());
@@ -344,7 +349,7 @@ fn what_is_not_a_request_is_refused_and_never_a_panic() {
         }
     }
     // A response, where a request goes.
-    let response = door.respond("lab", &good_bytes);
+    let response = door.respond(&who("lab"), &good_bytes);
     assert_eq!(refused(&response), invalid);
     // A *Batch Count* that is not the number of items.
     for count in [0, 2, -1, i32::MAX] {
@@ -391,7 +396,7 @@ fn what_kmip_3_0_dropped_is_refused_in_3_0() {
     let answer = answer_to(&door, "lab", &ttlv::encode(&tree).unwrap());
     assert_eq!(refusal(&answer), ResultReason::InvalidMessage);
     // And its responses have none of the three.
-    let response = door.respond("lab", &bytes(&good));
+    let response = door.respond(&who("lab"), &bytes(&good));
     let mut tree = ttlv::decode(&response).unwrap();
     assert!(
         tree.child(Tag::ResponseHeader)
@@ -412,7 +417,7 @@ fn what_kmip_3_0_dropped_is_refused_in_3_0() {
             version,
             vec![item(Operation::Query), item(Operation::Query)],
         );
-        let response = door.respond("lab", &bytes(&several));
+        let response = door.respond(&who("lab"), &bytes(&several));
         let tree = ttlv::decode(&response).unwrap();
         let count = tree
             .child(Tag::ResponseHeader)
@@ -624,7 +629,7 @@ fn a_response_is_never_larger_than_the_client_asked() {
             .map(|entry| entry.item)
             .collect();
         let mut asked = request(version, vec![query(version, &all)]);
-        let whole = door.respond("lab", &bytes(&asked)).len();
+        let whole = door.respond(&who("lab"), &bytes(&asked)).len();
         // One byte less than it needs: the item fails, with its operation.
         asked.header.maximum_response_size = Some(whole as i32 - 1);
         let response = send(&door, &asked);
@@ -636,7 +641,7 @@ fn a_response_is_never_larger_than_the_client_asked() {
         // Exactly what it needs.
         asked.header.maximum_response_size = Some(whole as i32);
         assert_eq!(reasons(&send(&door, &asked)), [None]);
-        assert_eq!(door.respond("lab", &bytes(&asked)).len(), whole);
+        assert_eq!(door.respond(&who("lab"), &bytes(&asked)).len(), whole);
 
         // In a batch, only the item that does not fit fails, and the batch
         // stops there, or goes on if told to.
@@ -645,14 +650,14 @@ fn a_response_is_never_larger_than_the_client_asked() {
         };
         let small = RequestBatchItem::new(Operation::Log, log.encode(version).unwrap());
         let mut batch = request(version, vec![small.clone(), query(version, &all)]);
-        let two = door.respond("lab", &bytes(&batch)).len() as i32;
+        let two = door.respond(&who("lab"), &bytes(&batch)).len() as i32;
         batch = request(version, vec![small.clone(), query(version, &all), small]);
         batch.header.maximum_response_size = Some(two - 1);
         assert_eq!(reasons(&send(&door, &batch)), [None, too_large]);
         batch.header.batch_error_continuation_option =
             Some(BatchErrorContinuationOption::Continue.into());
         assert_eq!(reasons(&send(&door, &batch)), [None, too_large, None]);
-        assert!(door.respond("lab", &bytes(&batch)).len() < two as usize);
+        assert!(door.respond(&who("lab"), &bytes(&batch)).len() < two as usize);
         // A size not even the failure fits in: the failure is all there is
         // to say, and the batch ends with it, told to continue or not.
         for size in [0, -1, i32::MIN, 64] {

@@ -8,9 +8,10 @@
 
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{Operation, ResultReason};
+use kmipkit_plugin::Client;
 use openssl::hash::MessageDigest;
 use openssl::pkey::{PKey, Public};
-use openssl::x509::X509;
+use openssl::x509::{X509, X509NameRef};
 
 /// How a certificate was enrolled.
 pub enum Enrolment {
@@ -94,10 +95,14 @@ impl Clients {
         self.0.push((enrolment, name.into()));
     }
 
-    /// The name of the client the certificate `der` is of, and the
-    /// fingerprint of the certificate, for the log. A fingerprint wins over
-    /// an issuer and subject: it is the more exact of the two.
-    pub(crate) fn of_certificate(&self, der: &[u8]) -> (Option<&str>, String) {
+    /// The client the certificate `der` is of, and the fingerprint of the
+    /// certificate, for the log. A fingerprint wins over an issuer and
+    /// subject: it is the more exact of the two.
+    ///
+    /// The client is as a plugin is told of it (`kmipkit_plugin::Client`).
+    /// Its subject and its issuer are texts for the log of a backend: the
+    /// server compares neither (decision 0014).
+    pub(crate) fn of_certificate(&self, der: &[u8]) -> (Option<Client>, String) {
         let digest = openssl::hash::hash(MessageDigest::sha256(), der);
         let (Ok(certificate), Ok(digest)) = (X509::from_der(der), digest) else {
             return (None, "unreadable".to_owned());
@@ -108,10 +113,26 @@ impl Clients {
                     && enrolment.is_of(&certificate, &digest)
             })
         };
-        let name = found(true).or_else(|| found(false));
         let hex = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        (name.map(|(_, name)| name.as_str()), hex)
+        let client = found(true).or_else(|| found(false)).map(|(_, name)| {
+            let mut sha256 = [0; 32];
+            sha256.copy_from_slice(&digest);
+            let (subject, issuer) = (certificate.subject_name(), certificate.issuer_name());
+            Client::new(name, sha256, text_of(subject), text_of(issuer))
+        });
+        (client, hex)
     }
+}
+
+/// A name of a certificate as a text for people: `CN=lab, O=Example`.
+fn text_of(name: &X509NameRef) -> String {
+    let parts = name.entries().map(|entry| {
+        let key = entry.object().nid().short_name().unwrap_or("?");
+        // What a certificate says cannot start a line of a log.
+        let value = entry.data().to_string().unwrap_or_else(|_| "?".to_owned());
+        format!("{key}={}", value.replace(char::is_control, " "))
+    });
+    parts.collect::<Vec<_>>().join(", ")
 }
 
 /// What each client may do. What it does not say is denied.

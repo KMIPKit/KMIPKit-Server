@@ -22,3 +22,4 @@ record supersedes the old one and both stay.
 | [0014](0014-a-client-is-an-enrolled-certificate.md) | A client is an enrolled certificate | Accepted |
 | [0015](0015-the-dependencies-of-the-door.md) | The dependencies of the door | Accepted |
 | [0016](0016-the-reference-and-the-master-key-of-the-software-plugin.md) | The reference and the master key of the software plugin | Accepted |
+| [0017](0017-the-journal-and-the-gate.md) | The journal and the gate | Accepted |

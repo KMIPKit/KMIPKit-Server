@@ -1,6 +1,6 @@
 //! A catalogue that fails on purpose, to test what a failure leaves behind.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{
@@ -18,6 +18,12 @@ pub struct FailingStore {
     inner: Box<dyn Store>,
     fail_at: AtomicU64,
     written: AtomicU64,
+    /// Whether the write that fails, if it is a `commit`, is saved first.
+    saved_first: AtomicBool,
+    /// Whether the catalogue is away: no transaction begins.
+    away: AtomicBool,
+    /// Whether the catalogue goes away with the write that fails.
+    then_away: AtomicBool,
 }
 
 impl FailingStore {
@@ -27,6 +33,9 @@ impl FailingStore {
             inner,
             fail_at: AtomicU64::new(0),
             written: AtomicU64::new(0),
+            saved_first: AtomicBool::new(false),
+            away: AtomicBool::new(false),
+            then_away: AtomicBool::new(false),
         }
     }
 
@@ -34,7 +43,38 @@ impl FailingStore {
     /// one being 1. With 0, none fails.
     pub fn fail_at(&self, number: u64) {
         self.written.store(0, Ordering::SeqCst);
+        self.saved_first.store(false, Ordering::SeqCst);
+        self.then_away.store(false, Ordering::SeqCst);
         self.fail_at.store(number, Ordering::SeqCst);
+    }
+
+    /// As [`fail_at`](FailingStore::fail_at), for a write that is a
+    /// `commit`: the transaction **is saved**, and the answer is the
+    /// failure all the same. A commit cut half way, whose answer was lost.
+    pub fn lose_the_answer_at(&self, number: u64) {
+        self.fail_at(number);
+        self.saved_first.store(true, Ordering::SeqCst);
+    }
+
+    /// The catalogue goes away, or comes back: while it is away no
+    /// transaction begins, to read or to write.
+    pub fn away(&self, away: bool) {
+        self.away.store(away, Ordering::SeqCst);
+    }
+
+    /// The write that was told to fail takes the catalogue away with it,
+    /// until [`away(false)`](FailingStore::away): what failed cannot be
+    /// read again.
+    pub fn and_go_away(&self) {
+        self.then_away.store(true, Ordering::SeqCst);
+    }
+
+    /// The failure of the write that was told to fail.
+    fn failure(&self, number: u64) -> StoreError {
+        if self.then_away.load(Ordering::SeqCst) {
+            self.away(true);
+        }
+        StoreError::Unavailable(format!("write {number} failed on purpose"))
     }
 
     /// How many writes there have been since the last
@@ -46,6 +86,9 @@ impl FailingStore {
 
 impl Store for FailingStore {
     fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError> {
+        if self.away.load(Ordering::SeqCst) {
+            return Err(StoreError::Unavailable("away on purpose".to_owned()));
+        }
         Ok(Box::new(FailingTransaction {
             store: self,
             inner: Some(self.inner.begin()?),
@@ -73,9 +116,7 @@ impl<'a> FailingTransaction<'a> {
         let number = self.store.written.fetch_add(1, Ordering::SeqCst) + 1;
         if number == self.store.fail_at.load(Ordering::SeqCst) {
             self.inner = None;
-            return Err(StoreError::Unavailable(format!(
-                "write {number} failed on purpose"
-            )));
+            return Err(self.store.failure(number));
         }
         Ok(())
     }
@@ -176,7 +217,14 @@ impl Transaction for FailingTransaction<'_> {
     }
 
     fn commit(mut self: Box<Self>) -> Result<(), StoreError> {
-        self.count()?;
-        self.inner.take().ok_or(StoreError::Aborted)?.commit()
+        let inner = self.inner.take().ok_or(StoreError::Aborted)?;
+        let number = self.store.written.fetch_add(1, Ordering::SeqCst) + 1;
+        if number != self.store.fail_at.load(Ordering::SeqCst) {
+            return inner.commit();
+        }
+        if self.store.saved_first.load(Ordering::SeqCst) {
+            inner.commit()?;
+        }
+        Err(self.store.failure(number))
     }
 }

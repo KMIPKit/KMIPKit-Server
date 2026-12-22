@@ -77,3 +77,17 @@ released yet.
   **It is not an HSM**: [`docs/plugin-software.md`](docs/plugin-software.md)
   says what it does not protect, and decision 0016 has the format and what
   an attacker gets. The server does not load it yet.
+- **The core, with the journal** (`kmipkit_server_core::core` and
+  `gate`): *Create* of a symmetric key and *Destroy*, each in three
+  steps, so that whatever is cut between the backend and the catalogue
+  leaves a row that says what to do. A creation that was not answered
+  "success" is undone, a destruction is finished, by the request if it
+  can and by a task of the server if not. A commit cut half way is not
+  guessed. The plugin is never called more times at once than it said it
+  takes, and a call that finds no room before its deadline is answered
+  *Server Limit Exceeded*. Every item of a batch has its line in the
+  audit trail, and what cannot be audited is refused. A backend that
+  keeps its keys and has no labels can be left with an orphan key, which
+  the journal says and cannot repair.
+  [`docs/journal.md`](docs/journal.md) has every case with its test, and
+  decision 0017 the reasons. The program does not load a plugin yet.

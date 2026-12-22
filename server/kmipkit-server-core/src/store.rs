@@ -66,6 +66,14 @@ pub trait Store: Send + Sync {
     fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError>;
 }
 
+/// A catalogue that is shared: a test keeps a hand on the one it gave the
+/// core.
+impl<T: Store + ?Sized> Store for std::sync::Arc<T> {
+    fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError> {
+        (**self).begin()
+    }
+}
+
 /// One change to the catalogue, whole or not at all. The rules are in the
 /// [module](self).
 pub trait Transaction {
@@ -189,7 +197,10 @@ pub trait Transaction {
     /// saved, and the whole transaction can be tried again.
     /// [`StoreError::Unavailable`] here, and only here, may leave the
     /// outcome unknown (the catalogue stopped answering in the middle):
-    /// read again before deciding.
+    /// read again before deciding. And not at once: the catalogue may
+    /// still be saving it. A write on a row the transaction wrote is
+    /// answered only when it is over (rule 3), and what is read after
+    /// that is true.
     fn commit(self: Box<Self>) -> Result<(), StoreError>;
 }
 
@@ -305,7 +316,8 @@ pub enum JournalKind {
 pub enum JournalEnd {
     /// It was finished.
     Done,
-    /// It did not happen, and nothing of it is left.
+    /// It did not happen, and nothing of it is left; or the server cannot
+    /// find what is left, and the note of the row says so.
     Failed,
     /// It happened, or may have, and was undone.
     Undone,
