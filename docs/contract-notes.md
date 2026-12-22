@@ -1,10 +1,12 @@
 # Notes on the plugin contract
 
 The contract is the package `kmipkit-plugin`
-([decision 0004](decisions/0004-the-trait-is-the-contract.md)). It is
-version 0.1, a draft: it may change until two plugins written against real
-backends have met it. This page notes each change, and why. Once 0.1 is
-closed, a change takes a decision record.
+([decision 0004](decisions/0004-the-trait-is-the-contract.md)), and
+[`contract.md`](contract.md) describes it. Version 0.1 is closed: two
+plugins written against real backends have met it
+([decision 0009](decisions/0009-contract-0-1-is-closed.md)). This page
+notes each change made on the way, and why. From here on, a change takes a
+decision record.
 
 ## The first version, against the design
 
@@ -220,7 +222,128 @@ so every change that was sent and not answered is `OutcomeUnknown`.
   same reason. The bridge reads *Invalid Field* as `BadParameters` only
   in `crypt`.
 
-## Not settled yet
+## The PKCS#11 spike, against SoftHSM
+
+`spikes/spike-softhsm` is the second throwaway plugin. It keeps AES keys
+in a PKCS#11 token, through the crate `cryptoki`
+([decision 0008](decisions/0008-cryptoki-for-pkcs11.md)). It passes the
+checker against **SoftHSM 2.6.1**, the package of Ubuntu 24.04: ten checks
+passed, and the ninth is skipped, because PKCS#11 has no states. SoftHSM
+is installed in continuous integration and nowhere else, so every result
+here comes from that job. No real HSM was tried.
+
+### Settings that are wrong have a kind of their own
+
+**Before:** `open` had no kind for settings it could not use. The bridge
+answered `Internal`.
+
+**Now:** `BadSettings`. Only `open` answers it. It never reaches a client.
+The checker opens the plugin with settings that are not JSON and asks for
+it. The fake backend takes `{}` as its settings and nothing else.
+
+**Why:** every plugin has settings, and the first thing a vendor meets is
+a wrong one: a library that is not there, a token with another label, a
+PIN the device refuses. The administrator must be told to change the
+configuration. The server must also not try again by itself: a wrong PIN
+tried again locks a real token. `Unavailable` says the other thing, a
+backend that cannot be reached now.
+
+The documentation of `open` also says that an `open` that fails leaves
+nothing open. A PKCS#11 library is initialized once in a process: the
+plugin finalizes it when `open` fails, or the next `open` could not start.
+
+### Different from the design
+
+The design described the PKCS#11 plugin from memory. This is what the
+spike found.
+
+- **The label is `CKA_LABEL`, not `CKA_ID`.** The design wrote the
+  `ObjectId` in `CKA_ID`, and put `CKA_ID` in the reference. PKCS#11 keeps
+  neither attribute unique. If two keys had the same `ObjectId`, they
+  would have the same reference, and the server could not destroy one of
+  them. So the `ObjectId` is the `CKA_LABEL`, and the `CKA_ID` is 16
+  random bytes the plugin asks the token for. `find_key` finds both keys
+  by the label, each with its own reference.
+- **The token is found by its label, and the reference holds its serial
+  number.** A reference of a key in another token answers `KeyNotFound`.
+  A reference has 35 bytes.
+- **The slots.** The design said that SoftHSM numbers its slots again
+  when a token is made. It does less: a new token gets its number the
+  next time the library is initialized, and the tokens that were there
+  keep theirs. The reference holds no slot either way.
+- **A handle is of one session.** The plugin looks for the key by its
+  `CKA_ID` in every call.
+- **The library is in the process**, not in a process of its own as the
+  design said. A crash of the library is a crash of the server, and a
+  call that never returns cannot be cut. The spike looks at the deadline
+  before a call, never during it. The plugin of the project decides this
+  again.
+- **A login is of the whole process, and can be lost.** Logged out, the
+  token hides its private keys and gives no error. `describe_key` would
+  answer `KeyNotFound` and `find_key` nothing: the server would think its
+  keys were destroyed. The plugin asks the state of its session before
+  each call and answers `Unavailable`; `health` says the backend is down.
+- **Two attributes say whether a key leaves.** `CKA_SENSITIVE` and
+  `CKA_EXTRACTABLE`. The contract has one word. A key leaves in clear only
+  if it is extractable and not sensitive; any other key is
+  `extractable: false`.
+- **A key that stays has no digest, and has a check value.** The token
+  gives `CKA_CHECK_VALUE`, three bytes, also for a key it never gives.
+  KMIP has no attribute for it. `KeyFacts::digests` is empty.
+- **PKCS#11 2.40 takes the IV from the caller.** With no IV the plugin
+  asks the token for random bytes and gives them in the answer.
+- **The tag of AES-GCM comes at the end of the ciphertext.** The contract
+  has it apart: the plugin cuts it off and puts it back.
+- **Some uses of KMIP have no attribute.** A symmetric key has seven:
+  encrypt, decrypt, wrap, unwrap, sign, verify and derive. A usage mask
+  with another use is `UnsupportedParameters`: the token could not apply
+  it.
+- **PKCS#11 has no order and no pages.** `list_keys` reads every secret
+  key and sorts by `CKA_ID`; the cursor is the last one of the page. A key
+  with no `CKA_ID` cannot have a reference, and is not listed.
+- **An error of the library does not always say what happened.** SoftHSM
+  answers `CKR_GENERAL_ERROR` to a GCM tag that does not verify and to a
+  padding that is wrong. From `C_Decrypt` the plugin reads it as
+  `CryptoFailure`. It is the same lesson as the *Invalid Field* of the
+  bridge.
+
+As the design said: the reference has no slot and no session; a key that
+stays answers `NotExtractable` to `export_key`; the token keeps the usage
+mask and the server keeps the states; `max_concurrent` is the number of
+sessions; the library is declared in `loaded` with its SHA-256.
+
+### What SoftHSM answers
+
+| | SoftHSM 2.6.1 |
+|---|---|
+| The checker | 10 passed, 1 skipped: no states |
+| An identifier of 255, 4096 and 70 000 bytes as `CKA_LABEL` | Kept whole, and found by it |
+| Two keys with one `CKA_LABEL` | Kept. `find_key` answers both |
+| Two keys with one `CKA_ID` | Kept. `describe_key` by their reference answers `Internal` |
+| A label that is not text | The key is listed with no identifier |
+| What a session that did not log in sees | No secret key |
+| A key made to stay | Sensitive, not extractable, always sensitive, never extractable, local. `CKA_VALUE` is not given |
+| Decrypting with a key whose uses lost Decrypt | `CKR_KEY_FUNCTION_NOT_PERMITTED`: `Denied` |
+| Giving Decrypt back to that key | Done |
+| Changing the uses of a key with `CKA_MODIFIABLE` false | `CKR_ACTION_PROHIBITED`: `Denied` |
+| Destroying a key with `CKA_DESTROYABLE` false | `CKR_ACTION_PROHIBITED`: `Denied`. The key is still there |
+| Destroying | At once: the key is not found afterwards |
+| A tag that does not verify, a padding that is wrong | `CKR_GENERAL_ERROR` |
+| A wrong PIN, twelve times | `CKR_PIN_INCORRECT` each time. The token says the count is low and does not lock: the right PIN still opens it |
+| Sessions | The token says it has no limit |
+| A second token | It gets its slot number at the next `C_Initialize`. The first token keeps its number |
+
+### Not tried
+
+- A real HSM.
+- A call that never returns, and a library that crashes.
+- A token that is full (`CKR_DEVICE_MEMORY` would be `NoSpace`) and a PIN
+  that is locked. SoftHSM does neither.
+- Key pairs and the public key in `KeyFacts`.
+- Long data in pieces. A PKCS#11 session would hold the state between
+  pieces, and with it one of the places of `max_concurrent`.
+
+## What was open, and how it ended
 
 Answered by the bridge:
 
@@ -233,20 +356,36 @@ Answered by the bridge:
   that is not compromise. For a KMIP backend, `Deactivate` and a `Revoke`
   that is not compromise are the same step.
 
-Still open:
+Answered by the PKCS#11 spike:
 
-- Whether a real HSM can write the identifier as a label. The PKCS#11
-  plugin will tell.
-- Whether `Support` says enough: it does not name modes, so the checker
-  tries the ones it knows.
-- An empty answer of `find_key` right after `OutcomeUnknown` is not final:
-  the request may still arrive. The server must look again later. The
-  contract does not say how long.
-- Another client of the other server can write our label on its key. The
-  bridge cannot tell that key from ours.
+- A PKCS#11 token writes the identifier as a label, of any length that
+  was tried, and keeps two keys under one.
+- A backend with no states passes the checker: `set_state` is not the
+  backend's, and the ninth check is skipped.
+
+Decided on closing 0.1
+([decision 0009](decisions/0009-contract-0-1-is-closed.md)):
+
+- Settings that are wrong have their kind, `BadSettings`.
+- `Support` names no mode. A plugin that lacks a mode answers
+  `UnsupportedParameters`. Neither backend had to lie for lack of it.
+- How long the server looks again after an empty `find_key` is the
+  journal's, not the contract's. The contract says that empty is not
+  final.
+
+Left open, and not part of 0.1:
+
+- Another user of the backend can write our label on its key. A plugin
+  cannot tell that key from ours.
 - A use that is lost after a cut may count against the usage limits of the
-  key in the other server.
-- No kind of error says that the settings are wrong. `open` answers
-  `Internal`.
-- When the other server keeps the label unique, two creations at the same
-  time end in a refusal the bridge cannot name: it answers `Internal`.
+  key in another KMIP server.
+- When a backend keeps the label unique, two creations at the same time
+  end in a refusal the bridge cannot name: it answers `Internal`.
+- Two keys of a token can have the `CKA_ID` of one reference. The plugin
+  answers `Internal` and changes nothing.
+- A key that may leave an HSM only wrapped is `extractable: false`, until
+  the contract has wrapped material.
+- A plugin that keeps the usage mask keeps only the uses its backend has
+  an attribute for.
+- Whether a real HSM lets the uses of a key change after it is made.
+  SoftHSM does.

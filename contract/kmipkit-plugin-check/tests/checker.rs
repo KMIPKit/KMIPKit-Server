@@ -65,7 +65,7 @@ fn the_fake_passes_the_eleven_checks_and_none_is_skipped() {
 
     let text = report.to_string();
     let first = text.lines().next().unwrap();
-    assert!(first.contains("contract 0.1 (a draft)"), "{text}");
+    assert!(first.contains("contract 0.1:"), "{text}");
     assert!(first.contains("the plugin fake"), "{text}");
     assert!(text.ends_with("11 passed, 0 failed, 0 skipped"), "{text}");
 }

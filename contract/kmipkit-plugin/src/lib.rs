@@ -6,9 +6,9 @@
 //! keeps the keys and does the cryptography with them, in its *backend*: an
 //! HSM, another key manager, an encrypted file.
 //!
-//! **This is contract 0.1, a draft.** It may still change, and a change may
-//! break a plugin written for it. It stops being a draft when two plugins
-//! written against real backends have met it.
+//! **This is contract 0.1, and it is closed.** Two plugins written against
+//! real backends have met it, a KMIP server and a PKCS#11 token. A change
+//! to it takes a written decision of the project.
 //!
 //! # What a plugin writes
 //!

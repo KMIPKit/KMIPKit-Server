@@ -18,8 +18,9 @@ use kmipkit::spec::{
 
 /// The version of the contract that this package defines.
 ///
-/// It is a draft: while the major number is 0, a new version may break a
-/// plugin written for the one before.
+/// While the major number is 0, a new version may break a plugin written
+/// for the one before. Each change takes a written decision of the
+/// project.
 pub const CONTRACT: ContractVersion = ContractVersion { major: 0, minor: 1 };
 
 /// A version of the contract.

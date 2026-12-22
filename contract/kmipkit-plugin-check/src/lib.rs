@@ -5,8 +5,7 @@
 //! failed or skipped. A check is skipped when the backend does not declare
 //! what it is about, and the report says so.
 //!
-//! It checks contract 0.1 of `kmipkit-plugin`, which is a draft: the checks
-//! may change with it.
+//! It checks contract 0.1 of `kmipkit-plugin`.
 //!
 //! The author of a plugin runs it in a test, against a backend for tests:
 //!
@@ -131,7 +130,7 @@ impl fmt::Display for Report {
         } = &self.plugin;
         writeln!(
             f,
-            "kmipkit-plugin-check, contract {} (a draft): the plugin {name} {version}, by {vendor}",
+            "kmipkit-plugin-check, contract {}: the plugin {name} {version}, by {vendor}",
             self.contract
         )?;
         let (mut passed, mut failed, mut skipped) = (0, 0, 0);

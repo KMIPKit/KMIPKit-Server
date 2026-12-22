@@ -1,0 +1,393 @@
+# The plugin contract, version 0.1
+
+This page is for a vendor who wants to put its product behind
+KMIPKit-Server and has never seen the server. It describes the whole
+contract. The exact text of each rule is the documentation of the package
+`kmipkit-plugin`: `cargo doc --no-deps -p kmipkit-plugin --open`.
+
+**Contract 0.1 is closed.** Three backends pass the same checker with it:
+the fake backend in memory, Cosmian KMS through the spike bridge, and
+SoftHSM through the PKCS#11 spike. From here on, a change to the contract
+takes a written decision in [`docs/decisions/`](decisions/README.md).
+[`contract-notes.md`](contract-notes.md) has what changed on the way, and
+why.
+
+## Who does what
+
+KMIPKit-Server is a KMIP server. A plugin adapts it to one product.
+
+| The server | The plugin |
+|---|---|
+| Speaks KMIP 2.0, 2.1 and 3.0 with the clients | Speaks to its backend, in the backend's own way |
+| Knows the clients and decides what each may do | May refuse, never allow |
+| Keeps the catalogue of objects and their attributes | Keeps the keys |
+| Keeps the states of KMIP, unless the backend has its own | Does the cryptography with the keys |
+| Writes the audit trail | Says what it really created |
+| Finishes or undoes an operation that was cut | Remembers nothing between calls |
+
+The *backend* is where the keys live: an HSM, another key manager, an
+encrypted file. A server has one plugin and one backend
+([decision 0007](decisions/0007-one-server-one-plugin.md)).
+
+The contract is one Rust trait and its types
+([decision 0004](decisions/0004-the-trait-is-the-contract.md)). It is
+synchronous. It knows nothing of KMIP versions. What is KMIP in it
+(algorithms, masks, attributes) is a type of the library `kmipkit`, which
+the package re-exports.
+
+## The two traits
+
+A plugin writes two traits and nothing else.
+
+**`Plugin`** says who the plugin is (`info`) and opens the backend
+(`open`). The server calls `open` once, when it starts, with the `plugin`
+block of its configuration as JSON text. The text may hold a password, so
+it is a `Secret`.
+
+**`Backend`** is the open backend. Dropping it closes it.
+
+| Call | What it does | Declared with |
+|---|---|---|
+| `capabilities` | Says what the backend can do | Required |
+| `health` | Says how the backend is | Required |
+| `describe_key` | Says what is really behind a reference | Required |
+| `destroy_key` | Destroys a key. A repeat is not an error | Required |
+| `create_key` | Creates a key in the backend | `Call::CreateKey` |
+| `import_key` | Keeps a key made elsewhere | `Call::ImportKey` |
+| `export_key` | Gives the material of a key | `Call::ExportKey` |
+| `crypt` | Encrypts or decrypts with a key | `Call::Crypt` |
+| `random` | Gives random bytes from the backend | `Call::Random` |
+| `list_keys` | Lists the keys of the backend, a page at a time | `Call::ListKeys` and `listing` |
+| `find_key` | Finds the keys that have a label | `Call::FindKey`, with `labels` |
+| `refresh_ref` | Gives the newer reference of a key | `Call::RefreshRef` |
+| `set_state` | Takes a change of state to a backend with states | `Tag::State` in `keeps` |
+| `set_attributes` | Takes a change of attributes the backend applies | The tag of each attribute in `keeps` |
+
+An optional call answers `NotSupported` until the plugin writes it. The
+plugin declares the ones it wrote in its `Capabilities`. A call that is
+not declared never reaches the backend.
+
+Contract 0.1 has no call to sign, to verify, to wrap or to derive.
+
+## What holds for every call
+
+- **The server decided first.** The client is known and has permission,
+  and the state of the object allows the operation. A backend may still
+  say no (`Denied`). Nothing lets it allow what the server refused.
+- **Who asks.** Every call brings a `Context`: the number of the request,
+  the tenant, the client, the deadline and the features the backend must
+  understand. The client is `None` when the server itself asks.
+- **The deadline is the backend's to keep.** After `Context::deadline` the
+  answer is of no use. Inside the server nothing can cut a call short. A
+  call that arrives late does nothing and answers `Unavailable`. A call the
+  deadline cuts half way answers `OutcomeUnknown`.
+- **An error says whether something changed.** Every kind of error but
+  `OutcomeUnknown` promises that the backend changed nothing.
+- **At the same time.** The server sends at most `max_concurrent` calls at
+  once, and never two changes of the same key at once. Uses of one key may
+  come together.
+- **No memory.** A plugin remembers nothing about an operation between
+  calls, except long data in pieces. What must survive a restart is in the
+  backend or in the reference.
+
+## Keys, references and labels
+
+The server knows a key by two things.
+
+**The `ObjectId`** is the *Unique Identifier* of the object in KMIP. The
+server chooses it before it calls the backend, and gives it in every call
+about the key.
+
+**The `KeyRef`** is the reference: bytes the backend gives the server to
+find the key again. Only the plugin understands them.
+
+1. The server stores a reference and gives it back as it is. It never
+   shows it to a client.
+2. It is good for ever: after the server, the plugin or the backend
+   restart.
+3. So it holds no slot number, no session number, no handle: nothing that
+   changes at a restart.
+4. Its first byte is the version of its format. A plugin accepts its old
+   formats for ever.
+5. It has from 1 byte to 64 KiB. A wrapped key fits.
+6. A plugin that wants another reference for a key says so in
+   `refresh_ref`. The old one stays good.
+
+Where the material lives is `Capabilities::storage`. `Resident`: in the
+backend, and the reference points at it. `InReference`: inside the
+reference, wrapped; the backend stores nothing.
+
+**A label** is the `ObjectId`, written on the key in the backend. A backend
+that can do it says `labels: true`. The label is how a key is found again
+after a call whose outcome nobody knows. With labels:
+
+- A creation whose identifier a key already has creates nothing and
+  answers `AlreadyExists`. A backend that cannot look and create in one
+  step looks first. The rule holds between two calls made one after the
+  other, which is how the server makes them.
+- `find_key` answers **every** key that has the label, never the first
+  one. A backend does not keep a label unique, and it is not the only one
+  that writes there. A destroyed key is not in the answer.
+- An empty answer says what the backend has now. A creation whose answer
+  was lost may still arrive.
+
+The label is in clear text in the backend. Who can read the keys of the
+backend can read the identifiers of the server.
+
+## The facts of a key
+
+`create_key`, `import_key`, `describe_key`, `list_keys` and `find_key`
+answer the `KeyFacts` of a key: what the backend says is really there.
+
+| Field | What it says |
+|---|---|
+| `spec` | The class, the algorithm, the size and the curve. It may differ from what was asked |
+| `extractable` | Whether the backend would give the material |
+| `public_key` | The public key of a private key, as a DER *SubjectPublicKeyInfo* |
+| `digests` | Digests of the material, if the backend can give them. An HSM gives none for a key that never leaves: the object then has no *Digest* attribute |
+| `backend_id` | The name of the key in the backend, for people to read |
+| `kept` | The KMIP attributes the backend stores for the key, with their values |
+
+`describe_key` answers the same facts the creation gave, unless something
+changed. A backend may give more attributes than it keeps, and some move
+with every change of the key. Two answers are equal only if nothing was
+done to the key between them.
+
+The material of a key has one format for each class. A symmetric key, a
+secret data and an opaque object are their bytes. A private key is PKCS#8
+in DER. The server converts to the many formats of KMIP. Contract 0.1 has
+clear material only; wrapped material comes later, with its feature.
+
+A key made with `extractable: false` must never leave the backend.
+`export_key` answers `NotExtractable` for it.
+
+## States and attributes
+
+The server keeps the states of KMIP (Pre-Active, Active, Deactivated,
+Compromised, Destroyed) and the attributes of each object, in its
+catalogue.
+
+A backend with states of its own, such as another KMIP server, puts
+`Tag::State` in `keeps`. The server then calls `set_state` **before** it
+changes its catalogue. If the backend refuses, the request of the client
+fails and the catalogue does not change. A step the state does not allow
+is `WrongState`. Such a backend uses a key only while it is Active.
+
+A backend with no states, such as a PKCS#11 token, does not declare them.
+The server keeps them alone.
+
+The same holds for the other attributes in `keeps`, with `set_attributes`.
+A PKCS#11 token keeps the usage mask: it applies the uses itself.
+
+`StateChange::Deactivate` and a `Revoke` that is not a compromise both
+take a key to Deactivated. A backend may do the same for both.
+
+## Destroying
+
+`destroy_key` answers `Destroyed::Now` when the key is gone, or was gone
+already. A backend that erases later, as some clouds do, answers
+`Destroyed::Scheduled` and declares `DestroyKind::Scheduled`. Either way,
+once the call succeeds the key is gone for the contract: every other call
+about it answers `KeyNotFound`.
+
+A backend that keeps a record of a destroyed key, as a KMIP server does,
+hides it.
+
+## Using a key
+
+`crypt` takes the KMIP *Cryptographic Parameters* whole, the data, and
+the IV, the additional data and the tag when there are any.
+
+- With no IV, a backend that encrypts chooses it and gives it in the
+  answer.
+- The tag of a mode that has one travels apart from the ciphertext, in
+  both directions.
+- Parameters the backend does not have are `UnsupportedParameters`.
+  Parameters that cannot be are `BadParameters`. A tag that does not
+  verify, or a padding that is wrong, is `CryptoFailure`.
+- Long data comes in pieces: `Step::Begin`, any number of
+  `Step::Continue`, `Step::Finish`. The state between pieces lives in the
+  plugin, which lets it expire by itself. A backend that does not take
+  pieces answers `UnsupportedParameters`.
+
+## Errors
+
+A call answers a `BackendError`: a kind and a detail. The detail goes to
+the log of the server. The client never sees it. Put no secret in it.
+
+| Kind | When | What the KMIP client receives |
+|---|---|---|
+| `NotSupported` | The backend does not have the call | *Operation Not Supported* |
+| `MustUnderstand` | The call needs a feature the backend does not know | *Feature Not Supported* |
+| `UnsupportedParameters` | Not for this algorithm, size or mode | *Unsupported Cryptographic Parameters* |
+| `BadParameters` | The parameters contradict each other or the key | *Bad Cryptographic Parameters* |
+| `Denied` | A rule of the backend forbids it | *Permission Denied* |
+| `WrongState` | The state the key has in the backend does not allow it | *Wrong Key Lifecycle State* |
+| `NotExtractable` | The backend never gives the material of this key | *Not Extractable* |
+| `KeyNotFound` | The backend has no key for this reference | *Key Value Not Present* |
+| `AlreadyExists` | A key already has this label: a repeat | Nothing: the server treats it as a repeat |
+| `NoSpace` | No room for one more key, or for a message this large | *Server Limit Exceeded* |
+| `Unavailable` | The backend cannot be reached, **and did nothing** | *Protection Storage Unavailable* when creating, else *General Failure* |
+| `OutcomeUnknown` | Nobody knows whether the backend did it | The same as `Unavailable` |
+| `CryptoFailure` | The cryptographic operation itself failed | *Cryptographic Failure* |
+| `BadSettings` | The settings of the plugin are wrong. Only `open` answers it | Nothing: the server does not start |
+| `Internal` | Anything else, a defect of the plugin included | *General Failure* |
+
+**Every kind but `OutcomeUnknown` promises that nothing changed.** The
+server relies on it. After `OutcomeUnknown` it keeps the operation open
+and looks for the key later, by its label. After any other error it looks
+for nothing.
+
+A backend often cannot tell a request that left from one that arrived.
+Then a change that was sent and not answered is `OutcomeUnknown`, never
+`Unavailable`.
+
+The error of a backend does not always say enough to choose a kind. A
+PKCS#11 library may answer "general error" to a tag that does not verify.
+Another KMIP server may answer *Invalid Field* to an IV of the wrong
+length. The plugin chooses the kind, with the call in mind.
+
+## Opening and settings
+
+`open` reads the settings and opens the backend.
+
+- Settings the plugin cannot use answer `BadSettings`. So does a backend
+  that refuses what they say: a PIN that is wrong, a token that is not
+  there. The server does not start, and does not try again by itself: a
+  wrong PIN tried again locks a token.
+- A backend that cannot be reached now answers `Unavailable`.
+- An `open` that fails leaves nothing open.
+- `open` returns the backend wrapped in `checked`.
+
+`Capabilities::loaded` lists the libraries of others that the plugin
+loaded, each with the SHA-256 of its file. A PKCS#11 plugin lists the
+library of the vendor.
+
+## What `checked` does for every plugin
+
+`checked` wraps a backend and enforces the rules that do not depend on the
+plugin. A call that breaks one never reaches the backend.
+
+- A call that is not declared answers `NotSupported`.
+- A call with a feature the backend does not understand answers
+  `MustUnderstand`.
+- A request larger than `max_message_bytes` answers `NoSpace`.
+- An IV that AES cannot have in CBC, CFB or OFB answers `BadParameters`,
+  when the parameters name AES and the mode.
+
+## Capabilities
+
+The server reads the capabilities once, after `open`. They must not change
+while the backend is open.
+
+| Field | What it says |
+|---|---|
+| `understands` | The features the backend understands |
+| `storage` | Where the material lives: `Resident` or `InReference` |
+| `protection` | How the material is protected, as a KMIP *Protection Storage Mask* |
+| `max_concurrent` | How many calls the backend takes at once |
+| `max_message_bytes` | The largest request or answer, counted as the bytes of its data |
+| `labels` | Whether the backend writes the `ObjectId` as the label of a key |
+| `listing` | Whether it can list its keys: `No`, `Full` or `Since` |
+| `keeps` | The KMIP attributes it keeps and applies itself |
+| `destroy` | Whether a key is gone at once or later |
+| `supports` | The optional calls it answers, and for which classes, algorithms and sizes |
+| `loaded` | The libraries of others the plugin loaded |
+
+`supports` is a coarse filter, for the server to refuse early. It names no
+mode of operation. The last word is the error `UnsupportedParameters`.
+
+## Versions and features
+
+A version of the contract has two numbers. The minor number only adds:
+calls that answer `NotSupported` until a plugin writes them, fields and
+values. Most types are `#[non_exhaustive]`, so a field can be added: a
+plugin makes them with `new` and sets the fields afterwards.
+
+Something added that cannot be ignored safely has a name, a `Feature`. An
+old plugin does not see a new field. If the field meant "never
+extractable", it would create an extractable key. So a backend lists the
+features it knows, the server names the ones a request uses, and a call
+with a feature the backend does not know is refused before it reaches it.
+Contract 0.1 defines no feature.
+
+`PluginInfo::contract` lists the versions a plugin speaks.
+`Config::core` says the version of the server.
+
+## The library of a vendor, inside the process
+
+A plugin may load a C library of the vendor: a PKCS#11 library, for one.
+The contract allows it, and cannot protect the server from it.
+
+- If the library crashes, the server crashes.
+- If a call never returns, nothing can cut it. The plugin looks at the
+  deadline before the call, not during it. The place of that call among
+  `max_concurrent` is lost.
+- A PKCS#11 session is for one thread at a time. A plugin opens one for
+  each call it takes at once, and `max_concurrent` is their number.
+- A login is of the whole process, and can be lost. Logged out, a token
+  hides its keys and gives no error. A plugin answers `Unavailable` then,
+  never `KeyNotFound`: the server would think its keys were destroyed.
+
+A plugin that cannot live with that runs the library in a process of its
+own. The contract is the same either way.
+
+## The checker
+
+`kmipkit-plugin-check` is the checker a plugin must pass. It takes a
+plugin and its configuration, calls the backend as the server would, and
+writes a report of eleven checks. A check is skipped when the backend does
+not declare what it is about.
+
+```rust
+use kmipkit_plugin::Config;
+use kmipkit_plugin_check::check;
+
+let report = check(&YourPlugin, &Config::new(settings));
+assert!(report.passed(), "{report}");
+```
+
+Run it in a test, against a backend for tests. It creates a few dozen
+keys, uses them and destroys them. It never touches a key it did not
+create.
+
+1. What is declared works, and what is not answers `NotSupported`. `open`
+   answers `BadSettings` to settings that are not JSON.
+2. The facts of a new key are what was asked, and `describe_key` agrees.
+3. A reference is good after the backend is closed and opened again.
+4. With labels, a repeated creation creates no second key.
+5. Destroying twice is not an error, and the key is gone.
+6. What is encrypted decrypts to the same, and impossible parameters are
+   refused.
+7. A feature the backend does not understand is refused.
+8. A call after its deadline returns at once and creates nothing.
+9. A change of state shows in `describe_key`, and an impossible one is
+   `WrongState`.
+10. `list_keys`, page by page, shows everything created.
+11. The backend takes `max_concurrent` calls at the same time.
+
+The checker cannot see everything. It makes no private key. It cannot see
+whether a reference survives a restart of the machine, whether a key that
+must not leave is really kept in, or how a backend behaves when it is down
+or when the connection is cut.
+
+`kmipkit-plugin-fake` is a backend in memory that passes the eleven
+checks. It is also the example of every call.
+
+## What 0.1 leaves open
+
+These are known, and are not part of 0.1.
+
+- **Signing, wrapping, deriving and key pairs in use.** The types have a
+  place for a private key and its public key. No backend was tried with
+  one.
+- **Wrapped material.** A key that may leave an HSM only wrapped says
+  `extractable: false` today.
+- **The usage mask of an HSM.** PKCS#11 has an attribute for some uses of
+  KMIP and none for others. A plugin that keeps the mask refuses a use it
+  cannot apply.
+- **A reference that two keys answer to.** Nothing keeps the identifier of
+  a key unique in PKCS#11. A plugin answers `Internal` and changes
+  nothing.
+- **How long to look after an outcome nobody knows.** That is the
+  server's, in its journal, not the contract's.

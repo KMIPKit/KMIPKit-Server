@@ -1,7 +1,7 @@
 //! A backend in memory that exercises the whole plugin contract, for tests.
 //!
 //! [`FakePlugin`] is a plugin of KMIPKit-Server whose backend does
-//! everything the contract (`kmipkit-plugin`, version 0.1, a draft) lets a
+//! everything the contract (`kmipkit-plugin`, version 0.1) lets a
 //! backend do: it has states of its own and uses a key only while it is
 //! Active, it has labels and a listing, it applies the usage mask of a key,
 //! it changes the format of its references, and it encrypts long data in

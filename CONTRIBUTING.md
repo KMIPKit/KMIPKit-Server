@@ -65,6 +65,11 @@ is built on, uses OpenSSL).
   `docs/configuration.md`.
 - A new dependency is a decision, written in
   [`docs/decisions/`](docs/decisions/README.md).
+- A change to the plugin contract (`contract/kmipkit-plugin`) is a
+  decision too, with its record: version 0.1 is closed
+  ([decision 0009](docs/decisions/0009-contract-0-1-is-closed.md)). It
+  comes with its change in the checker, in the fake backend and in
+  [`docs/contract.md`](docs/contract.md).
 - A change comes with its tests, updates the documentation it makes false,
   and adds its line under *Unreleased* in [`CHANGELOG.md`](CHANGELOG.md).
 - Documentation is in plain English: short sentences, the concrete thing

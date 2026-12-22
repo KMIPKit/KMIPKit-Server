@@ -14,3 +14,4 @@ record supersedes the old one and both stay.
 | [0006](0006-how-the-server-depends-on-kmipkit.md) | How the server depends on `kmipkit` | Accepted |
 | [0007](0007-one-server-one-plugin.md) | One server, one plugin | Accepted |
 | [0008](0008-cryptoki-for-pkcs11.md) | `cryptoki` to speak PKCS#11 | Accepted |
+| [0009](0009-contract-0-1-is-closed.md) | Contract 0.1 is closed | Accepted |
