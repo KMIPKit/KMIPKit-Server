@@ -16,6 +16,10 @@ testing = []
 [dependencies]
 kmipkit.workspace = true
 kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+# docs/decisions/0015-the-dependencies-of-the-door.md: both are in the build
+# already, through kmipkit.
+log = "0.4"
+openssl = "0.10"
 
 [lints]
 workspace = true

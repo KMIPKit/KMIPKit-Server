@@ -316,6 +316,8 @@ version = "0.1.0"
 dependencies = [
  "kmipkit",
  "kmipkit-plugin",
+ "log",
+ "openssl",
 ]
 
 [[package]]
