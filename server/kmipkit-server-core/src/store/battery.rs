@@ -14,7 +14,8 @@ use kmipkit::spec::{KeyFormatType, ObjectType, State};
 
 use super::{
     Attribute, AuditLine, Condition, FailingStore, JournalEnd, JournalKind, KeyClass, KeyRef,
-    Match, Object, ObjectId, RequestId, SearchKey, Store, StoreError, Stored, Transaction,
+    Match, Object, ObjectId, RequestId, Search, SearchKey, StateAt, Store, StoreError, Stored,
+    Transaction,
 };
 
 /// Opens the catalogue of the check with the name of a plugin. Every call
@@ -38,6 +39,8 @@ macro_rules! store_battery {
             a_removed_object_leaves_its_audit,
             tenants_are_apart,
             a_search_matches_every_condition,
+            a_search_is_of_its_owners_and_in_pages,
+            a_search_counts_the_state_as_the_dates_say,
             text_from_outside_is_never_a_statement,
             a_value_is_stored_whole_or_refused,
             object_audit_and_journal_are_saved_together_or_not_at_all,
@@ -134,8 +137,28 @@ fn insert(store: &dyn Store, tenant: &str, object: &Object) {
     change(store, |t| t.insert_object(tenant, object)).expect("adding an object");
 }
 
+/// A search of the objects of `alice`, who owns those of [`key`].
+fn search(conditions: &[Condition]) -> Search {
+    Search {
+        owners: vec!["alice".to_owned()],
+        conditions: conditions.to_vec(),
+        limit: 100,
+        ..Search::default()
+    }
+}
+
 fn find(store: &dyn Store, tenant: &str, conditions: &[Condition]) -> Vec<ObjectId> {
-    change(store, |t| t.find_objects(tenant, conditions)).expect("searching")
+    find_all(store, tenant, &search(conditions))
+}
+
+fn find_all(store: &dyn Store, tenant: &str, search: &Search) -> Vec<ObjectId> {
+    change(store, |t| t.find_objects(tenant, search)).expect("searching")
+}
+
+/// The identifiers a search finds, as texts.
+fn found(store: &dyn Store, search: &Search) -> Vec<String> {
+    let found = find_all(store, TENANT, search);
+    found.into_iter().map(|id| id.0).collect()
 }
 
 fn open(opener: &Opener<'_>) -> Box<dyn Store> {
@@ -368,7 +391,8 @@ pub fn two_changes_at_once_one_wins(opener: &Opener<'_>) {
 /// "nobody has this name" and then take the name cannot both commit.
 pub fn a_rule_checked_twice_at_once_passes_once(opener: &Opener<'_>) {
     let store = open(opener);
-    let nobody_has_it = [condition("Name", Match::Text("unique".to_owned()))];
+    let by_name = [condition("Name", Match::Text("unique".to_owned()))];
+    let nobody_has_it = search(&by_name);
     let named = |identifier: &str| {
         let mut object = key(identifier);
         object.attributes = vec![text("Name", "unique")];
@@ -387,7 +411,7 @@ pub fn a_rule_checked_twice_at_once_passes_once(opener: &Opener<'_>) {
         .insert_object(TENANT, &named("second"))
         .and_then(|()| second.commit());
     assert_eq!(outcome, Err(StoreError::Conflict));
-    assert_eq!(find(store.as_ref(), TENANT, &nobody_has_it), [id("first")]);
+    assert_eq!(find(store.as_ref(), TENANT, &by_name), [id("first")]);
 }
 
 /// Removing an object removes its attributes, and leaves its audit lines.
@@ -510,12 +534,7 @@ pub fn a_search_matches_every_condition(opener: &Opener<'_>) {
     make("a", "red", 100, 0b0011);
     make("b", "blue", 200, 0b0100);
     make("c", "red", 300, 0b0111);
-    let found = |conditions: &[Condition]| -> Vec<String> {
-        find(store.as_ref(), TENANT, conditions)
-            .into_iter()
-            .map(|id| id.0)
-            .collect()
-    };
+    let found = |conditions: &[Condition]| found(store.as_ref(), &search(conditions));
     let red = || condition("Name", Match::Text("red".to_owned()));
 
     assert_eq!(found(&[]), ["c", "b", "a"]);
@@ -577,6 +596,232 @@ pub fn a_search_matches_every_condition(opener: &Opener<'_>) {
         found(&[condition("Activation Date", Match::Text("200".to_owned()))]),
         [""; 0]
     );
+    // An attribute with no search key is found by its whole value.
+    let whole = |value: &str| condition("Comment", Match::Whole(value.as_bytes().to_vec()));
+    assert_eq!(found(&[whole("red")]), ["c", "a"]);
+    assert_eq!(found(&[whole("re")]), [""; 0]);
+
+    // What the object itself says: which it is, its type, and the state
+    // its last operation left.
+    let mut secret = key("d");
+    secret.object_type = Enumerated::Known(ObjectType::SecretData);
+    secret.state = Enumerated::Known(State::Destroyed);
+    insert(store.as_ref(), TENANT, &secret);
+    let asked = |change: fn(&mut Search)| {
+        let mut asked = search(&[]);
+        change(&mut asked);
+        self::found(store.as_ref(), &asked)
+    };
+    assert_eq!(asked(|search| search.id = Some(id("b"))), ["b"]);
+    assert_eq!(asked(|search| search.id = Some(id("nobody"))), [""; 0]);
+    let secret_data = Enumerated::Known(ObjectType::SecretData);
+    assert_eq!(
+        asked(|search| search.object_type = Some(Enumerated::Known(ObjectType::SecretData))),
+        ["d"]
+    );
+    assert_eq!(secret.object_type, secret_data);
+    assert_eq!(
+        asked(|search| search.left_in = Some(vec![State::PreActive])),
+        ["c", "b", "a"]
+    );
+    assert_eq!(
+        asked(|search| search.left_in = Some(vec![State::Destroyed, State::Active])),
+        ["d"]
+    );
+    assert_eq!(asked(|search| search.left_in = Some(Vec::new())), [""; 0]);
+    // Together with a condition: every one of them.
+    assert_eq!(
+        asked(|search| {
+            search.conditions = vec![condition("Name", Match::Text("red".to_owned()))];
+            search.left_in = Some(vec![State::PreActive]);
+            search.id = Some(id("a"));
+        }),
+        ["a"]
+    );
+}
+
+/// A search answers the objects of the owners it names and no other, and
+/// counts no other; and it answers them in pages that do not overlap.
+pub fn a_search_is_of_its_owners_and_in_pages(opener: &Opener<'_>) {
+    let store = open(opener);
+    let store = store.as_ref();
+    for number in 0..7 {
+        let mut object = key(&format!("a{number}"));
+        object.attributes = vec![text("Name", "shared")];
+        insert(store, TENANT, &object);
+        // Between two of alice, one of bob with the same name.
+        let mut object = key(&format!("b{number}"));
+        object.owner = "bob".to_owned();
+        object.attributes = vec![text("Name", "shared")];
+        insert(store, TENANT, &object);
+    }
+    let of = |owners: &[&str]| Search {
+        owners: owners.iter().map(|owner| (*owner).to_owned()).collect(),
+        ..search(&[condition("Name", Match::Text("shared".to_owned()))])
+    };
+    let count = |search: &Search, most| change(store, |t| t.count_objects(TENANT, search, most));
+
+    // Whose it is, and nobody else's: found and counted.
+    let alice = of(&["alice"]);
+    assert_eq!(
+        found(store, &alice),
+        ["a6", "a5", "a4", "a3", "a2", "a1", "a0"]
+    );
+    assert_eq!(count(&alice, 100), Ok(7));
+    assert_eq!(found(store, &of(&["bob"])).len(), 7);
+    assert_eq!(found(store, &of(&["alice", "bob"])).len(), 14);
+    assert_eq!(count(&of(&["alice", "bob"]), 100), Ok(14));
+    // No owner, or one that has nothing: nothing, and none counted.
+    for nobody in [of(&[]), of(&["carol"]), of(&["ALICE"]), of(&["alice "])] {
+        assert_eq!(found(store, &nobody), [""; 0]);
+        assert_eq!(count(&nobody, 100), Ok(0));
+    }
+
+    // The pages: each as long as the limit, one after the other, the most
+    // recent first, and together every object once.
+    let page = |offset, limit| {
+        let search = Search {
+            offset,
+            limit,
+            ..alice.clone()
+        };
+        found(store, &search)
+    };
+    assert_eq!(page(0, 3), ["a6", "a5", "a4"]);
+    assert_eq!(page(3, 3), ["a3", "a2", "a1"]);
+    assert_eq!(page(6, 3), ["a0"]);
+    assert_eq!(page(7, 3), [""; 0]);
+    assert_eq!(page(u64::from(u32::MAX), 3), [""; 0]);
+    assert_eq!(page(0, 0), [""; 0]);
+    // The count is of the whole search, whatever the page, up to where
+    // the caller stops it.
+    let paged = Search {
+        offset: 5,
+        limit: 1,
+        ..alice.clone()
+    };
+    assert_eq!(count(&paged, 100), Ok(7));
+    assert_eq!(count(&paged, 7), Ok(7));
+    assert_eq!(count(&paged, 4), Ok(4));
+    assert_eq!(count(&paged, 0), Ok(0));
+}
+
+/// A search by the state of an object at a time counts it as the server
+/// does when it reads the object: every stored state, with every date
+/// before and after that time, in KMIP 2.x and in KMIP 3.0.
+pub fn a_search_counts_the_state_as_the_dates_say(opener: &Opener<'_>) {
+    use kmipkit::protocol::attributes::Attribute as Given;
+
+    use crate::core::attributes::state_at;
+
+    const NOW: i64 = 1_000;
+    const STATES: [State; 6] = [
+        State::PreActive,
+        State::Active,
+        State::Deactivated,
+        State::Compromised,
+        State::Destroyed,
+        State::DestroyedCompromised,
+    ];
+    let store = open(opener);
+    let store = store.as_ref();
+    // No date, one that has come, the very moment, and one to come.
+    let dates = [None, Some(NOW - 1), Some(NOW), Some(NOW + 1)];
+    let mut objects = Vec::new();
+    for left in STATES {
+        for activation in dates {
+            for deactivation in dates {
+                for protect_stop in dates {
+                    let identifier = format!("object-{}", objects.len());
+                    let mut object = key(&identifier);
+                    object.state = Enumerated::Known(left);
+                    let mut given = Vec::new();
+                    for (name, date, attribute) in [
+                        (
+                            "Activation Date",
+                            activation,
+                            Given::ActivationDate as fn(i64) -> Given,
+                        ),
+                        ("Deactivation Date", deactivation, Given::DeactivationDate),
+                        ("Protect Stop Date", protect_stop, Given::ProtectStopDate),
+                    ] {
+                        if let Some(date) = date {
+                            object.attributes.push(number(name, date));
+                            given.push(attribute(date));
+                        }
+                    }
+                    insert(store, TENANT, &object);
+                    objects.push((identifier, left, given));
+                }
+            }
+        }
+    }
+    for (protect_stop, version) in [
+        (false, kmipkit::Version::V2_1),
+        (true, kmipkit::Version::V3_0),
+    ] {
+        for state in STATES {
+            let search = Search {
+                state_at: Some(StateAt {
+                    state,
+                    now: NOW,
+                    protect_stop,
+                }),
+                limit: 1_000,
+                ..search(&[])
+            };
+            let mut found = found(store, &search);
+            found.sort();
+            let is = |(_, left, given): &&(String, State, Vec<Given>)| {
+                state_at(Some(*left), given, version, NOW) == Some(state)
+            };
+            let mut expected: Vec<_> = objects
+                .iter()
+                .filter(is)
+                .map(|(id, ..)| id.clone())
+                .collect();
+            expected.sort();
+            assert!(!expected.is_empty(), "{state:?}");
+            assert_eq!(found, expected, "{state:?} in {version}");
+            let counted = change(store, |t| t.count_objects(TENANT, &search, 1_000));
+            assert_eq!(counted, Ok(expected.len() as u32));
+        }
+    }
+
+    // A date that is changed, and one that is removed, count from then on.
+    let first = id("object-0");
+    let is = |state| {
+        let search = Search {
+            id: Some(first.clone()),
+            state_at: Some(StateAt {
+                state,
+                now: NOW,
+                protect_stop: false,
+            }),
+            ..search(&[])
+        };
+        find_all(store, TENANT, &search).len() == 1
+    };
+    assert!(is(State::PreActive) && !is(State::Active));
+    let mut object = read(store, TENANT, &first).unwrap().object;
+    object.attributes = vec![number("Activation Date", NOW)];
+    change(store, |t| t.replace_object(TENANT, 1, &object)).unwrap();
+    assert!(is(State::Active) && !is(State::PreActive));
+    // Of two, the earliest; and the same name with no number is no date.
+    object.attributes = vec![
+        text("Activation Date", "tomorrow"),
+        number("Activation Date", NOW + 1),
+        number("Deactivation Date", NOW + 5),
+        number("Deactivation Date", NOW - 5),
+    ];
+    change(store, |t| t.replace_object(TENANT, 2, &object)).unwrap();
+    assert!(is(State::PreActive));
+    object.attributes.push(number("Activation Date", NOW - 1));
+    change(store, |t| t.replace_object(TENANT, 3, &object)).unwrap();
+    assert!(is(State::Deactivated));
+    object.attributes.clear();
+    change(store, |t| t.replace_object(TENANT, 4, &object)).unwrap();
+    assert!(is(State::PreActive));
 }
 
 /// Text that looks like a statement is stored and found as the text it is.
@@ -614,15 +859,19 @@ pub fn text_from_outside_is_never_a_statement(opener: &Opener<'_>) {
     }
     for text_value in hostile {
         let tenant = text_value;
-        assert_eq!(
-            find(
-                store.as_ref(),
-                tenant,
-                &[condition(text_value, Match::Text(text_value.to_owned()))]
-            ),
-            [id(text_value)]
-        );
-        assert_eq!(find(store.as_ref(), tenant, &[]).len(), 1);
+        // The owner, the name of the attribute and its value, each of them
+        // a parameter of the search.
+        let by = |conditions: &[Condition]| Search {
+            owners: vec![text_value.to_owned()],
+            ..search(conditions)
+        };
+        let named = by(&[condition(text_value, Match::Text(text_value.to_owned()))]);
+        assert_eq!(find_all(store.as_ref(), tenant, &named), [id(text_value)]);
+        let whole = Match::Whole(text_value.as_bytes().to_vec());
+        let whole = by(&[condition(text_value, whole)]);
+        assert_eq!(find_all(store.as_ref(), tenant, &whole), [id(text_value)]);
+        assert_eq!(find_all(store.as_ref(), tenant, &by(&[])).len(), 1);
+        assert_eq!(find(store.as_ref(), tenant, &[]), Vec::new());
         let stored = read(store.as_ref(), tenant, &id(text_value)).expect("there");
         assert_eq!(stored.object.owner, text_value);
         let audit = change(store.as_ref(), |t| {

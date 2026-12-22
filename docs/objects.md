@@ -19,6 +19,7 @@ attributes; where they differ, this page says so.
 | *Register* | An object made elsewhere: a symmetric key, a secret datum, an opaque object, a public key, a certificate | 2.0, 2.1, 3.0 |
 | *Get* | The object, with its secret if it has one and it may leave | 2.0, 2.1, 3.0 |
 | *Get Attributes* | The attributes a client names, or all of them when it names none | 2.0, 2.1, 3.0 |
+| *Locate* | The objects of the client that have the attributes it names: see "A search" | 2.0, 2.1, 3.0 |
 | *Activate* | A Pre-Active object becomes Active | 2.0, 2.1, 3.0 |
 | *Revoke* | The object becomes Compromised, or Deactivated: see "The state" | 2.0, 2.1, 3.0 |
 | *Destroy* | The key is gone from the backend; the object stays, Destroyed | 2.0, 2.1, 3.0 |
@@ -31,7 +32,7 @@ attributes; where they differ, this page says so.
   exists the answer is the *Unique Identifier* alone (section 6.1.20).
   Their order means nothing (KMIP Profiles 2.1, section 4.1.2).
 - Each of them writes its line in the audit trail, with the object, also
-  when it is refused.
+  when it is refused. The line of a *Locate* names no object.
 
 ## What an object is made of
 
@@ -269,6 +270,49 @@ that is cut, and
 reasons. A compromise is written in the catalogue first, and the client
 is answered, whatever the backend does.
 
+## A search
+
+*Locate* (KMIP 2.0, section 6.1.27; 2.1, section 6.1.28; 3.0, section
+6.1.34) answers the identifiers of the objects that have every attribute
+the request names, the most recently created first
+([decision 0021](decisions/0021-locate-a-search-in-the-catalogue.md)).
+
+- **A client finds what it may see**: its own objects. The others are not
+  found and not counted, and *Located Items* is the number of its own.
+- **Any attribute of the table above can be asked**, and *Unique
+  Identifier*, *Object Type* and *State*. One this server keeps of no
+  object is refused, *Invalid Attribute*.
+
+| What is asked | What is found |
+|---|---|
+| No attribute | Every object |
+| A text, a number, an enumeration, a boolean | The objects that have exactly that value. A *Name* is found by its text |
+| A vendor attribute | The objects that have one with that *Vendor Identification*, that *Attribute Name* and that value |
+| A date once | The objects with that very date |
+| A date twice | The objects whose date is between the two, both included |
+| The largest date there is | Nothing is asked: "it is equivalent to an undefined attribute" |
+| *Cryptographic Usage Mask* | The objects whose mask has every bit asked for, and any other |
+| *State* | The objects that are in that state now, as *Get Attributes* says it in the version of the request: the dates count ("The state") |
+| A structure (*Link*, *Digest*, *Alternative Name*...) | The objects that have the whole structure |
+| *Usage Limits* | *Feature Not Supported* |
+
+| Field of the request | What it does |
+|---|---|
+| *Maximum Items* | The most identifiers to answer. The server has a most of its own, 1000 unless the operator says another ([`configuration.md`](configuration.md)), which is also what it answers without this field |
+| *Offset Items* | How many of the first to leave out: the next page |
+| *Storage Status Mask* | Without it, only objects that are not destroyed. With *Destroyed Storage*, the destroyed ones; with both, all. This server archives nothing |
+| *Object Group Member* (2.x) | *Fresh*, with an *Object Group*: the members of the group no *Get* has served. *Default*: *Feature Not Supported* |
+| *Object Class Mask* (3.0) | Every object of this server is a User object: a mask without it finds nothing |
+
+- ***Located Items*** is how many objects the whole search finds,
+  whatever the page. The server counts up to a number, 100000 unless the
+  operator says another, and a search that finds more does not say it.
+- **Pages do not overlap**, and an object that is created or removed
+  between two of them moves the ones after it by one.
+- **The *ID Placeholder*** is the object found, if it is one. With more,
+  or none, it is emptied, and an item that follows in the batch and
+  names no object fails.
+
 ## What it does not do yet
 
 - No change of an attribute once the object is made.
@@ -281,6 +325,8 @@ is answered, whatever the backend does.
   are not looked at. Nor is a public key matched with its algorithm and
   its length.
 - A *Name* is not checked to be unique in the server.
+- A search by a part of a structure, such as a *Link* without its type,
+  and a search by *Usage Limits*.
 - The 3.0 transitions to Deactivated by a *Usage Limit* and by the
   operation *Deactivate*.
 - No task takes a date to a backend that keeps *State*.

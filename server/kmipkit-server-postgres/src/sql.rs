@@ -5,7 +5,8 @@
 //! - No statement is built from text that comes from outside. Values travel
 //!   as parameters (`$1`, `$2`...), apart from the statement. The one
 //!   statement that is put together, the search, joins the constants of
-//!   this file and the numbers of its own parameters.
+//!   this file and the numbers of its own parameters. No text of a client
+//!   is ever part of it: the name of an attribute is a parameter too.
 //! - Every statement names the tenant, as its first parameter. The one
 //!   that does not is for the server's own task, and its name ends in
 //!   `ALL_TENANTS`.
@@ -14,8 +15,9 @@ pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE";
 
 pub(crate) const INSERT_OBJECT: &str = "\
     INSERT INTO objects \
-        (tenant, id, object_type, state, owner, key_ref, key_class, key_format, public_part) \
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
+        (tenant, id, object_type, state, owner, key_ref, key_class, key_format, public_part, \
+        activation_date, deactivation_date, protect_stop_date) \
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
 
 pub(crate) const INSERT_ATTRIBUTE: &str = "\
     INSERT INTO attributes (tenant, object_id, position, name, value, text_key, number_key) \
@@ -33,7 +35,8 @@ pub(crate) const OBJECT_EXISTS: &str = "SELECT 1 FROM objects WHERE tenant = $1 
 
 pub(crate) const UPDATE_OBJECT: &str = "\
     UPDATE objects SET version = version + 1, object_type = $4, state = $5, owner = $6, \
-        key_ref = $7, key_class = $8, key_format = $9, public_part = $10 \
+        key_ref = $7, key_class = $8, key_format = $9, public_part = $10, \
+        activation_date = $11, deactivation_date = $12, protect_stop_date = $13 \
     WHERE tenant = $1 AND id = $2 AND version = $3";
 
 pub(crate) const DELETE_ATTRIBUTES: &str =
@@ -42,10 +45,40 @@ pub(crate) const DELETE_ATTRIBUTES: &str =
 pub(crate) const DELETE_OBJECT: &str =
     "DELETE FROM objects WHERE tenant = $1 AND id = $2 AND version = $3";
 
-/// The search: this, then one `FIND_ATTRIBUTE` and one comparison for each
-/// condition, then `FIND_ORDER`.
+/// A page of a search: this, then `FIND_OWNER` or `FIND_OWNERS`, then
+/// `FIND_STATE_AT` if it is asked, a part for each other thing the search
+/// asks, `FIND_ORDER`, `FIND_LIMIT` and `FIND_OFFSET`.
 pub(crate) const FIND: &str = "SELECT o.id FROM objects o WHERE o.tenant = $1";
-/// Followed by the number of the parameter with the name.
+
+/// How many objects a search finds, counted up to a number: the same
+/// parts, and then `FIND_COUNTED_TO` and `FIND_COUNTED`.
+pub(crate) const COUNT: &str = "SELECT count(*) FROM (SELECT 1 FROM objects o WHERE o.tenant = $1";
+
+/// Whose objects: of one owner, or of any of several. With one, the
+/// search walks `objects_by_owner` in its order and stops at its limit.
+pub(crate) const FIND_OWNER: &str = " AND o.owner = $2";
+pub(crate) const FIND_OWNERS: &str = " AND o.owner = ANY ($2)";
+
+/// The state of an object at a time (`StateAt` of the core): the one its
+/// last operation left, moved by the dates that have come since. It goes
+/// right after the owners, so that its parameters are these: `$3` the
+/// time, `$4` the state asked for, `$5`, `$6` and `$7` the states before,
+/// during and after its use, and `$8` whether the date that stops the
+/// protection ends its use too.
+pub(crate) const FIND_STATE_AT: &str = "\
+    \x20AND CASE \
+        WHEN o.state = $5 AND (o.activation_date IS NULL OR o.activation_date > $3) THEN $5 \
+        WHEN o.state IN ($5, $6) \
+            AND (o.deactivation_date <= $3 OR ($8 AND o.protect_stop_date <= $3)) THEN $7 \
+        WHEN o.state = $5 THEN $6 \
+        ELSE o.state END = $4";
+/// Each followed by the number of its parameter.
+pub(crate) const FIND_ID: &str = " AND o.id = $";
+pub(crate) const FIND_TYPE: &str = " AND o.object_type = $";
+/// And then by `)`.
+pub(crate) const FIND_LEFT_IN: &str = " AND o.state = ANY ($";
+/// One for each condition on an attribute: followed by the number of the
+/// parameter with the name, by one comparison, and by `)`.
 pub(crate) const FIND_ATTRIBUTE: &str = "\
     \x20AND EXISTS (SELECT 1 FROM attributes a \
     WHERE a.tenant = $1 AND a.object_id = o.id AND a.name = $";
@@ -57,7 +90,15 @@ pub(crate) const FIND_TO: &str = " AND a.number_key <= $";
 /// The two together, with the mask in both parameters: `number & mask = mask`.
 pub(crate) const FIND_BITS: &str = " AND a.number_key & $";
 pub(crate) const FIND_BITS_ARE: &str = " = $";
+pub(crate) const FIND_WHOLE: &str = " AND a.value = $";
+/// The most recently created first. `seq` is of one object alone, so the
+/// order is whole, and the pages of a search do not overlap.
 pub(crate) const FIND_ORDER: &str = " ORDER BY o.seq DESC";
+/// Each followed by the number of its parameter.
+pub(crate) const FIND_LIMIT: &str = " LIMIT $";
+pub(crate) const FIND_OFFSET: &str = " OFFSET $";
+pub(crate) const FIND_COUNTED_TO: &str = " LIMIT $";
+pub(crate) const FIND_COUNTED: &str = ") AS counted";
 
 pub(crate) const JOURNAL_OPEN: &str = "\
     INSERT INTO journal (tenant, object_id, kind, due_at) \

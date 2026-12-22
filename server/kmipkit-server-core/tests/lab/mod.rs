@@ -17,8 +17,8 @@ pub use kmipkit::protocol::message::{RequestBatchItem, RequestMessage, ResponseM
 pub use kmipkit::protocol::objects::ManagedObject;
 pub use kmipkit::protocol::operations::{
     ActivateRequest, CreateRequest, CreateResponse, DestroyRequest, GetAttributesRequest,
-    GetAttributesResponse, GetRequest, GetResponse, ObliterateRequest, Payload, QueryRequest,
-    RegisterRequest, RegisterResponse, RevokeRequest,
+    GetAttributesResponse, GetRequest, GetResponse, LocateRequest, LocateResponse,
+    ObliterateRequest, Payload, QueryRequest, RegisterRequest, RegisterResponse, RevokeRequest,
 };
 pub use kmipkit::spec::{
     CryptographicAlgorithm, CryptographicUsageMask, Enumeration, KeyFormatType, ObjectType,
@@ -257,6 +257,30 @@ impl Lab {
         Ok(response.object)
     }
 
+    /// *Locate*: the identifiers it answers, and its *Located Items*.
+    pub fn locate_as(
+        &self,
+        client: &str,
+        version: Version,
+        request: &LocateRequest,
+    ) -> Answer<(Vec<String>, Option<i32>)> {
+        let item = RequestBatchItem::new(Operation::Locate, request.encode(version).unwrap());
+        let fields = self.one(client, version, item)?;
+        let response = LocateResponse::decode(&fields, version).unwrap();
+        let id = |id| match id {
+            Identifier::Id(id) => id,
+            other => panic!("not an identifier: {other:?}"),
+        };
+        let found = response.unique_identifiers.into_iter().map(id).collect();
+        Ok((found, response.located_items))
+    }
+
+    /// The identifiers a *Locate* by these attributes answers to `lab`.
+    pub fn locate(&self, version: Version, attributes: Vec<Attribute>) -> Vec<String> {
+        let found = self.locate_as("lab", version, &locate_request(attributes));
+        found.unwrap().0
+    }
+
     /// *Obliterate*, which only KMIP 3.0 has.
     pub fn obliterate(&self, client: &str, id: &str) -> Answer<()> {
         let version = Version::V3_0;
@@ -477,6 +501,18 @@ pub fn get_attributes_item(
         attribute_references: references.iter().map(|tag| (*tag).into()).collect(),
     };
     RequestBatchItem::new(Operation::GetAttributes, request.encode(version).unwrap())
+}
+
+/// A *Locate* by these attributes, and nothing else said.
+pub fn locate_request(attributes: Vec<Attribute>) -> LocateRequest {
+    LocateRequest {
+        maximum_items: None,
+        offset_items: None,
+        storage_status_mask: None,
+        object_group_member: None,
+        object_class_mask: None,
+        attributes,
+    }
 }
 
 pub fn activate_item(version: Version, id: Option<&str>) -> RequestBatchItem {

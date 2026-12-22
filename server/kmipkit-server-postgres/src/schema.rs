@@ -10,10 +10,13 @@ use crate::config::unavailable;
 /// The schema changes, in order. The number of each is its place in this
 /// list, from 1, and the start of its name. One that has been released is
 /// never edited or removed: what changes next is a new file.
-const CHANGES: &[(&str, &str)] = &[(
-    "0001_catalogue",
-    include_str!("../migrations/0001_catalogue.sql"),
-)];
+const CHANGES: &[(&str, &str)] = &[
+    (
+        "0001_catalogue",
+        include_str!("../migrations/0001_catalogue.sql"),
+    ),
+    ("0002_search", include_str!("../migrations/0002_search.sql")),
+];
 
 /// The oldest PostgreSQL the store opens: the one it is tested with
 /// (docs/decisions/0010-postgresql-18-and-the-postgres-crate.md).

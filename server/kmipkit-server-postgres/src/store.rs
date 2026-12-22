@@ -5,9 +5,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use kmipkit::protocol::Enumerated;
+use kmipkit::spec::{Enumeration, State, Tag};
 use kmipkit_server_core::store::{
-    Attribute, AuditLine, Audited, Condition, JournalEnd, JournalEntry, JournalId, JournalKind,
-    KeyClass, KeyRef, Match, Object, ObjectId, RequestId, SearchKey, Store, StoreError, Stored,
+    Attribute, AuditLine, Audited, JournalEnd, JournalEntry, JournalId, JournalKind, KeyClass,
+    KeyRef, Match, Object, ObjectId, RequestId, Search, SearchKey, Store, StoreError, Stored,
     Transaction,
 };
 use postgres::error::SqlState;
@@ -156,6 +157,9 @@ impl Transaction for PgTransaction<'_> {
                     &fields.class,
                     &fields.format,
                     &object.public,
+                    &fields.dates[0],
+                    &fields.dates[1],
+                    &fields.dates[2],
                 ],
             );
             done.map_err(error)?;
@@ -214,6 +218,9 @@ impl Transaction for PgTransaction<'_> {
                     &fields.class,
                     &fields.format,
                     &object.public,
+                    &fields.dates[0],
+                    &fields.dates[1],
+                    &fields.dates[2],
                 ],
             );
             if changed.map_err(error)? == 0 {
@@ -249,37 +256,35 @@ impl Transaction for PgTransaction<'_> {
         })
     }
 
-    fn find_objects(
-        &mut self,
-        tenant: &str,
-        conditions: &[Condition],
-    ) -> Result<Vec<ObjectId>, StoreError> {
+    fn find_objects(&mut self, tenant: &str, search: &Search) -> Result<Vec<ObjectId>, StoreError> {
         self.step(|client| {
-            // The statement is made of the constants of sql.rs and of the
-            // numbers of its parameters. Every value is a parameter.
-            let mut statement = sql::FIND.to_owned();
+            let sought = Sought::of(search)?;
             let mut values: Vec<&(dyn ToSql + Sync)> = vec![&tenant];
+            let mut statement = sought.statement(sql::FIND, search, &mut values)?;
+            statement.push_str(sql::FIND_ORDER);
             let (s, v) = (&mut statement, &mut values);
-            for condition in conditions {
-                find_part(s, v, sql::FIND_ATTRIBUTE, &condition.name);
-                match &condition.matches {
-                    Match::Text(text) => find_part(s, v, sql::FIND_TEXT, text),
-                    Match::Number(number) => find_part(s, v, sql::FIND_NUMBER, number),
-                    Match::Between(from, to) => {
-                        find_part(s, v, sql::FIND_FROM, from);
-                        find_part(s, v, sql::FIND_TO, to);
-                    }
-                    Match::Bits(bits) => {
-                        find_part(s, v, sql::FIND_BITS, bits);
-                        find_part(s, v, sql::FIND_BITS_ARE, bits);
-                    }
-                    _ => return Err(unknown("kind of comparison")),
-                }
-                s.push(')');
-            }
-            s.push_str(sql::FIND_ORDER);
+            find_part(s, v, sql::FIND_LIMIT, &sought.limit);
+            find_part(s, v, sql::FIND_OFFSET, &sought.offset);
             let rows = client.query(&statement, &values).map_err(error)?;
             rows.iter().map(|row| get(row, 0).map(ObjectId)).collect()
+        })
+    }
+
+    fn count_objects(
+        &mut self,
+        tenant: &str,
+        search: &Search,
+        most: u32,
+    ) -> Result<u32, StoreError> {
+        self.step(|client| {
+            let sought = Sought::of(search)?;
+            let most = i64::from(most);
+            let mut values: Vec<&(dyn ToSql + Sync)> = vec![&tenant];
+            let mut statement = sought.statement(sql::COUNT, search, &mut values)?;
+            find_part(&mut statement, &mut values, sql::FIND_COUNTED_TO, &most);
+            statement.push_str(sql::FIND_COUNTED);
+            let row = client.query_one(&statement, &values).map_err(error)?;
+            u32::try_from(get::<i64>(&row, 0)?).map_err(|_| shape())
         })
     }
 
@@ -468,7 +473,22 @@ struct Fields<'a> {
     key: Option<&'a [u8]>,
     class: Option<&'static str>,
     format: Option<i64>,
+    /// The dates that move its state by themselves, in the order of
+    /// [`DATES`]: the earliest of each, if it has any.
+    dates: [Option<i64>; 3],
 }
+
+/// The attributes whose date moves the state of an object (KMIP 2.1,
+/// section 4.57; 3.0, section 4.67), by the names the core gives their
+/// rows, which are those of the specification. The catalogue keeps the
+/// three beside the state, in the columns of its second schema change,
+/// for a search by the state of now
+/// ([`StateAt`](kmipkit_server_core::store::StateAt)).
+const DATES: [Tag; 3] = [
+    Tag::ActivationDate,
+    Tag::DeactivationDate,
+    Tag::ProtectStopDate,
+];
 
 impl<'a> Fields<'a> {
     fn of(tenant: &str, object: &'a Object) -> Result<Fields<'a>, StoreError> {
@@ -508,6 +528,15 @@ impl<'a> Fields<'a> {
             key: object.key.as_ref().map(|key| key.0.as_slice()),
             class,
             format: object.format.map(|format| i64::from(format.value())),
+            dates: DATES.map(|date| {
+                let of_it = object.attributes.iter().filter_map(|attribute| {
+                    match (&attribute.key, attribute.name == date.name()) {
+                        (SearchKey::Number(number), true) => Some(*number),
+                        _ => None,
+                    }
+                });
+                of_it.min()
+            }),
         })
     }
 }
@@ -539,6 +568,151 @@ fn insert_attributes(client: &mut Client, tenant: &str, object: &Object) -> Resu
         added.map_err(error)?;
     }
     Ok(())
+}
+
+/// What a search compares with that is not in the search as PostgreSQL
+/// takes it: the numbers of its states and of its type, and its page.
+struct Sought {
+    state_at: Option<StateSought>,
+    object_type: Option<i64>,
+    left_in: Option<Vec<i64>>,
+    limit: i64,
+    offset: i64,
+}
+
+/// The parameters of `sql::FIND_STATE_AT`, in its order.
+struct StateSought {
+    now: i64,
+    asked: i64,
+    before: i64,
+    during: i64,
+    after: i64,
+    protect_stop: bool,
+}
+
+impl Sought {
+    fn of(search: &Search) -> Result<Sought, StoreError> {
+        let number = |state: State| i64::from(state.value());
+        let state_at = search.state_at.map(|at| StateSought {
+            now: at.now,
+            asked: number(at.state),
+            before: number(State::PreActive),
+            during: number(State::Active),
+            after: number(State::Deactivated),
+            protect_stop: at.protect_stop,
+        });
+        // The states an operation may have left an object that is in the
+        // state asked for now: itself, and those a date moves to it. The
+        // search says them too, which is no more than `FIND_STATE_AT`
+        // says and is what PostgreSQL can count on.
+        let left_for = search.state_at.map(|at| match at.state {
+            State::Active => vec![State::PreActive, State::Active],
+            State::Deactivated => vec![State::PreActive, State::Active, State::Deactivated],
+            state => vec![state],
+        });
+        let left_in = match (&search.left_in, left_for) {
+            (Some(left_in), Some(left_for)) => {
+                let both = left_for.into_iter().filter(|state| left_in.contains(state));
+                Some(both.collect())
+            }
+            (left_in, left_for) => left_in.clone().or(left_for),
+        };
+        Ok(Sought {
+            state_at,
+            object_type: search.object_type.map(|kind| i64::from(kind.value())),
+            left_in: left_in.map(|states| states.into_iter().map(number).collect()),
+            limit: i64::from(search.limit),
+            offset: i64::try_from(search.offset).map_err(|_| unknown("offset of a search"))?,
+        })
+    }
+
+    /// The statement of a search up to its last condition, and its values
+    /// after the first, the tenant.
+    ///
+    /// It is made of the constants of sql.rs and of the numbers of its
+    /// parameters. Every value is a parameter: nothing a client sent is
+    /// ever part of the text, not even the name of an attribute.
+    fn statement<'a>(
+        &'a self,
+        start: &str,
+        search: &'a Search,
+        values: &mut Vec<&'a (dyn ToSql + Sync)>,
+    ) -> Result<String, StoreError> {
+        let mut statement = start.to_owned();
+        let (s, v) = (&mut statement, values);
+        match &search.owners[..] {
+            [owner] => {
+                s.push_str(sql::FIND_OWNER);
+                v.push(owner);
+            }
+            // shortcut: with several owners PostgreSQL reads every object
+            // the search finds, to put them in order, before it answers
+            // a page. No client sees the objects of several yet; when one
+            // does, a search of each owner, merged.
+            _ => {
+                s.push_str(sql::FIND_OWNERS);
+                v.push(&search.owners);
+            }
+        }
+        if let Some(at) = &self.state_at {
+            // Right after the owners: the numbers of its parameters are
+            // written in it.
+            v.extend::<[&(dyn ToSql + Sync); 6]>([
+                &at.now,
+                &at.asked,
+                &at.before,
+                &at.during,
+                &at.after,
+                &at.protect_stop,
+            ]);
+            s.push_str(sql::FIND_STATE_AT);
+        }
+        if let Some(id) = &search.id {
+            find_part(s, v, sql::FIND_ID, &id.0);
+        }
+        if let Some(object_type) = &self.object_type {
+            find_part(s, v, sql::FIND_TYPE, object_type);
+        }
+        if let Some(left_in) = &self.left_in {
+            find_part(s, v, sql::FIND_LEFT_IN, left_in);
+            s.push(')');
+        }
+        for condition in &search.conditions {
+            find_part(s, v, sql::FIND_ATTRIBUTE, &condition.name);
+            match &condition.matches {
+                Match::Text(text) => find_part(s, v, sql::FIND_TEXT, text),
+                Match::Number(number) => find_part(s, v, sql::FIND_NUMBER, number),
+                Match::Between(from, to) => {
+                    find_part(s, v, sql::FIND_FROM, from);
+                    find_part(s, v, sql::FIND_TO, to);
+                }
+                Match::Bits(bits) => {
+                    find_part(s, v, sql::FIND_BITS, bits);
+                    find_part(s, v, sql::FIND_BITS_ARE, bits);
+                }
+                Match::Whole(value) => find_part(s, v, sql::FIND_WHOLE, value),
+                _ => return Err(unknown("kind of comparison")),
+            }
+            s.push(')');
+        }
+        Ok(statement)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The second schema change fills the three columns from the
+    /// attributes of these very names.
+    #[test]
+    fn the_dates_of_the_schema_are_those_the_store_writes() {
+        let change = include_str!("../migrations/0002_search.sql");
+        for date in DATES {
+            let named = format!("a.name = '{}')", date.name());
+            assert_eq!(change.matches(&named).count(), 1, "{named}");
+        }
+    }
 }
 
 /// Adds to a search a constant of sql.rs, the value it compares with, and

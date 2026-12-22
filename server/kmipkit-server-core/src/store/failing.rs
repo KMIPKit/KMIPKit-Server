@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{
-    AuditLine, Audited, Condition, JournalEnd, JournalEntry, JournalId, JournalKind, Object,
-    ObjectId, Store, StoreError, Stored, Transaction,
+    AuditLine, Audited, JournalEnd, JournalEntry, JournalId, JournalKind, Object, ObjectId, Search,
+    Store, StoreError, Stored, Transaction,
 };
 
 /// A [`Store`] around another one, which fails the write it is told to.
@@ -154,12 +154,17 @@ impl Transaction for FailingTransaction<'_> {
         self.write()?.delete_object(tenant, version, id)
     }
 
-    fn find_objects(
+    fn find_objects(&mut self, tenant: &str, search: &Search) -> Result<Vec<ObjectId>, StoreError> {
+        self.read()?.find_objects(tenant, search)
+    }
+
+    fn count_objects(
         &mut self,
         tenant: &str,
-        conditions: &[Condition],
-    ) -> Result<Vec<ObjectId>, StoreError> {
-        self.read()?.find_objects(tenant, conditions)
+        search: &Search,
+        most: u32,
+    ) -> Result<u32, StoreError> {
+        self.read()?.count_objects(tenant, search, most)
     }
 
     fn journal_open(

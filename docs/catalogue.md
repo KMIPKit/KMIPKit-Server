@@ -47,7 +47,7 @@ The exact text of the interface is in the code:
 | Part of `Transaction` | For |
 |---|---|
 | `insert_object`, `object`, `replace_object`, `delete_object` | Creating, reading, changing and removing an object with its attributes |
-| `find_objects` | *Locate*: the objects whose attributes match, the newest first |
+| `find_objects`, `count_objects` | *Locate*: a page of the objects a search asks for, the newest first, and how many there are, counted up to a number |
 | `journal_open`, `journal_close`, `journal_retry`, `journal_open_on`, `journal_due_all_tenants` | The journal: an operation that goes to the backend, and the task that finishes or undoes what was left |
 | `audit`, `audit_of_object` | The audit trail |
 | `commit` | Saving all of it |
@@ -56,12 +56,14 @@ The exact text of the interface is in the code:
 
 They are in one schema of a database, `kmipkit` unless told. The file
 [`0001_catalogue.sql`](../server/kmipkit-server-postgres/migrations/0001_catalogue.sql)
-has them with their comments.
+has them with their comments, and
+[`0002_search.sql`](../server/kmipkit-server-postgres/migrations/0002_search.sql)
+what a search needs.
 
 | Table | What it holds |
 |---|---|
 | `meta` | One row: the name of the plugin the catalogue was made with |
-| `objects` | One row per object: identifier, tenant, version, type, state, owner, the reference of the plugin, the class of the key, the format it was registered in, and its public part |
+| `objects` | One row per object: identifier, tenant, version, type, state, owner, the reference of the plugin, the class of the key, the format it was registered in, its public part, and the three dates that move its state |
 | `attributes` | One row per value of an attribute: its name, the whole value as the core encodes it, and what a search compares, a text or a number |
 | `journal` | One row per operation that changes something in the backend: the object, the kind, the phase (`open`, `done`, `failed`, `undone`), the attempts, the last error, when it was opened and when it is due |
 | `audit` | One row per line: when, the number of the request, the tenant, the client, the operation, the object and the outcome. Rows are added and never changed |
@@ -78,7 +80,12 @@ has them with their comments.
   and have no row.
 - **The column `state` is the state the last operation left.** A date
   that has come since may have moved it: the core counts that when it is
-  asked, and writes nothing.
+  asked, and writes nothing. A search by the state of now counts it the
+  same way, in the statement, from the three dates the row has beside
+  the state: `activation_date`, `deactivation_date` and
+  `protect_stop_date`. The store writes them whenever it writes the
+  object, the earliest of its attributes of each of those names: the one
+  thing it knows of the attributes it keeps.
 - **A date is a number**, as KMIP counts it. Every date KMIP can write
   fits, which is not true of the date type of PostgreSQL.
 - **The journal has one open row per object.** A second operation on the
@@ -117,6 +124,31 @@ object has none.
 
 A reference is still not shown: no error and no log holds one.
 
+## A search
+
+`find_objects` takes a `Search`
+([decision 0021](decisions/0021-locate-a-search-in-the-catalogue.md)):
+
+- **Whose.** The objects of the owners it names, and no other, found or
+  counted. A search that names no owner finds nothing.
+- **What.** Any of: this very object; a type; the states the last
+  operation may have left; the state of now (`StateAt`); and a condition
+  for each attribute, on its text, on its number (equal, between two, or
+  with every bit of a mask) or on its whole value.
+- **How many.** A limit, always, and how many of the first to leave out.
+  The order is that of creation, the most recent first, and no two
+  objects share a place in it: pages do not overlap.
+
+`count_objects` counts what the same search finds, whatever its page, and
+stops at the number it is given.
+
+How long it takes with a million objects is in the decision, and
+`tests/big.rs` of `kmipkit-server-postgres` measures it again:
+
+```bash
+cargo test -p kmipkit-server-postgres --test big -- --ignored --nocapture
+```
+
 ## Sizes and shapes
 
 A value is stored exactly as given, or refused with an error that says
@@ -140,7 +172,8 @@ No statement is built from text that comes from outside. The statements
 of requests are constants in one file,
 [`sql.rs`](../server/kmipkit-server-postgres/src/sql.rs), and values
 travel apart, as parameters. The search is put together from those
-constants and the numbers of its parameters. The one name written inside
+constants and the numbers of its parameters: the name of an attribute a
+client searches by is a parameter too. The one name written inside
 a statement is the schema, a setting of the operator, checked first:
 lower-case letters, digits and `_`.
 
@@ -216,7 +249,10 @@ With the feature `testing`:
 
 - No report of the journal: rows that failed are in the table and nothing
   lists them.
-- No pages in a search: it answers every object that matches.
+- No index for a search by a state or a type that few objects have: it
+  reads every object of the tenant.
+- A search of the objects of several owners reads all it finds before it
+  answers a page.
 - A statement is prepared each time it runs.
 - No limit to how long a statement may take.
 - No certificate of its own for the server to show PostgreSQL.

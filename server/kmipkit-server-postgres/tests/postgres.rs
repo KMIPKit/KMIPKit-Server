@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use kmipkit::protocol::Enumerated;
 use kmipkit::spec::{ObjectType, State};
-use kmipkit_server_core::store::{KeyRef, Object, ObjectId, Store, StoreError};
+use kmipkit_server_core::store::{KeyRef, Object, ObjectId, Search, Store, StoreError};
 use kmipkit_server_postgres::testing::{TestCatalogue, client};
 use kmipkit_server_postgres::{PgStore, PostgresConfig};
 
@@ -76,8 +76,11 @@ fn the_first_opening_makes_the_tables_and_the_next_changes_nothing() {
             .collect()
     };
     let first = applied(&mut client);
-    assert_eq!(first.len(), 1);
-    assert_eq!((first[0].0, first[0].1.as_str()), (1, "0001_catalogue"));
+    let names: Vec<_> = first
+        .iter()
+        .map(|change| (change.0, change.1.as_str()))
+        .collect();
+    assert_eq!(names, [(1, "0001_catalogue"), (2, "0002_search")]);
 
     drop(catalogue.open("software").expect("the second opening"));
     assert_eq!(tables(&mut client), expected);
@@ -91,15 +94,15 @@ fn a_schema_newer_than_the_program_is_refused() {
     let mut client = catalogue.client();
     client
         .execute(
-            "INSERT INTO schema_migrations (version, name) VALUES (2, '0002_from_the_future')",
+            "INSERT INTO schema_migrations (version, name) VALUES (3, '0003_from_the_future')",
             &[],
         )
         .expect("a change this program does not know");
     assert_eq!(
         refused(catalogue.open("software")),
         StoreError::NewerSchema {
-            catalogue: 2,
-            program: 1
+            catalogue: 3,
+            program: 2
         }
     );
     // And it was not touched.
@@ -107,7 +110,7 @@ fn a_schema_newer_than_the_program_is_refused() {
         .query_one("SELECT count(*) FROM schema_migrations", &[])
         .expect("the changes")
         .get(0);
-    assert_eq!(changes, 2);
+    assert_eq!(changes, 3);
 }
 
 #[test]
@@ -169,7 +172,7 @@ fn the_password_is_in_no_error_and_in_no_log() {
     let store = catalogue.open("software").expect("opening");
     let mut transaction = store.begin().expect("begin");
     let error = transaction
-        .find_objects("default\0", &[])
+        .find_objects("default\0", &Search::default())
         .expect_err("a tenant no text of PostgreSQL holds");
     assert!(matches!(error, StoreError::Invalid(_)), "{error}");
     says_nothing("a failed statement", error);
@@ -389,7 +392,7 @@ fn a_connection_that_died_is_replaced() {
     let mut transaction = store.begin().expect("begin");
     end_connections(&catalogue);
     let error = transaction
-        .find_objects("default", &[])
+        .find_objects("default", &Search::default())
         .expect_err("the connection is gone");
     assert!(matches!(error, StoreError::Unavailable(_)), "{error}");
     assert_eq!(transaction.commit(), Err(StoreError::Aborted));

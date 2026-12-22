@@ -144,3 +144,16 @@ released yet.
   needs `Obliterate` among its `operations`, as it needs `Register` and
   `Get` (decision 0020, and "What an object is made of" in
   [`docs/objects.md`](docs/objects.md)).
+- *Locate*: a search by the attributes of the objects, those of a vendor
+  too, with *Maximum Items*, *Offset Items*, *Located Items*, *Storage
+  Status Mask*, *Object Group Member* and, in KMIP 3.0, *Object Class
+  Mask*. A client finds its own objects and is told nothing of the
+  others, not how many there are. A search by *State* finds what *Get
+  Attributes* says, dates counted. No search reads the whole catalogue:
+  it answers 1000 identifiers at most and counts up to 100000, which the
+  new block `locate` of the configuration changes. The catalogue has its
+  second schema change, which the server applies when it starts. A
+  client needs `Locate` among its `operations` (decision 0021, and "A
+  search" in [`docs/objects.md`](docs/objects.md)). The cases BL-M-1,
+  BL-M-4 and SKFF-M-5 to SKFF-M-8 of KMIP 2.0, 2.1 and 3.0 pass, in
+  continuous integration.
