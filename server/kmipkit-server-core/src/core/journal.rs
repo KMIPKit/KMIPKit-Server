@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::State;
 use kmipkit_plugin::{
-    Backend, BackendError, Call as Declared, Client, Context, Created, ErrorKind, KeyRef, Storage,
+    Backend, BackendError, Call as Declared, Client, Context, Created, ErrorKind, Found, KeyRef,
+    Storage,
 };
 
 use super::{Core, Saved, TENANT, backend_refusal, catalogue_refusal, outcome, told};
@@ -44,6 +45,8 @@ const BUSY_EVERY: Duration = Duration::from_millis(20);
 /// Who asks for a change: what the audit trail and the plugin are told.
 pub(super) struct Asked<'a> {
     request: RequestId,
+    /// The same number as the door logs it.
+    correlation: &'a str,
     identity: &'a Client,
     /// The operation, as the audit trail names it.
     operation: String,
@@ -53,6 +56,7 @@ impl<'a> Asked<'a> {
     pub(super) fn of(call: &Call<'a>) -> Asked<'a> {
         Asked {
             request: call.request,
+            correlation: call.correlation,
             identity: call.identity,
             operation: call.item.operation.to_string(),
         }
@@ -142,6 +146,7 @@ impl Core {
                 tx.audit(TENANT, &[asked.line(id, None)])?;
                 Ok(row)
             },
+            |tx, _| tx.journal_open(TENANT, id, kind, self.owned()).map(drop),
             |tx, row| Ok(open_row(tx, id)? == Some(*row)),
         );
         let row = match opened {
@@ -149,7 +154,7 @@ impl Core {
             Saved::No(error) | Saved::Unknown(error) => {
                 // If the row was saved after all, nothing is in the
                 // backend: the task finds none, and ends it.
-                log::error!("request {}: the journal: {error}", asked.request);
+                log::error!("request {}: the journal: {error}", asked.correlation);
                 let why = "the catalogue is not available: nothing was created";
                 return Err(catalogue_refusal(why));
             }
@@ -172,6 +177,7 @@ impl Core {
                 tx.audit(TENANT, std::slice::from_ref(&line))?;
                 tx.journal_close(TENANT, row, JournalEnd::Done, None)
             },
+            |tx, ()| self.hold(tx, row),
             |tx, ()| Ok(tx.object(TENANT, id)?.is_some()),
         );
         match saved {
@@ -179,7 +185,7 @@ impl Core {
             Saved::No(error) => {
                 log::error!(
                     "request {}: the object was not saved: {error}",
-                    asked.request
+                    asked.correlation
                 );
                 // The backend has a key the catalogue does not know. It
                 // is destroyed now, while its reference is in hand.
@@ -194,7 +200,7 @@ impl Core {
                 // undoes the creation when the catalogue is back.
                 log::error!(
                     "request {}: nobody knows whether the object {} was saved: {error}",
-                    asked.request,
+                    asked.correlation,
                     id.0
                 );
                 Err(catalogue_refusal(
@@ -232,7 +238,7 @@ impl Core {
             Err(error) => {
                 log::error!(
                     "request {}: the key of {} is still in the backend: {error}",
-                    asked.request,
+                    asked.correlation,
                     id.0
                 );
                 let again = self.settings.journal_interval;
@@ -242,7 +248,7 @@ impl Core {
         if let Err(error) = noted {
             log::warn!(
                 "request {}: the row of {} stays open: {error}",
-                asked.request,
+                asked.correlation,
                 id.0
             );
         }
@@ -259,7 +265,7 @@ impl Core {
         error: &BackendError,
         creating: bool,
     ) -> Refusal {
-        log::warn!("request {}: the backend: {error}", asked.request);
+        log::warn!("request {}: the backend: {error}", asked.correlation);
         let refusal = backend_refusal(error, creating);
         // A key that already has the label of an identifier made a moment
         // ago can only be of this very call: not a clear no.
@@ -285,7 +291,7 @@ impl Core {
             // The row is open and will be due: the task settles it.
             log::warn!(
                 "request {}: the row of {} stays open: {error}",
-                asked.request,
+                asked.correlation,
                 id.0
             );
         }
@@ -331,7 +337,7 @@ impl Core {
                 Some((_, Saved::No(error) | Saved::Unknown(error))) => {
                     // If the row was saved after all, the task finishes
                     // the destruction: the client asked for it.
-                    log::error!("request {}: the journal: {error}", asked.request);
+                    log::error!("request {}: the journal: {error}", asked.correlation);
                     return Err(catalogue_refusal("the catalogue is not available"));
                 }
             }
@@ -350,7 +356,8 @@ impl Core {
         // 3. The catalogue says so, with the result and the end of the row.
         let line = asked.line(id, Some(outcome(None)));
         let saved = self.save(
-            |tx| note_destroyed(tx, id, row, &line),
+            |tx| note_destroyed(tx, TENANT, id, row, &line),
+            |tx, ()| self.hold(tx, row),
             |tx, ()| {
                 Ok(tx
                     .object(TENANT, id)?
@@ -365,7 +372,7 @@ impl Core {
                 // is not an error, and the catalogue ends up saying so.
                 log::error!(
                     "request {}: the destruction of {} was not saved: {error}",
-                    asked.request,
+                    asked.correlation,
                     id.0
                 );
                 let again = self.settings.journal_interval;
@@ -376,6 +383,12 @@ impl Core {
                 ))
             }
         }
+    }
+
+    /// A write on a row of the journal, for [`save`](Core::save) to wait
+    /// with: never saved.
+    fn hold(&self, tx: &mut dyn Transaction, row: JournalId) -> Result<(), StoreError> {
+        tx.journal_retry(TENANT, row, "waiting", self.owned())
     }
 
     /// The first transaction of a destruction: what `allowed` says of the
@@ -402,6 +415,13 @@ impl Core {
                         Err(refusal)
                     }
                 })
+            },
+            |tx, opened| match opened {
+                Ok(_) => {
+                    let opened = tx.journal_open(TENANT, id, JournalKind::Destroy, self.owned());
+                    opened.map(drop)
+                }
+                Err(_) => Ok(()),
             },
             // A refusal whose line may not be there is not answered: what
             // cannot be audited is refused, as a failure of the catalogue.
@@ -494,33 +514,67 @@ impl Core {
                 self.later(entry, "no key with its label in the backend yet")
             };
         }
+        match self.undo(entry, &found, &context) {
+            Ok(Ok(())) => {
+                let note = "the key the backend made was destroyed";
+                log::info!("the journal: {}: failed: undone: {note}", id.0);
+            }
+            Ok(Err(error)) if passing(error.kind) => self.later(entry, &told(&error)),
+            Ok(Err(error)) => {
+                log::error!(
+                    "a key of the object {}, which was not created, is left in the backend, \
+                     which refuses to destroy it: {error}",
+                    id.0
+                );
+                let note = format!(
+                    "ORPHAN: the backend refuses to destroy it: {}",
+                    told(&error)
+                );
+                self.end(entry, JournalEnd::Failed, &note);
+            }
+            // Another node of the server, or the request itself, got there
+            // first: it is theirs.
+            Err(StoreError::Conflict) => {}
+            Err(error) => log::warn!("the journal: {}: {error}", id.0),
+        }
+    }
+
+    /// Destroys the keys a creation left, and ends its row: one
+    /// transaction, open while the backend is called.
+    ///
+    /// The row is written first. From then on the request that opened it,
+    /// if it is still alive in another node and its backend answers at
+    /// last, cannot save its object: its transaction ends the same row,
+    /// and the catalogue lets one of the two pass (`store`, rule 3). So no
+    /// key is destroyed here that the catalogue comes to know. Inside one
+    /// process `working` says the same sooner.
+    fn undo(
+        &self,
+        entry: &JournalEntry,
+        found: &[Found],
+        context: &Context<'_>,
+    ) -> Result<Result<(), BackendError>, StoreError> {
+        let (tenant, id) = (entry.tenant.as_str(), &entry.object);
+        let mut transaction = self.store.begin()?;
+        transaction.journal_retry(tenant, entry.id, "undoing", self.owned())?;
+        if transaction.object(tenant, id)?.is_some() {
+            return Err(StoreError::Conflict);
+        }
         // Every key with the label: a backend does not keep it unique.
-        for key in &found {
-            let gone = self.gate.call_always(deadline, |backend| {
-                backend.destroy_key(&context, id, &key.key)
+        for key in found {
+            let gone = self.gate.call_always(context.deadline, |backend| {
+                backend.destroy_key(context, id, &key.key)
             });
-            match gone {
-                Ok(_) => {}
-                Err(error) if passing(error.kind) => return self.later(entry, &told(&error)),
-                Err(error) => {
-                    log::error!(
-                        "a key of the object {}, which was not created, is left in the backend, \
-                         which refuses to destroy it: {error}",
-                        id.0
-                    );
-                    let note = format!(
-                        "ORPHAN: the backend refuses to destroy it: {}",
-                        told(&error)
-                    );
-                    return self.end(entry, JournalEnd::Failed, &note);
-                }
+            if let Err(error) = gone {
+                // Dropped: the row is as it was, for `later`.
+                return Ok(Err(error));
             }
         }
-        self.end(
-            entry,
-            JournalEnd::Undone,
-            "the key the backend made was destroyed",
-        );
+        let note = "the key the backend made was destroyed";
+        let line = own_line(context.request, entry, &format!("failed: undone: {note}"));
+        transaction.journal_close(tenant, entry.id, JournalEnd::Undone, Some(note))?;
+        transaction.audit(tenant, std::slice::from_ref(&line))?;
+        transaction.commit().map(Ok)
     }
 
     /// A destruction that was not answered "success": it is finished.
@@ -544,7 +598,8 @@ impl Core {
         match gone {
             Ok(_) => {
                 let line = own_line(request, entry, "success: finished by the journal");
-                let noted = self.transact(|tx| note_destroyed(tx, id, entry.id, &line));
+                let noted =
+                    self.transact(|tx| note_destroyed(tx, &entry.tenant, id, entry.id, &line));
                 if let Err(error) = noted {
                     log::warn!("the journal: {}: {error}", id.0);
                 }
@@ -598,6 +653,7 @@ fn open_row(tx: &mut dyn Transaction, id: &ObjectId) -> Result<Option<JournalId>
 /// of the row, in the transaction of the caller.
 fn note_destroyed(
     tx: &mut dyn Transaction,
+    tenant: &str,
     id: &ObjectId,
     row: JournalId,
     line: &AuditLine,
@@ -605,13 +661,13 @@ fn note_destroyed(
     // Read here, not carried from the first step: the open row keeps every
     // other change of the key away, and a change of the catalogue alone
     // must not be written over.
-    let stored = tx.object(TENANT, id)?.ok_or(StoreError::NotFound)?;
+    let stored = tx.object(tenant, id)?.ok_or(StoreError::NotFound)?;
     let mut object = stored.object;
     object.state = destroyed(object.state.known()).into();
     object.key = None;
-    tx.replace_object(TENANT, stored.version, &object)?;
-    tx.audit(TENANT, std::slice::from_ref(line))?;
-    tx.journal_close(TENANT, row, JournalEnd::Done, None)
+    tx.replace_object(tenant, stored.version, &object)?;
+    tx.audit(tenant, std::slice::from_ref(line))?;
+    tx.journal_close(tenant, row, JournalEnd::Done, None)
 }
 
 /// The number of a request of the server itself: random, as nothing a

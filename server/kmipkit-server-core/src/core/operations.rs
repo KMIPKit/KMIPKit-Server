@@ -7,7 +7,7 @@
 //! and not kept would be a lie.
 
 use kmipkit::Version;
-use kmipkit::protocol::attributes::Attribute as Asked;
+use kmipkit::protocol::attributes::Attribute as Given;
 use kmipkit::protocol::operations::{CreateRequest, DestroyRequest, Payload};
 use kmipkit::protocol::{Error as Unreadable, Identifier};
 use kmipkit::s2c::Refusal;
@@ -44,7 +44,7 @@ struct Wanted {
 
 /// Reads the attributes of a *Create*: the three that are needed, once
 /// each, and no other.
-fn wanted(attributes: &[Asked]) -> Result<Wanted, Refusal> {
+fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
     let once = |already: bool, name: &str| match already {
         true => Err(refusal(
             ResultReason::AttributeSingleValued,
@@ -55,14 +55,14 @@ fn wanted(attributes: &[Asked]) -> Result<Wanted, Refusal> {
     let (mut algorithm, mut bits, mut usage) = (None, None, None);
     for attribute in attributes {
         match attribute {
-            Asked::CryptographicAlgorithm(value) => {
+            Given::CryptographicAlgorithm(value) => {
                 once(algorithm.is_some(), "Cryptographic Algorithm")?;
                 algorithm = Some(value.known().ok_or_else(|| {
                     let why = "unknown Cryptographic Algorithm";
                     refusal(ResultReason::InvalidAttributeValue, why)
                 })?);
             }
-            Asked::CryptographicLength(value) => {
+            Given::CryptographicLength(value) => {
                 once(bits.is_some(), "Cryptographic Length")?;
                 bits = Some(
                     u32::try_from(*value)
@@ -74,7 +74,7 @@ fn wanted(attributes: &[Asked]) -> Result<Wanted, Refusal> {
                         })?,
                 );
             }
-            Asked::CryptographicUsageMask(value) => {
+            Given::CryptographicUsageMask(value) => {
                 once(usage.is_some(), "Cryptographic Usage Mask")?;
                 usage = Some(*value);
             }
@@ -98,7 +98,7 @@ fn wanted(attributes: &[Asked]) -> Result<Wanted, Refusal> {
 
 /// An attribute as the catalogue keeps it: named as the specification
 /// names it, its value the whole item in TTLV, and a number to search by.
-fn kept(attribute: &Asked, number: i64) -> Result<Attribute, Refusal> {
+fn kept(attribute: &Given, number: i64) -> Result<Attribute, Refusal> {
     let failed = |_| catalogue_refusal("the server failed");
     let item = attribute.encode(KEPT_AS).map_err(failed)?;
     let name = attribute.tag().known().map_or("?", Enumeration::name);
@@ -188,15 +188,15 @@ impl Core {
             let algorithm = spec.algorithm.unwrap_or(wanted.algorithm.into());
             let attributes = [
                 kept(
-                    &Asked::CryptographicAlgorithm(algorithm),
+                    &Given::CryptographicAlgorithm(algorithm),
                     algorithm.value().into(),
                 ),
                 kept(
-                    &Asked::CryptographicLength(i32::try_from(spec.length_bits).unwrap_or(0)),
+                    &Given::CryptographicLength(i32::try_from(spec.length_bits).unwrap_or(0)),
                     spec.length_bits.into(),
                 ),
                 kept(
-                    &Asked::CryptographicUsageMask(wanted.usage),
+                    &Given::CryptographicUsageMask(wanted.usage),
                     wanted.usage.bits().into(),
                 ),
             ];

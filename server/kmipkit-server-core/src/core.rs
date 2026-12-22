@@ -170,17 +170,24 @@ impl Core {
     }
 
     /// Saves `work`, and when its commit fails finds out whether it was
-    /// saved all the same: `saved` answers it from what the catalogue has,
-    /// given what `work` had answered.
+    /// saved all the same.
     ///
-    /// A commit that is cut half way may have been saved or not
-    /// (`Transaction::commit`). Nothing is decided on such a failure
-    /// without reading again; and when the catalogue cannot be read
-    /// either, the answer is [`Saved::Unknown`], which the caller must
-    /// treat as both.
+    /// A commit that is cut half way, the connection lost while it was on
+    /// its way, may have been saved or not, and **may still be saved**:
+    /// the catalogue may be at it when it is read on another connection.
+    /// So nothing is decided by reading alone. First `held` writes, in a
+    /// transaction that is never saved, something the lost transaction
+    /// wrote too, its row of the journal: the catalogue answers that write
+    /// only when the lost transaction is over, saved or not (`store`,
+    /// rule 3; `tests/journal.rs` holds PostgreSQL to it). Only then
+    /// `saved` reads what the catalogue has.
+    ///
+    /// When the catalogue cannot be asked either, the answer is
+    /// [`Saved::Unknown`], which the caller must treat as both.
     fn save<T>(
         &self,
         work: impl Fn(&mut dyn Transaction) -> Result<T, StoreError>,
+        held: impl Fn(&mut dyn Transaction, &T) -> Result<(), StoreError>,
         saved: impl Fn(&mut dyn Transaction, &T) -> Result<bool, StoreError>,
     ) -> Saved<T> {
         let mut tries = 0;
@@ -210,6 +217,19 @@ impl Core {
         for attempt in 0..READ_AGAIN {
             if attempt > 0 {
                 std::thread::sleep(READ_AGAIN_EVERY);
+            }
+            // shortcut: this waits for as long as the catalogue takes to
+            // give up a connection that died, since a statement of the
+            // catalogue has no deadline; it gets one with that setting.
+            let over = self.store.begin().and_then(|mut transaction| {
+                // Dropped, not saved: it was only to wait.
+                match held(&mut *transaction, &value) {
+                    Err(error @ StoreError::Unavailable(_)) => Err(error),
+                    _ => Ok(()),
+                }
+            });
+            if over.is_err() {
+                continue;
             }
             match self.transact(|tx| saved(tx, &value)) {
                 Ok(true) => return Saved::Yes(value),

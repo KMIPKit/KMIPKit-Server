@@ -25,14 +25,17 @@ use kmipkit::spec::{
 };
 use kmipkit::ttlv;
 use kmipkit_plugin::{
-    Call, Capabilities, Client, Config, Context, ErrorKind, ObjectId, Plugin, RequestId, Storage,
+    Call, Capabilities, Client, Config, Context, ErrorKind, KeyClass, KeyRef, ObjectId, Plugin,
+    RequestId, Storage,
 };
 use kmipkit_plugin_fake::FakePlugin;
 use kmipkit_server_core::core::{Core, Settings};
 use kmipkit_server_core::door::testing::Desk;
 use kmipkit_server_core::door::{Operations, WrittenPermissions};
 use kmipkit_server_core::gate::{Cut, Cuts, FailingBackend, Gate};
-use kmipkit_server_core::store::{FailingStore, JournalKind, Store};
+use kmipkit_server_core::store::{
+    FailingStore, JournalEnd, JournalKind, Object, Store, Transaction,
+};
 use kmipkit_server_postgres::testing::TestCatalogue;
 
 /// A core on a catalogue of its own and a fake backend, both able to fail
@@ -748,6 +751,124 @@ fn create_with_a_label_the_backend_already_has_is_not_a_clear_no() {
     lab.settled();
 }
 
+#[test]
+fn the_task_destroys_no_key_that_a_request_of_another_node_saves_meanwhile() {
+    let lab = Lab::new();
+    lab.cuts.next("create_key", Cut::AnswerLost);
+    lab.create().unwrap_err();
+    let id = lab.keys()[0].clone().unwrap();
+
+    // The task finds the key, and the backend takes its time to say so.
+    lab.cuts
+        .next("find_key", Cut::Slow(Duration::from_millis(500)));
+    lab.later(120);
+    std::thread::scope(|scope| {
+        scope.spawn(|| lab.core.pass());
+        std::thread::sleep(Duration::from_millis(200));
+        // Meanwhile the request that opened the row, alive in another node
+        // of the server and answered at last, saves its object.
+        let object = Object {
+            id: ObjectId(id.clone()),
+            object_type: ObjectType::SymmetricKey.into(),
+            state: State::PreActive.into(),
+            owner: "lab".to_owned(),
+            key: Some(KeyRef(vec![1])),
+            class: Some(KeyClass::Symmetric),
+            format: None,
+            public: None,
+            attributes: Vec::new(),
+        };
+        let mut transaction = lab.store.begin().unwrap();
+        let row = transaction.journal_open_on("default", &object.id).unwrap();
+        transaction.insert_object("default", &object).unwrap();
+        transaction
+            .journal_close("default", row.unwrap().id, JournalEnd::Done, None)
+            .unwrap();
+        transaction.commit().unwrap();
+    });
+    // The key the catalogue has come to know is still there.
+    assert_eq!(lab.keys(), [Some(id.clone())]);
+    assert_eq!(lab.objects(), [(id, State::PreActive, true)]);
+    lab.settled();
+}
+
+/// What the core relies on to know what became of a commit that was cut
+/// half way: a write on a row of the journal is answered only when every
+/// transaction in flight that wrote that row is over. Reading would answer
+/// at once, and too early.
+#[test]
+fn a_write_on_a_row_of_the_journal_waits_for_the_transaction_that_has_it() {
+    let catalogue = TestCatalogue::new();
+    let store = catalogue.open("fake").unwrap();
+    let (hour, wait) = (Duration::from_secs(3600), Duration::from_millis(400));
+    // The second transaction asks, and says what it was answered and when.
+    let second = |ask: &(dyn Fn(&mut dyn Transaction) -> bool + Sync), first: &mut dyn FnMut()| {
+        std::thread::scope(|scope| {
+            let asking = scope.spawn(|| {
+                let asked = Instant::now();
+                let answer = ask(&mut *store.begin().unwrap());
+                (answer, asked.elapsed())
+            });
+            std::thread::sleep(wait);
+            first();
+            let (answer, waited) = asking.join().unwrap();
+            assert!(waited >= wait - Duration::from_millis(50), "{waited:?}");
+            answer
+        })
+    };
+
+    for saved in [false, true] {
+        // A row that is being opened: the intention of an operation.
+        let object = ObjectId(format!("object-{saved}"));
+        let mut first = Some(store.begin().unwrap());
+        let opening = first.as_mut().unwrap();
+        let row = opening
+            .journal_open("default", &object, JournalKind::Create, hour)
+            .unwrap();
+        let opened = second(
+            &|second| {
+                let kind = JournalKind::Create;
+                second.journal_open("default", &object, kind, hour).is_ok()
+            },
+            &mut || match first.take() {
+                Some(first) if saved => first.commit().unwrap(),
+                _ => {}
+            },
+        );
+        assert_eq!(
+            opened, !saved,
+            "a second row opens only if the first was not saved"
+        );
+        if !saved {
+            continue;
+        }
+
+        // A row that is being ended: the result of an operation.
+        for saved in [false, true] {
+            let mut first = Some(store.begin().unwrap());
+            let ending = first.as_mut().unwrap();
+            ending
+                .journal_close("default", row, JournalEnd::Done, None)
+                .unwrap();
+            let still_open = second(
+                &|second| {
+                    second
+                        .journal_retry("default", row, "waiting", hour)
+                        .is_ok()
+                },
+                &mut || match first.take() {
+                    Some(first) if saved => first.commit().unwrap(),
+                    _ => {}
+                },
+            );
+            assert_eq!(
+                still_open, !saved,
+                "the row is open only if its end was not saved"
+            );
+        }
+    }
+}
+
 // --- Create: the three kinds of plugin -----------------------------------------
 
 #[test]
@@ -1027,7 +1148,7 @@ fn an_object_with_an_operation_open_makes_the_others_wait_and_then_fail() {
         scope.spawn(|| {
             std::thread::sleep(Duration::from_millis(100));
             let mut transaction = lab.store.begin().unwrap();
-            let failed = kmipkit_server_core::store::JournalEnd::Failed;
+            let failed = JournalEnd::Failed;
             transaction
                 .journal_close("default", row, failed, None)
                 .unwrap();
