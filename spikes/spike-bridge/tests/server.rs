@@ -29,7 +29,8 @@ use kmipkit_plugin::kmipkit::spec::{
 };
 use kmipkit_plugin::{
     Backend, BackendError, Config, Context, CreateKey, Created, Crypt, Destroyed, Direction,
-    ErrorKind, Health, KeyClass, KeyFacts, KeySpec, ObjectId, Plugin, RequestId, StateChange,
+    ErrorKind, Health, KeyClass, KeyFacts, KeyRef, KeySpec, ObjectId, Plugin, RequestId,
+    StateChange,
 };
 use kmipkit_plugin_check::check;
 use spike_bridge::BridgePlugin;
@@ -81,11 +82,11 @@ fn compromised() -> StateChange {
 }
 
 /// Destroys a key of a test, whatever its state.
-fn clean(backend: &dyn Backend, id: &ObjectId, created: &Created) {
-    let destroy = || backend.destroy_key(&ctx(30), id, &created.key);
+fn clean(backend: &dyn Backend, id: &ObjectId, key: &KeyRef) {
+    let destroy = || backend.destroy_key(&ctx(30), id, key);
     let mut destroyed = destroy();
     if destroyed.is_err() {
-        let _ = backend.set_state(&ctx(30), id, &created.key, &compromised());
+        let _ = backend.set_state(&ctx(30), id, key, &compromised());
         destroyed = destroy();
     }
     if let Err(error) = destroyed {
@@ -146,7 +147,13 @@ enum Cut {
     Answer,
     /// Drops what the server answers and closes nothing.
     Silence,
+    /// Holds the request for [`HELD`] before it passes: a slow network, or
+    /// a server that is busy.
+    Late,
 }
+
+/// How long a request is held with [`Cut::Late`].
+const HELD: Duration = Duration::from_secs(4);
 
 /// A TCP proxy in front of the server, to cut the connection at a chosen
 /// moment. It cannot read what passes, which is TLS: it counts. A request
@@ -219,6 +226,14 @@ fn pump(mut from: TcpStream, mut to: TcpStream, plan: Arc<Plan>, from_client: bo
                 }
                 if cut == Cut::Silence as u8 && !from_client {
                     continue;
+                }
+                if cut == Cut::Late as u8 && from_client {
+                    thread::sleep(HELD);
+                    // The client is gone by now. The server still reads
+                    // what it sent, and has a moment before the end.
+                    let _ = to.write_all(&buffer[..read]);
+                    thread::sleep(Duration::from_secs(1));
+                    break;
                 }
             }
             if to.write_all(&buffer[..read]).is_err() {
@@ -326,7 +341,7 @@ fn a_cut_connection_is_unavailable_only_if_nothing_can_have_changed() {
     proxy.cut(Cut::Answer, 0);
     let answer = bridge.describe_key(&ctx(30), &active, &key.key);
     assert_eq!(answer.unwrap_err().kind, ErrorKind::Unavailable);
-    clean(&*truth, &active, &key);
+    clean(&*truth, &active, &key.key);
 
     // The answer of the Create never comes: the call ends by its deadline,
     // the key is there, and the server finds it by its label.
@@ -356,7 +371,28 @@ fn a_cut_connection_is_unavailable_only_if_nothing_can_have_changed() {
     let repeat = kind(bridge.create_key(&ctx(30), &aes(&late, false)));
     assert_eq!(repeat, ErrorKind::AlreadyExists);
 
+    // The Create arrives when the bridge has given up. The server looks for
+    // the key at once and does not find it; the key appears afterwards.
+    connect();
+    proxy.cut(Cut::Late, 1);
+    let slow = id("create-late");
+    let answer = kind(bridge.create_key(&ctx(2), &aes(&slow, false)));
+    assert_eq!(answer, ErrorKind::OutcomeUnknown);
+    let at_once = found(&slow).len();
+    thread::sleep(HELD + Duration::from_secs(2));
+    let later = found(&slow);
+    println!(
+        "bridge: a Create that arrives after the deadline: find_key finds {at_once} keys at \
+         once, and {} six seconds later",
+        later.len()
+    );
+    assert_eq!(at_once, 0);
+    for orphan in &later {
+        truth.destroy_key(&ctx(30), &slow, &orphan.key).unwrap();
+    }
+
     // Destroy with the answer lost, then again: a repeat is not an error.
+    connect();
     proxy.cut(Cut::Answer, 0);
     let answer = bridge.destroy_key(&ctx(30), &late, &key);
     assert_eq!(answer.unwrap_err().kind, ErrorKind::OutcomeUnknown);
@@ -445,8 +481,8 @@ fn the_facts_of_a_key_and_what_moves_in_them() {
         other.facts.extractable
     );
 
-    clean(&*bridge, &id, &created);
-    clean(&*bridge, &extractable, &other);
+    clean(&*bridge, &id, &created.key);
+    clean(&*bridge, &extractable, &other.key);
     assert!(!facts.extractable, "asked for a key that never leaves");
     assert!(other.facts.extractable, "asked for a key that may leave");
 }
@@ -529,7 +565,7 @@ fn deactivating_and_the_steps_a_server_refuses() {
     let again = set(&id, &key, &StateChange::Activate).unwrap_err();
     println!("bridge: activating a deactivated key: {again}");
     assert_eq!(again.kind, ErrorKind::WrongState);
-    clean(&*bridge, &id, &key);
+    clean(&*bridge, &id, &key.key);
 
     // KMIP lets a Pre-Active key be revoked as compromised.
     let id = self::id("revoke-new");
@@ -541,7 +577,7 @@ fn deactivating_and_the_steps_a_server_refuses() {
         ),
         Err(error) => println!("bridge: revoking a Pre-Active key as compromised: {error}"),
     }
-    clean(&*bridge, &id, &key);
+    clean(&*bridge, &id, &key.key);
 
     // The other way KMIP has to deactivate: a Deactivation Date that passed.
     let id = self::id("deactivation-date");
@@ -564,7 +600,7 @@ fn deactivating_and_the_steps_a_server_refuses() {
         ),
         Err(error) => println!("bridge: giving an Active key a Deactivation Date: {error}"),
     }
-    clean(&*bridge, &id, &key);
+    clean(&*bridge, &id, &key.key);
 }
 
 // --- The IV ---------------------------------------------------------------------
@@ -622,5 +658,38 @@ fn who_makes_the_iv() {
         let decrypted = crypt(&decrypt).unwrap();
         assert_eq!(&decrypted.data[..], plaintext, "with {what}");
     }
-    clean(&*bridge, &id, &key);
+    clean(&*bridge, &id, &key.key);
+}
+
+// --- At the end -----------------------------------------------------------------
+
+/// Destroys what the tests and the checker left in the server after a run
+/// that was cut: the keys whose label is one of theirs. Run it last, by its
+/// name.
+#[test]
+#[ignore = "needs a KMIP server: its settings in KMIPKIT_BRIDGE_SETTINGS"]
+fn the_keys_of_the_tests_are_destroyed() {
+    let bridge = open(&settings());
+    let ours = |id: &ObjectId| {
+        id.0.starts_with("spike-bridge-test-") || id.0.starts_with("kmipkit-plugin-check-")
+    };
+    let (mut after, mut left) = (None, Vec::new());
+    loop {
+        let page = bridge.list_keys(&ctx(120), after.as_ref(), 100).unwrap();
+        left.extend(page.keys.into_iter().filter_map(|found| {
+            let id = found.id.filter(ours)?;
+            Some((id, found.key))
+        }));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    for (id, key) in &left {
+        clean(&*bridge, id, key);
+    }
+    println!(
+        "bridge: {} keys of the tests were left, and are destroyed",
+        left.len()
+    );
 }

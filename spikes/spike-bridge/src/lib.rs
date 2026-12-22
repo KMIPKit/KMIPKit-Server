@@ -116,7 +116,7 @@ pub fn direct(config: &Config, id: &ObjectId) -> Result<(Client, Option<Attribut
     let settings = Settings::read(&config.settings)?;
     let client = settings.builder.connect();
     Ok((
-        client.map_err(|failed| failure(&failed, false, false))?,
+        client.map_err(|failed| failure(&failed, false, false, ErrorKind::Internal))?,
         settings.label.attribute(id),
     ))
 }
@@ -290,13 +290,18 @@ fn uid_of(key: &KeyRef) -> Result<&str, BackendError> {
 /// - `before`: an earlier request of the same call changed something in the
 ///   other server. Then nobody can promise that nothing changed.
 /// - `changes`: this request asks for a change.
-fn failure(failed: &kmipkit::Error, before: bool, changes: bool) -> BackendError {
+/// - `field`: what *Invalid Field* means in this call. The reason says that
+///   a value of the request is wrong, and not which.
+fn failure(failed: &kmipkit::Error, before: bool, changes: bool, field: ErrorKind) -> BackendError {
     use ResultReason as R;
     let kind = match failed {
         _ if before => ErrorKind::OutcomeUnknown,
         // The other server read the request and refused it: it did nothing.
         kmipkit::Error::Server { reason, .. } => match reason.and_then(Enumerated::known) {
-            Some(R::PermissionDenied | R::NotAuthorised) => ErrorKind::Denied,
+            Some(
+                R::PermissionDenied | R::NotAuthorised | R::IncompatibleCryptographicUsageMask,
+            ) => ErrorKind::Denied,
+            Some(R::InvalidField) => field,
             Some(R::WrongKeyLifecycleState) => ErrorKind::WrongState,
             Some(R::ItemNotFound | R::ObjectNotFound | R::ObjectDestroyed) => {
                 ErrorKind::KeyNotFound
@@ -389,6 +394,8 @@ struct Talk<'a> {
     ctx: &'a Context<'a>,
     label: Label,
     changed: bool,
+    /// What an *Invalid Field* of the other server means in this call.
+    field: ErrorKind,
 }
 
 impl Bridge {
@@ -400,12 +407,13 @@ impl Bridge {
         let client = self
             .pool
             .get()
-            .map_err(|failed| failure(&failed, false, false))?;
+            .map_err(|failed| failure(&failed, false, false, ErrorKind::Internal))?;
         Ok(Talk {
             client,
             ctx,
             label: self.label,
             changed: false,
+            field: ErrorKind::Internal,
         })
     }
 }
@@ -432,7 +440,7 @@ impl Talk<'_> {
                 self.changed |= changes;
                 Ok(response)
             }
-            Err(failed) => Err(failure(&failed, self.changed, changes)),
+            Err(failed) => Err(failure(&failed, self.changed, changes, self.field)),
         }
     }
 
@@ -649,8 +657,22 @@ impl Backend for Bridge {
             ));
         }
         let mut talk = self.talk(ctx)?;
+        // INTEROP 2026-12-22, Cosmian KMS 5.30.0.
+        // Change:   in Encrypt and Decrypt, a refusal as Invalid Field is
+        //           BadParameters.
+        // Reason:   it refuses an IV of the wrong length with Invalid Field.
+        // Standard: KMIP 2.1, Encrypt and Decrypt, Error Handling: Bad
+        //           Cryptographic Parameters is in the list, Invalid Field
+        //           is not.
+        talk.field = ErrorKind::BadParameters;
+        let mut parameters = req.parameters.clone();
+        // With no IV the backend chooses it. KMIP asks a server for that
+        // with Random IV; some servers refuse to encrypt without either.
+        if req.direction == Direction::Encrypt && req.iv.is_none() {
+            parameters.random_iv.get_or_insert(true);
+        }
         let (parameters, iv, aad) = (
-            Some(req.parameters.clone()),
+            Some(parameters),
             req.iv.map(<[u8]>::to_vec),
             req.aad.map(<[u8]>::to_vec),
         );
@@ -770,13 +792,21 @@ mod tests {
             (R::BadCryptographicParameters, K::BadParameters),
             (R::CryptographicFailure, K::CryptoFailure),
             (R::GeneralFailure, K::Internal),
+            (R::InvalidField, K::Internal),
         ] {
             assert_eq!(
-                failure(&refusal(reason), false, true).kind,
+                failure(&refusal(reason), false, true, K::Internal).kind,
                 kind,
                 "{reason:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_invalid_field_means_what_the_call_says() {
+        let refused = refusal(ResultReason::InvalidField);
+        let in_crypt = failure(&refused, false, false, ErrorKind::BadParameters);
+        assert_eq!(in_crypt.kind, ErrorKind::BadParameters);
     }
 
     #[test]
@@ -785,13 +815,25 @@ mod tests {
         let refused = lost(io::ErrorKind::ConnectionRefused);
         let cut = lost(io::ErrorKind::UnexpectedEof);
         // Nothing listened: nothing was sent, whatever the request.
-        assert_eq!(failure(&refused, false, true).kind, K::Unavailable);
+        assert_eq!(
+            failure(&refused, false, true, K::Internal).kind,
+            K::Unavailable
+        );
         // The connection was lost with the request on its way.
-        assert_eq!(failure(&cut, false, true).kind, K::OutcomeUnknown);
-        assert_eq!(failure(&cut, false, false).kind, K::Unavailable);
+        assert_eq!(
+            failure(&cut, false, true, K::Internal).kind,
+            K::OutcomeUnknown
+        );
+        assert_eq!(
+            failure(&cut, false, false, K::Internal).kind,
+            K::Unavailable
+        );
         // After a change, no later failure promises that nothing changed.
         for later in [&refused, &cut, &refusal(ResultReason::PermissionDenied)] {
-            assert_eq!(failure(later, true, false).kind, K::OutcomeUnknown);
+            assert_eq!(
+                failure(later, true, false, K::Internal).kind,
+                K::OutcomeUnknown
+            );
         }
     }
 
