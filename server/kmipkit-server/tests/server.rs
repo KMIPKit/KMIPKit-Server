@@ -113,7 +113,7 @@ impl Folder {
 clients:
   - name: lab
     certificate_sha256: {}
-    operations: [DiscoverVersions, Query, Log, Create, Destroy]
+    operations: [DiscoverVersions, Query, Log, Create, Destroy, GetAttributes]
 catalogue:
   host: 127.0.0.1
   port: 1
@@ -401,8 +401,8 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, and the two of the plugin.
-    assert_eq!(answer.operations.len(), 6);
+    // Its own four, the two of the plugin and the one of the catalogue.
+    assert_eq!(answer.operations.len(), 7);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -513,17 +513,20 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
 }
 
-/// The OASIS cases that create a symmetric key and destroy it, SKFF-M-1 to
-/// 4 of the profiles of KMIP 2.0, 2.1 and 3.0, played by
-/// `kmipkit-oasis-player` against the server with the software plugin.
+/// The OASIS cases the server passes, of the profiles of KMIP 2.0, 2.1 and
+/// 3.0, played by `kmipkit-oasis-player` against the server with the
+/// software plugin: SKFF-M-1 to 4, which create a symmetric key and
+/// destroy it, and SKLC-M-1, which reads its attributes in between.
 ///
 /// The player and the cases are of the repository of KMIPKit, and neither
 /// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
 /// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
 /// of the continuous integration sets both (`CONTRIBUTING.md`).
+const CASES: [&str; 5] = ["SKFF-M-1", "SKFF-M-2", "SKFF-M-3", "SKFF-M-4", "SKLC-M-1"];
+
 #[test]
 #[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
-fn the_oasis_cases_that_create_and_destroy_a_symmetric_key_pass() {
+fn the_oasis_cases_of_a_symmetric_key_pass() {
     let variable = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
     let (player, cases) = (
         variable("KMIPKIT_OASIS_PLAYER"),
@@ -545,11 +548,8 @@ fn the_oasis_cases_that_create_and_destroy_a_symmetric_key_pass() {
         play.arg("--ca").arg(folder.path.join("clients-ca.pem"));
         play.arg("--cert").arg(&certificate).arg("--key").arg(&key);
         play.args(["--cases", &mandatory]);
-        for case in 1..=4 {
-            play.args([
-                "--only",
-                &format!("SKFF-M-{case}-{}", version.replace('.', "")),
-            ]);
+        for case in CASES {
+            play.args(["--only", &format!("{case}-{}", version.replace('.', ""))]);
         }
         let played = play.output().unwrap();
         let report = String::from_utf8_lossy(&played.stdout);
@@ -561,14 +561,16 @@ fn the_oasis_cases_that_create_and_destroy_a_symmetric_key_pass() {
     stop(server, said, &mut log);
     for report in reports {
         println!("{report}");
-        assert!(report.contains("4 cases: 4 passed, 0 failed"), "{report}");
+        let all = format!("{0} cases: {0} passed, 0 failed", CASES.len());
+        assert!(report.contains(&all), "{report}");
     }
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
 
-    // Twelve keys were made, and none is left.
+    // Each case made one key in each version, and none is left.
     let mut sql = catalogue.client();
     let mut count = |query: &str| -> i64 { sql.query_one(query, &[]).unwrap().get(0) };
-    assert_eq!(count("SELECT count(*) FROM objects WHERE state = 5"), 12);
+    let destroyed = "SELECT count(*) FROM objects WHERE state = 5";
+    assert_eq!(count(destroyed), 3 * CASES.len() as i64);
     assert_eq!(
         count("SELECT count(*) FROM objects WHERE key_ref IS NOT NULL"),
         0

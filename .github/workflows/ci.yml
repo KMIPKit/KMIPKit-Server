@@ -54,7 +54,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
       # The OASIS test cases, played against the program with the software
-      # plugin: SKFF-M-1 to 4 of KMIP 2.0, 2.1 and 3.0. The player and the
+      # plugin: SKFF-M-1 to 4 and SKLC-M-1 of KMIP 2.0, 2.1 and 3.0 (the
+      # test `the_oasis_cases_of_a_symmetric_key_pass` has the list). The
+      # player and the
       # cases are of KMIPKit and are not copied here (decision 0017): they
       # are taken at this commit, after every step that looks at the whole
       # folder.
@@ -64,7 +66,7 @@ jobs:
           ref: 85ffa4a002427e46c67b95148f6dd0f6a6d44e35
           path: kmipkit
           persist-credentials: false
-      - name: The OASIS cases of the symmetric key foundry
+      - name: The OASIS cases of a symmetric key
         run: |
           cargo build --manifest-path kmipkit/Cargo.toml -p kmipkit-oasis-player --locked
           export KMIPKIT_OASIS_PLAYER="$GITHUB_WORKSPACE/kmipkit/target/debug/kmipkit-oasis-player"

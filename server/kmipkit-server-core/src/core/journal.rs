@@ -20,6 +20,7 @@
 
 use std::time::{Duration, Instant};
 
+use kmipkit::protocol::attributes::Attribute as Given;
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::State;
 use kmipkit_plugin::{
@@ -27,7 +28,7 @@ use kmipkit_plugin::{
     Storage,
 };
 
-use super::{Core, Saved, TENANT, backend_refusal, catalogue_refusal, outcome, told};
+use super::{Core, Saved, TENANT, attributes, backend_refusal, catalogue_refusal, outcome, told};
 use crate::door::Call;
 use crate::store::{
     AuditLine, JournalEnd, JournalEntry, JournalId, JournalKind, Object, ObjectId, RequestId,
@@ -665,6 +666,12 @@ fn note_destroyed(
     let mut object = stored.object;
     object.state = destroyed(object.state.known()).into();
     object.key = None;
+    // KMIP 2.1, sections 4.20 and 4.29: both are set by a *Destroy*.
+    let now = attributes::now();
+    for date in [Given::DestroyDate(now), Given::LastChangeDate(now)] {
+        attributes::set(&mut object.attributes, &date)
+            .map_err(|refused| StoreError::Invalid(refused.message))?;
+    }
     tx.replace_object(tenant, stored.version, &object)?;
     tx.audit(tenant, std::slice::from_ref(line))?;
     tx.journal_close(tenant, row, JournalEnd::Done, None)

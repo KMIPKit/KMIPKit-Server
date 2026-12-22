@@ -14,8 +14,10 @@ kmipkit-server run server.yaml               # serves until SIGTERM or SIGINT
 
 What works today: the server listens, knows its clients, opens its
 catalogue and its plugin, and answers *Discover Versions*, *Query*,
-*Interop*, *Log*, *Create* of a symmetric key and *Destroy* in KMIP 2.0,
-2.1 and 3.0. Any other operation is answered *Operation Not Supported*.
+*Interop*, *Log*, *Create* of a symmetric key, *Get Attributes* and
+*Destroy* in KMIP 2.0, 2.1 and 3.0. Any other operation is answered
+*Operation Not Supported*. [`objects.md`](objects.md) has the attributes
+and the states of an object.
 
 ## How it starts
 
@@ -189,8 +191,7 @@ the answer says nothing about the server. A client with no `operations`
 gets in and may do nothing.
 
 A client sees the objects it owns. One it may not see is answered as one
-that does not exist: *Object Not Found*, with the same words. (No
-operation has objects yet.)
+that does not exist: *Object Not Found*, with the same words.
 
 To take a client out, remove it from the file and start the server again.
 

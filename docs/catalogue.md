@@ -70,7 +70,15 @@ has them with their comments.
 - **The identifier of an object is unique in the whole catalogue**,
   whatever the tenant. It is also the label of the key in the backend.
 - **The catalogue does not understand attributes.** The core names them
-  and encodes their values in one form for KMIP 2.0, 2.1 and 3.0.
+  and encodes their values in one form for KMIP 2.0, 2.1 and 3.0: the
+  name the specification gives the attribute, and its whole item in TTLV
+  as KMIP 2.1 writes it ([`objects.md`](objects.md),
+  [decision 0018](decisions/0018-attributes-in-one-form-and-a-state-that-is-counted.md)).
+  *Unique Identifier*, *Object Type* and *State* are columns of `objects`
+  and have no row.
+- **The column `state` is the state the last operation left.** A date
+  that has come since may have moved it: the core counts that when it is
+  asked, and writes nothing.
 - **A date is a number**, as KMIP counts it. Every date KMIP can write
   fits, which is not true of the date type of PostgreSQL.
 - **The journal has one open row per object.** A second operation on the

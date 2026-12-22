@@ -9,321 +9,9 @@
 //! those of the objects of the catalogue. Neither orphan keys nor ghost
 //! objects.
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+mod lab;
 
-use kmipkit::Version;
-use kmipkit::protocol::Identifier;
-use kmipkit::protocol::attributes::Attribute;
-use kmipkit::protocol::message::{RequestBatchItem, RequestMessage, ResponseMessage};
-use kmipkit::protocol::operations::{
-    CreateRequest, CreateResponse, DestroyRequest, Payload, QueryRequest,
-};
-use kmipkit::spec::{
-    CryptographicAlgorithm, CryptographicUsageMask, Enumeration, ObjectType, Operation,
-    QueryFunction, ResultReason, ResultStatus, State,
-};
-use kmipkit::ttlv;
-use kmipkit_plugin::{
-    Call, Capabilities, Client, Config, Context, ErrorKind, KeyClass, KeyRef, ObjectId, Plugin,
-    RequestId, Storage,
-};
-use kmipkit_plugin_fake::FakePlugin;
-use kmipkit_server_core::core::{Core, Settings};
-use kmipkit_server_core::door::testing::Desk;
-use kmipkit_server_core::door::{Operations, WrittenPermissions};
-use kmipkit_server_core::gate::{Cut, Cuts, FailingBackend, Gate};
-use kmipkit_server_core::store::{
-    FailingStore, JournalEnd, JournalKind, Object, Store, Transaction,
-};
-use kmipkit_server_postgres::testing::TestCatalogue;
-
-/// A core on a catalogue of its own and a fake backend, both able to fail
-/// when told.
-struct Lab {
-    catalogue: TestCatalogue,
-    plugin: FakePlugin,
-    settings: Settings,
-    store: Arc<FailingStore>,
-    cuts: Cuts,
-    core: Arc<Core>,
-    desk: Desk,
-}
-
-/// What a client was answered: the reason of a failure.
-type Answer<T> = Result<T, ResultReason>;
-
-impl Lab {
-    /// A backend that keeps its keys and labels them.
-    fn new() -> Lab {
-        Lab::with(FakePlugin::new(), Settings::default())
-    }
-
-    /// A backend that declares something else.
-    fn declaring(change: impl FnOnce(&mut Capabilities)) -> Lab {
-        let mut capabilities = FakePlugin::full_capabilities();
-        change(&mut capabilities);
-        let plugin = FakePlugin::new().with_capabilities(capabilities);
-        Lab::with(plugin, Settings::default())
-    }
-
-    fn with(plugin: FakePlugin, settings: Settings) -> Lab {
-        let catalogue = TestCatalogue::new();
-        let (store, cuts, core, desk) = started(&catalogue, &plugin, &settings);
-        Lab {
-            catalogue,
-            plugin,
-            settings,
-            store,
-            cuts,
-            core,
-            desk,
-        }
-    }
-
-    /// The server stops and starts: another core, on the same catalogue
-    /// and the same backend. Nothing of the first is left but what they
-    /// hold.
-    fn restart(&mut self) {
-        let (store, cuts, core, desk) = started(&self.catalogue, &self.plugin, &self.settings);
-        (self.store, self.cuts, self.core, self.desk) = (store, cuts, core, desk);
-    }
-
-    // --- What a client asks ----------------------------------------------------
-
-    fn ask_as(&self, client: &str, request: &RequestMessage) -> ResponseMessage {
-        let client = Client::new(client, [7; 32], "CN=a client", "CN=the authority");
-        let bytes = ttlv::encode(&request.encode().unwrap()).unwrap();
-        let response = self.desk.answer(&client, &bytes);
-        ResponseMessage::decode(&ttlv::decode(&response).unwrap()).unwrap()
-    }
-
-    /// One item, asked by `client`: the fields of its answer.
-    fn one(
-        &self,
-        client: &str,
-        version: Version,
-        item: RequestBatchItem,
-    ) -> Answer<Vec<ttlv::Ttlv>> {
-        let response = self.ask_as(client, &RequestMessage::new(version, vec![item]));
-        answer_of(&response, 0)
-    }
-
-    fn create_as(&self, client: &str, version: Version) -> Answer<String> {
-        let fields = self.one(client, version, create_item(version))?;
-        let response = CreateResponse::decode(&fields, version).unwrap();
-        assert_eq!(response.object_type, ObjectType::SymmetricKey);
-        match response.unique_identifier {
-            Identifier::Id(id) => Ok(id),
-            other => panic!("not an identifier: {other:?}"),
-        }
-    }
-
-    fn create(&self) -> Answer<String> {
-        self.create_as("lab", Version::V2_1)
-    }
-
-    fn destroy_as(&self, client: &str, id: &str) -> Answer<()> {
-        let version = Version::V2_1;
-        self.one(client, version, destroy_item(version, Some(id)))
-            .map(|_| ())
-    }
-
-    fn destroy(&self, id: &str) -> Answer<()> {
-        self.destroy_as("lab", id)
-    }
-
-    // --- What is left ----------------------------------------------------------
-
-    /// The labels of the keys the backend holds.
-    fn keys(&self) -> Vec<Option<String>> {
-        let backend = self.plugin.open(&Config::new("{}")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let context = Context::new(RequestId([0; 16]), deadline);
-        let page = backend.list_keys(&context, None, 1000).unwrap();
-        assert!(page.next.is_none());
-        let mut labels: Vec<_> = page
-            .keys
-            .into_iter()
-            .map(|key| key.id.map(|id| id.0))
-            .collect();
-        labels.sort();
-        labels
-    }
-
-    /// The rows of a query whose columns are all texts.
-    fn texts(&self, sql: &str) -> Vec<Vec<Option<String>>> {
-        let mut client = self.catalogue.client();
-        let rows = client.query(sql, &[]).unwrap();
-        rows.iter()
-            .map(|row| {
-                (0..row.len())
-                    .map(|column| row.get::<usize, Option<String>>(column))
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// The objects of the catalogue: identifier, state, and whether the
-    /// catalogue has a reference to a key.
-    fn objects(&self) -> Vec<(String, State, bool)> {
-        let sql = "SELECT id, state::text, (key_ref IS NOT NULL)::text FROM objects ORDER BY seq";
-        let object = |row: Vec<Option<String>>| {
-            let state = row[1].as_ref().unwrap().parse::<u32>().unwrap();
-            let state = State::ENTRIES.iter().find(|entry| entry.value == state);
-            let has_key = row[2].as_deref() == Some("true");
-            (row[0].clone().unwrap(), state.unwrap().item, has_key)
-        };
-        self.texts(sql).into_iter().map(object).collect()
-    }
-
-    /// The rows of the journal, the oldest first: kind, phase, and the
-    /// last note.
-    fn rows(&self) -> Vec<(String, String, String)> {
-        let sql = "SELECT kind, phase, coalesce(last_error, '') FROM journal ORDER BY seq";
-        let row = |row: Vec<Option<String>>| {
-            let mut texts = row.into_iter().map(Option::unwrap);
-            (
-                texts.next().unwrap(),
-                texts.next().unwrap(),
-                texts.next().unwrap(),
-            )
-        };
-        self.texts(sql).into_iter().map(row).collect()
-    }
-
-    /// The phase of each row of the journal.
-    fn phases(&self) -> Vec<String> {
-        self.rows().into_iter().map(|(_, phase, _)| phase).collect()
-    }
-
-    /// The audit trail: client, operation, whether it names an object,
-    /// and the outcome.
-    fn audit(&self) -> Vec<(String, String, bool, String)> {
-        let sql = "SELECT coalesce(client, '-'), operation, (object_id IS NOT NULL)::text, \
-                   coalesce(outcome, '-') FROM audit ORDER BY seq";
-        let line = |row: Vec<Option<String>>| {
-            let texts: Vec<String> = row.into_iter().map(Option::unwrap).collect();
-            let object = texts[2] == "true";
-            (texts[0].clone(), texts[1].clone(), object, texts[3].clone())
-        };
-        self.texts(sql).into_iter().map(line).collect()
-    }
-
-    /// Time passes for the open rows of the journal.
-    fn later(&self, seconds: u32) {
-        let sql = format!(
-            "UPDATE journal SET due_at = due_at - interval '{seconds} seconds', \
-             opened_at = opened_at - interval '{seconds} seconds' WHERE phase = 'open'"
-        );
-        self.catalogue.client().batch_execute(&sql).unwrap();
-    }
-
-    /// One pass of the task, when the rows that are open have come due.
-    fn pass(&self) {
-        self.later(120);
-        self.core.pass();
-    }
-
-    /// The end of every test: the catalogue and the backend are back, the
-    /// task has all the passes and the time it wants, and then no row is
-    /// open and the keys of the backend are those of the objects.
-    fn settled(&self) {
-        self.store.fail_at(0);
-        self.store.away(false);
-        for _ in 0..4 {
-            self.later(1000);
-            self.core.pass();
-        }
-        assert!(
-            !self.phases().contains(&"open".to_owned()),
-            "{:?}",
-            self.rows()
-        );
-        let mut of_objects: Vec<_> = self
-            .objects()
-            .into_iter()
-            .filter(|(_, _, has_key)| *has_key)
-            .map(|(id, _, _)| Some(id))
-            .collect();
-        of_objects.sort();
-        assert_eq!(
-            self.keys(),
-            of_objects,
-            "the keys of the backend, and of the objects"
-        );
-        for (id, state, has_key) in self.objects() {
-            let gone = matches!(state, State::Destroyed | State::DestroyedCompromised);
-            assert_eq!(has_key, !gone, "{id} is {state:?}");
-        }
-    }
-}
-
-fn started(
-    catalogue: &TestCatalogue,
-    plugin: &FakePlugin,
-    settings: &Settings,
-) -> (Arc<FailingStore>, Cuts, Arc<Core>, Desk) {
-    let store = Arc::new(FailingStore::new(Box::new(catalogue.open("fake").unwrap())));
-    let backend = plugin.open(&Config::new("{}")).unwrap();
-    let (backend, cuts) = FailingBackend::new(backend);
-    let shared: Box<dyn Store> = Box::new(Arc::clone(&store));
-    let core = Arc::new(Core::new(
-        shared,
-        Gate::new(Box::new(backend)),
-        settings.clone(),
-    ));
-    let mut permissions = WrittenPermissions::default();
-    let all: Vec<Operation> = Operation::ENTRIES.iter().map(|entry| entry.item).collect();
-    permissions.allow("lab", all.clone());
-    permissions.allow("other", all);
-    permissions.allow("reader", vec![Operation::Query]);
-    let desk = Desk::new(Box::new(permissions), Box::new(Arc::clone(&core)));
-    (store, cuts, core, desk)
-}
-
-fn create_item(version: Version) -> RequestBatchItem {
-    let usage = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
-    create_with(
-        version,
-        vec![
-            Attribute::CryptographicAlgorithm(CryptographicAlgorithm::Aes.into()),
-            Attribute::CryptographicLength(256),
-            Attribute::CryptographicUsageMask(usage),
-        ],
-    )
-}
-
-fn create_with(version: Version, attributes: Vec<Attribute>) -> RequestBatchItem {
-    let request = CreateRequest {
-        object_type: ObjectType::SymmetricKey.into(),
-        attributes,
-        protection_storage_masks: None,
-    };
-    RequestBatchItem::new(Operation::Create, request.encode(version).unwrap())
-}
-
-fn destroy_item(version: Version, id: Option<&str>) -> RequestBatchItem {
-    let request = DestroyRequest {
-        unique_identifier: id.map(|id| Identifier::Id(id.to_owned())),
-    };
-    RequestBatchItem::new(Operation::Destroy, request.encode(version).unwrap())
-}
-
-fn answer_of(response: &ResponseMessage, item: usize) -> Answer<Vec<ttlv::Ttlv>> {
-    let item = &response.batch_items[item];
-    if item.result_status == ResultStatus::Success {
-        return Ok(item.payload.clone().unwrap_or_default());
-    }
-    Err(item
-        .result_reason
-        .and_then(|reason| reason.known())
-        .unwrap())
-}
-
-fn open(phases: &[String]) -> usize {
-    phases.iter().filter(|phase| *phase == "open").count()
-}
+use lab::*;
 
 // --- When nothing fails --------------------------------------------------------
 
@@ -375,23 +63,37 @@ fn create_and_destroy_leave_a_destroyed_object_and_no_key_in_every_version() {
 fn what_is_created_is_what_the_catalogue_says() {
     let lab = Lab::new();
     let id = lab.create().unwrap();
-    let sql = "SELECT name, number_key::text FROM attributes ORDER BY position";
+    // One row for each value, named as the specification names it, with
+    // what a search compares: a number, a text, or nothing.
+    let sql = "SELECT name, coalesce(number_key::text, text_key, '-') FROM attributes \
+               WHERE name NOT LIKE '%Date' AND name NOT LIKE '%Digest%' ORDER BY position";
     let kept: Vec<_> = lab
         .texts(sql)
         .into_iter()
-        .map(|row| (row[0].clone(), row[1].clone()))
+        .map(|row| (row[0].clone().unwrap(), row[1].clone().unwrap()))
         .collect();
-    let attribute = |name: &str, number: u32| (Some(name.to_owned()), Some(number.to_string()));
+    let attribute = |name: &str, key: &str| (name.to_owned(), key.to_owned());
+    let aes = CryptographicAlgorithm::Aes.value().to_string();
     assert_eq!(
         kept,
         [
-            attribute(
-                "Cryptographic Algorithm",
-                CryptographicAlgorithm::Aes.value()
-            ),
-            attribute("Cryptographic Length", 256),
-            attribute("Cryptographic Usage Mask", 12),
+            attribute("Cryptographic Algorithm", &aes),
+            attribute("Cryptographic Length", "256"),
+            attribute("Key Format Type", "1"),
+            attribute("Extractable", "1"),
+            attribute("Never Extractable", "0"),
+            attribute("Sensitive", "0"),
+            attribute("Always Sensitive", "0"),
+            attribute("Fresh", "1"),
+            attribute("Short Unique Identifier", "-"),
+            attribute("Cryptographic Usage Mask", "12"),
         ]
+    );
+    let sql = "SELECT name FROM attributes WHERE number_key > 1700000000 ORDER BY position";
+    let dates: Vec<_> = lab.texts(sql).into_iter().flatten().flatten().collect();
+    assert_eq!(
+        dates,
+        ["Original Creation Date", "Initial Date", "Last Change Date"]
     );
     let sql = "SELECT owner, key_class, tenant FROM objects";
     let text = |text: &str| Some(text.to_owned());
@@ -443,8 +145,8 @@ fn create_refuses_what_it_would_not_keep() {
         refused([all(), vec![length.clone()]].concat()),
         ResultReason::AttributeSingleValued
     );
-    let sensitive = [all(), vec![Attribute::Sensitive(true)]].concat();
-    assert_eq!(refused(sensitive), ResultReason::UnsupportedAttribute);
+    let lease = [all(), vec![Attribute::LeaseTime(60)]].concat();
+    assert_eq!(refused(lease), ResultReason::UnsupportedAttribute);
     let no_bits = vec![
         aes.clone(),
         Attribute::CryptographicLength(0),
@@ -1229,7 +931,14 @@ fn what_the_door_answers_itself_has_its_line_too() {
 
 #[test]
 fn query_offers_what_the_backend_declares() {
-    let offered = |lab: &Lab| lab.core.list().to_vec();
+    // What only the catalogue answers is offered whatever the backend.
+    let of_the_catalogue = [Operation::GetAttributes];
+    let offered = |lab: &Lab| {
+        let offered = lab.core.list();
+        let (of_the_backend, rest) = offered.split_at(offered.len() - of_the_catalogue.len());
+        assert_eq!(rest, of_the_catalogue);
+        of_the_backend.to_vec()
+    };
     assert_eq!(
         offered(&Lab::new()),
         [Operation::Create, Operation::Destroy]
