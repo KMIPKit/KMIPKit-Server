@@ -1,0 +1,484 @@
+//! One request message: what it is answered.
+//!
+//! The rules are those of the *Messages* chapter of KMIP 2.0, 2.1 and 3.0,
+//! and where they say nothing,
+//! `docs/decisions/0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use kmipkit::Version;
+use kmipkit::protocol::message::{
+    RequestBatchItem, RequestMessage, ResponseBatchItem, ResponseHeader, ResponseMessage,
+};
+use kmipkit::protocol::operations::{
+    CapabilityInformation, DiscoverVersionsRequest, DiscoverVersionsResponse, InteropRequest,
+    InteropResponse, LogRequest, LogResponse, Payload, ProtocolVersion, QueryRequest,
+    QueryResponse, ServerInformation,
+};
+use kmipkit::protocol::{Enumerated, Error as Unreadable};
+use kmipkit::s2c::Refusal;
+use kmipkit::spec::{
+    AsynchronousIndicator, BatchErrorContinuationOption, Enumeration, Operation, QueryFunction,
+    ResultReason, ResultStatus, Tag,
+};
+use kmipkit::ttlv::{self, DecodeError, DecodeErrorKind, Limits, Ttlv, Value};
+
+use super::clients::Permissions;
+
+/// The operations the door answers itself.
+pub const OPERATIONS: [Operation; 4] = [
+    Operation::DiscoverVersions,
+    Operation::Query,
+    Operation::Interop,
+    Operation::Log,
+];
+
+/// The operations beyond the four of the door: the rest of the core. *Query*
+/// tells a client the four and [`list`](Operations::list), and nothing
+/// else; any other operation is answered *Operation Not Supported*.
+pub trait Operations: Send + Sync {
+    /// The operations [`perform`](Operations::perform) performs.
+    fn list(&self) -> &[Operation];
+
+    /// Performs one item of a batch, which the client may ask for: the
+    /// fields of its response payload, or why not.
+    fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal>;
+}
+
+/// No operation beyond the four of the door.
+pub struct NoOperations;
+
+impl Operations for NoOperations {
+    fn list(&self) -> &[Operation] {
+        &[]
+    }
+
+    fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        Err(not_supported(call.item.operation))
+    }
+}
+
+/// One item of a batch, for whatever performs it.
+pub struct Call<'a> {
+    /// The name of the client that asks.
+    pub client: &'a str,
+    /// The KMIP version of the request, and of its response.
+    pub version: Version,
+    /// The *Server Correlation Value* of the response: the number of the
+    /// request, the same for every item of its batch.
+    pub correlation: &'a str,
+    /// The item: its operation and its payload.
+    pub item: &'a RequestBatchItem,
+    /// The *ID Placeholder* of the batch (KMIP 2.1, section 6.1): the
+    /// Unique Identifier an earlier item left for the items that give none.
+    /// An operation that answers one writes it here. It starts empty in
+    /// each request and is gone at its end.
+    pub placeholder: &'a mut Option<String>,
+}
+
+/// What reads requests and answers them.
+pub(crate) struct Responder {
+    /// The largest request, and its deepest nesting.
+    pub limits: Limits,
+    /// The most items in a batch.
+    pub max_batch_items: usize,
+    pub permissions: Box<dyn Permissions>,
+    pub operations: Box<dyn Operations>,
+    /// What tells the requests of this run of the server from those of
+    /// another: the first half of each *Server Correlation Value*.
+    pub run: u64,
+    /// How many requests were answered: the second half.
+    pub answered: AtomicU64,
+}
+
+impl Responder {
+    /// The response to `request`, a message in TTLV, from `client`. There
+    /// is always one, whatever the bytes are.
+    pub(crate) fn respond(&self, client: &str, request: &[u8]) -> Vec<u8> {
+        let correlation = self.correlation();
+        let response = match self.read(request) {
+            Ok(request) => self.answer(client, &request, &correlation),
+            Err((version, refusal)) => {
+                log::info!(
+                    "request {correlation} of {client:?} refused: {}",
+                    refusal.message
+                );
+                refused(version, &correlation, refusal)
+            }
+        };
+        encode(&response).unwrap_or_else(|why| {
+            // What the library cannot write is a fault of the server.
+            log::error!("request {correlation}: the response cannot be written: {why}");
+            let refusal = Refusal::new(ResultReason::GeneralFailure, "the server failed");
+            let response = refused(response.header.version, &correlation, refusal);
+            encode(&response).unwrap_or_default()
+        })
+    }
+
+    /// The response to a message the listener could not read whole: one
+    /// that is larger than the limit, or does not start as a message. What
+    /// follows it on the connection cannot be read either.
+    pub(crate) fn refuse_unread(&self, error: &DecodeError) -> Vec<u8> {
+        let response = refused(OLDEST, &self.correlation(), unread(error));
+        encode(&response).unwrap_or_default()
+    }
+
+    fn correlation(&self) -> String {
+        let number = self.answered.fetch_add(1, Ordering::Relaxed);
+        format!("{:016X}-{number}", self.run)
+    }
+
+    /// The request, or the version to refuse it in and why.
+    fn read(&self, request: &[u8]) -> Result<RequestMessage, (Version, Refusal)> {
+        let tree = ttlv::decode_with(request, &self.limits).map_err(|e| (OLDEST, unread(&e)))?;
+        let request = RequestMessage::decode(&tree).map_err(|error| match error {
+            // KMIP 2.1, section 11.46, *Result Reason*: "The operation
+            // cannot be performed with the provided protocol version".
+            Unreadable::UnsupportedVersion { major, minor } => (
+                nearest(major, minor),
+                Refusal::new(
+                    ResultReason::UnsupportedProtocolVersion,
+                    format!("KMIP {major}.{minor} is not spoken here: 2.0, 2.1 and 3.0 are"),
+                ),
+            ),
+            error => (
+                version_of(&tree).unwrap_or(OLDEST),
+                Refusal::new(ResultReason::InvalidMessage, error.to_string()),
+            ),
+        })?;
+        if request.batch_items.len() > self.max_batch_items {
+            let why = format!(
+                "a request has at most {} batch items here",
+                self.max_batch_items
+            );
+            let refusal = Refusal::new(ResultReason::ServerLimitExceeded, why);
+            return Err((request.header.version, refusal));
+        }
+        Ok(request)
+    }
+
+    fn answer(&self, client: &str, request: &RequestMessage, correlation: &str) -> ResponseMessage {
+        let header = &request.header;
+        let version = header.version;
+        log::debug!(
+            "request {correlation} of {client:?}: KMIP {version}, {} items, client correlation \
+             value {:?}",
+            request.batch_items.len(),
+            header.client_correlation_value
+        );
+        let on_error = header
+            .batch_error_continuation_option
+            .and_then(Enumerated::known);
+        let mut response = ResponseMessage {
+            header: response_header(version, correlation),
+            batch_items: Vec::new(),
+        };
+        if let Some(refusal) = unsupported(request) {
+            // The whole request is refused: every item of it fails.
+            response.batch_items = request
+                .batch_items
+                .iter()
+                .map(|item| failure(item, refusal.clone()))
+                .collect();
+            return response;
+        }
+        // In the order of the request, always. *Batch Order Option* false
+        // lets a server choose the order, and this is one (KMIP 2.1,
+        // section 9.8); KMIP 3.0 has no other.
+        let mut placeholder = None;
+        for item in &request.batch_items {
+            let mut call = Call {
+                client,
+                version,
+                correlation,
+                item,
+                placeholder: &mut placeholder,
+            };
+            let mut answered = match self.perform(&mut call) {
+                Ok(payload) => ResponseBatchItem {
+                    unique_batch_item_id: item.unique_batch_item_id.clone(),
+                    ..ResponseBatchItem::success(item.operation, payload)
+                },
+                Err(refusal) => failure(item, refusal),
+            };
+            response.batch_items.push(answered.clone());
+            // *Maximum Response Size* (KMIP 2.1, section 9.12): the item
+            // that makes the response larger fails with *Response Too
+            // Large*, as the test cases MSGENC expect, and the batch goes
+            // on or stops as for any failure. If not even the failure
+            // fits, it is sent, being the least there is to say, and the
+            // batch ends.
+            // shortcut: writes the response once per item when the client
+            // gives a size; count each item apart if batches grow large.
+            let most = header.maximum_response_size;
+            let too_large = |response: &ResponseMessage| {
+                most.is_some_and(|most| {
+                    encode(response).is_ok_and(|bytes| !fits(bytes.len(), most))
+                })
+            };
+            if too_large(&response) {
+                let why = "the response is larger than the Maximum Response Size";
+                answered = failure(item, Refusal::new(ResultReason::ResponseTooLarge, why));
+                response.batch_items.pop();
+                response.batch_items.push(answered.clone());
+                if too_large(&response) {
+                    break;
+                }
+            }
+            // *Stop* unless told: what follows a failure is not performed,
+            // and has no response (KMIP 2.1, section 9.6: "If not
+            // specified, then Stop is assumed").
+            if !answered.is_success() && on_error != Some(BatchErrorContinuationOption::Continue) {
+                break;
+            }
+        }
+        response
+    }
+
+    /// One item: what is not written is denied, before anything is said
+    /// about what the server can do.
+    fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let item = call.item;
+        let operation = item.operation.known();
+        if !operation.is_some_and(|operation| self.permissions.may(call.client, operation)) {
+            let why = format!("this client may not ask for {}", item.operation);
+            return Err(Refusal::new(ResultReason::PermissionDenied, why));
+        }
+        let (fields, version) = (item.payload.as_slice(), call.version);
+        let invalid =
+            |error: Unreadable| Refusal::new(ResultReason::InvalidMessage, error.to_string());
+        let payload = match operation {
+            Some(Operation::DiscoverVersions) => DiscoverVersionsRequest::decode(fields, version)
+                .map_err(invalid)
+                .map(|request| discover_versions(&request).encode(version)),
+            Some(Operation::Query) => QueryRequest::decode(fields, version)
+                .map_err(invalid)
+                .and_then(|request| self.query(&request, version))
+                .map(|response| response.encode(version)),
+            Some(Operation::Interop) => InteropRequest::decode(fields, version)
+                .map_err(invalid)
+                .and_then(|request| {
+                    let function = request.interop_function.known().ok_or_else(|| {
+                        Refusal::new(ResultReason::InvalidField, "unknown Interop Function")
+                    })?;
+                    // The server keeps nothing between requests yet, so
+                    // there is nothing to reset.
+                    let (name, test) = (function.name(), &request.interop_identifier);
+                    log::info!("interop of {:?}: {name} {test:?}", call.client);
+                    Ok(InteropResponse::default().encode(version))
+                }),
+            Some(Operation::Log) => {
+                LogRequest::decode(fields, version)
+                    .map_err(invalid)
+                    .map(|request| {
+                        // `{:?}`: what a client writes cannot start a line.
+                        log::info!("log of {:?}: {:?}", call.client, request.log_message);
+                        LogResponse::default().encode(version)
+                    })
+            }
+            Some(operation) if self.operations.list().contains(&operation) => {
+                return self.operations.perform(call);
+            }
+            _ => return Err(not_supported(item.operation)),
+        }?;
+        payload.map_err(|error| {
+            log::error!("request {}: {error}", call.correlation);
+            Refusal::new(ResultReason::GeneralFailure, "the server failed")
+        })
+    }
+
+    /// *Query*: what this server does today, and nothing it does not.
+    fn query(&self, request: &QueryRequest, version: Version) -> Result<QueryResponse, Refusal> {
+        let mut response = QueryResponse::default();
+        for function in &request.query_functions {
+            match function.known() {
+                Some(QueryFunction::QueryOperations) => {
+                    let all = OPERATIONS.iter().chain(self.operations.list());
+                    response.operations = all
+                        .filter(|operation| operation.is_defined_in(version))
+                        .map(|operation| (*operation).into())
+                        .collect();
+                }
+                Some(QueryFunction::QueryServerInformation) => {
+                    response.vendor_identification = Some("KMIPKit".to_owned());
+                    response.server_information = Some(ServerInformation {
+                        product_name: Some("KMIPKit-Server".to_owned()),
+                        server_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                        ..ServerInformation::default()
+                    });
+                }
+                Some(QueryFunction::QueryCapabilities) => {
+                    response.capability_information = vec![CapabilityInformation {
+                        streaming_capability: Some(false),
+                        asynchronous_capability: Some(false),
+                        attestation_capability: Some(false),
+                        batch_undo_capability: Some(false),
+                        batch_continue_capability: Some(true),
+                        ..CapabilityInformation::default()
+                    }];
+                }
+                // No object types, namespaces, extensions, attestation,
+                // RNGs, validations, profiles, registration methods,
+                // defaults, storage masks or credentials: the answer to
+                // each is that there is none.
+                Some(_) => {}
+                None => {
+                    return Err(Refusal::new(
+                        ResultReason::InvalidField,
+                        "unknown Query Function",
+                    ));
+                }
+            }
+        }
+        Ok(response)
+    }
+}
+
+/// The oldest version the server speaks: the one of a response to a
+/// message that does not say its own in a way the server can read.
+const OLDEST: Version = Version::ALL[0];
+
+/// The version to answer a request of a version the server does not speak:
+/// the newest it speaks that is not newer than the request's, or the
+/// oldest. KMIP 1.4 is answered in 2.0, and 2.7 in 2.1.
+fn nearest(major: i32, minor: i32) -> Version {
+    let older = |version: &Version| (version.major(), version.minor()) <= (major, minor);
+    Version::ALL.into_iter().rev().find(older).unwrap_or(OLDEST)
+}
+
+/// The version a message says, when the rest of it cannot be read.
+fn version_of(message: &Ttlv) -> Option<Version> {
+    let version = message
+        .child(Tag::RequestHeader)?
+        .child(Tag::ProtocolVersion)?;
+    let part = |tag| match version.child(tag)?.value {
+        Value::Integer(part) => Some(part),
+        _ => None,
+    };
+    Version::from_parts(
+        part(Tag::ProtocolVersionMajor)?,
+        part(Tag::ProtocolVersionMinor)?,
+    )
+}
+
+/// Why bytes that are not a message are refused.
+fn unread(error: &DecodeError) -> Refusal {
+    let reason = match error.kind {
+        DecodeErrorKind::TooLarge | DecodeErrorKind::TooDeep => ResultReason::ServerLimitExceeded,
+        _ => ResultReason::InvalidMessage,
+    };
+    Refusal::new(reason, error.to_string())
+}
+
+/// What a request asks for in its header that this server does not do. It
+/// is refused, and not ignored.
+fn unsupported(request: &RequestMessage) -> Option<Refusal> {
+    let header = &request.header;
+    if !header.credentials.is_empty() {
+        // Checking none of them and going on would accept a wrong
+        // password.
+        return Some(Refusal::new(
+            ResultReason::AuthenticationNotSuccessful,
+            "this server takes no credentials in a request: a client is its certificate",
+        ));
+    }
+    // KMIP 3.0, *Batch Error Continuation Option*: "If a server does not
+    // support the Undo capability and a client sends this option in a
+    // request, the request should be rejected as not supported". *Query*
+    // says so in every version: *Batch Undo Capability* false.
+    if header.batch_error_continuation_option == Some(BatchErrorContinuationOption::Undo.into()) {
+        let why = "this server does not undo the items of a batch";
+        return Some(Refusal::new(ResultReason::FeatureNotSupported, why));
+    }
+    if header.asynchronous_indicator == Some(AsynchronousIndicator::Mandatory.into()) {
+        let why = "this server answers no request asynchronously";
+        return Some(Refusal::new(ResultReason::FeatureNotSupported, why));
+    }
+    // KMIP 2.1, section 9.13: a receiver that does not understand a
+    // critical extension "SHALL reject the entire message". This server
+    // understands none.
+    let mut extensions = request
+        .batch_items
+        .iter()
+        .flat_map(|item| &item.message_extensions);
+    if let Some(critical) = extensions.find(|extension| extension.criticality_indicator) {
+        let vendor = &critical.vendor_identification;
+        let why = format!("a critical Message Extension of {vendor:?} is not understood");
+        return Some(Refusal::new(ResultReason::UnknownMessageExtension, why));
+    }
+    None
+}
+
+/// *Discover Versions*: the versions of the server the client has too, the
+/// newest first; all of them to a client that names none.
+fn discover_versions(request: &DiscoverVersionsRequest) -> DiscoverVersionsResponse {
+    let asked = &request.protocol_versions;
+    let own = Version::ALL.into_iter().rev().map(ProtocolVersion::from);
+    DiscoverVersionsResponse {
+        protocol_versions: own
+            .filter(|version| asked.is_empty() || asked.contains(version))
+            .collect(),
+        ..DiscoverVersionsResponse::default()
+    }
+}
+
+fn not_supported(operation: Enumerated<Operation>) -> Refusal {
+    let why = format!("this server does not perform {operation}");
+    Refusal::new(ResultReason::OperationNotSupported, why)
+}
+
+/// Every response has a *Time Stamp* and a *Server Correlation Value*.
+fn response_header(version: Version, correlation: &str) -> ResponseHeader {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
+    ResponseHeader {
+        server_correlation_value: Some(correlation.to_owned()),
+        ..ResponseHeader::new(version, now)
+    }
+}
+
+/// The response to a request that is refused whole, before its items are
+/// looked at: one item without an operation.
+fn refused(version: Version, correlation: &str, refusal: Refusal) -> ResponseMessage {
+    ResponseMessage {
+        header: response_header(version, correlation),
+        batch_items: vec![failed(None, None, refusal)],
+    }
+}
+
+fn failure(item: &RequestBatchItem, refusal: Refusal) -> ResponseBatchItem {
+    let id = item.unique_batch_item_id.clone();
+    failed(Some(item.operation), id, refusal)
+}
+
+fn failed(
+    operation: Option<Enumerated<Operation>>,
+    unique_batch_item_id: Option<Vec<u8>>,
+    refusal: Refusal,
+) -> ResponseBatchItem {
+    ResponseBatchItem {
+        operation,
+        unique_batch_item_id,
+        result_status: ResultStatus::OperationFailed.into(),
+        result_reason: Some(refusal.reason.into()),
+        result_message: Some(refusal.message),
+        asynchronous_correlation_value: None,
+        payload: None,
+        message_extensions: Vec::new(),
+    }
+}
+
+fn encode(response: &ResponseMessage) -> Result<Vec<u8>, String> {
+    let tree = response.encode().map_err(|error| error.to_string())?;
+    ttlv::encode(&tree).map_err(|error| error.to_string())
+}
+
+/// Whether a response of `length` bytes is within a *Maximum Response
+/// Size*. A size below zero fits nothing.
+fn fits(length: usize, most: i32) -> bool {
+    usize::try_from(most).is_ok_and(|most| length <= most)
+}
+
+#[cfg(test)]
+mod tests;

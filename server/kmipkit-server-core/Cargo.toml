@@ -9,13 +9,22 @@ license = "AGPL-3.0-only"
 publish = false
 
 [features]
-# The battery every implementation of `Store` must pass, and the wrapper
-# that fails on purpose. For tests: the server does not turn it on.
+# The battery every implementation of `Store` must pass, the wrapper that
+# fails on purpose, and the certificates of the tests of the door. For
+# tests: the server does not turn it on.
 testing = []
 
 [dependencies]
 kmipkit.workspace = true
 kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+# docs/decisions/0015-the-dependencies-of-the-door.md: both are in the build
+# already, through kmipkit.
+log = "0.4"
+openssl = "0.10"
+
+[dev-dependencies]
+# The package itself, with what its own tests of the door need.
+kmipkit-server-core = { path = ".", features = ["testing"] }
 
 [lints]
 workspace = true

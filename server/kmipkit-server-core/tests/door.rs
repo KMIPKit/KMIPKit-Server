@@ -1,0 +1,501 @@
+//! The door over TLS, on this machine: who gets in, the limits, a panic,
+//! and stopping. What a request is answered is tested without a
+//! connection, in `src/door/request/tests.rs`.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use kmipkit::protocol::message::{RequestBatchItem, RequestMessage, ResponseMessage};
+use kmipkit::spec::{
+    BatchErrorContinuationOption, Enumeration, InteropFunction, Operation, QueryFunction,
+    ResultReason,
+};
+use kmipkit::transport::tls::TlsConfig;
+use kmipkit::ttlv::{self, Ttlv};
+use kmipkit::{Client, Error, Version};
+use kmipkit_server_core::door::testing::{Authority, Identity};
+use kmipkit_server_core::door::{
+    Call, Clients, Door, Enrolment, Limits, NoOperations, Operations, Refusal, Settings,
+    WrittenPermissions,
+};
+use openssl::ssl::{SslConnector, SslMethod, SslStream};
+use openssl::x509::X509;
+
+/// A door on a port of this machine, with its authorities and clients.
+///
+/// - `lab` is enrolled by the fingerprint of its certificate, and may ask
+///   for every operation.
+/// - `app` is enrolled by issuer and subject, and may ask for *Query*.
+/// - `late` is enrolled by the fingerprint of a certificate that expired.
+/// - `other` is a second authority the listener accepts, and `stranger` a
+///   third it does not.
+struct Lab {
+    door: Arc<Door>,
+    stop: Arc<AtomicBool>,
+    running: Option<JoinHandle<()>>,
+    port: u16,
+    authority: Authority,
+    other: Authority,
+    stranger: Authority,
+    lab: Identity,
+    app: Identity,
+    late: Identity,
+}
+
+/// Operations that are not the door's: `Create` takes the time it is told
+/// and `Destroy` panics.
+struct Slow(Duration);
+
+impl Operations for Slow {
+    fn list(&self) -> &[Operation] {
+        &[Operation::Create, Operation::Destroy]
+    }
+
+    fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        if call.item.operation == Operation::Destroy {
+            panic!("a fault of the server, on purpose");
+        }
+        std::thread::sleep(self.0);
+        Ok(Vec::new())
+    }
+}
+
+impl Lab {
+    fn start(limits: Limits) -> Lab {
+        Lab::start_with(limits, Box::new(NoOperations))
+    }
+
+    fn start_with(limits: Limits, operations: Box<dyn Operations>) -> Lab {
+        static NUMBER: AtomicUsize = AtomicUsize::new(0);
+        let number = NUMBER.fetch_add(1, Ordering::SeqCst);
+        let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("door-{}-{number}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let authority = Authority::new("the authority");
+        // The same name as the first, and another key.
+        let other = Authority::new("the authority");
+        let stranger = Authority::new("a stranger");
+        let (lab, app) = (authority.issue("lab"), authority.issue("app"));
+        // Expired two days ago.
+        let late = authority.issue_for("late", (-3, -2));
+        let authorities = [authority.pem(), other.pem()].concat();
+        std::fs::write(folder.join("ca.pem"), &authorities).unwrap();
+        let (certificate_file, key_file) = authority.issue("the server").write(&folder, "server");
+
+        let mut clients = Clients::default();
+        clients.enrol("lab", Enrolment::fingerprint(&lab.fingerprint()).unwrap());
+        clients.enrol("late", Enrolment::fingerprint(&late.fingerprint()).unwrap());
+        let like = Enrolment::issuer_and_subject_of(&app.certificate_pem(), &authorities);
+        clients.enrol("app", like.unwrap());
+        let mut permissions = WrittenPermissions::default();
+        let all: Vec<_> = Operation::ENTRIES.iter().map(|e| e.item).collect();
+        permissions.allow("lab", all.clone());
+        permissions.allow("late", all);
+        permissions.allow("app", vec![Operation::Query]);
+
+        let settings = Settings {
+            address: "127.0.0.1:0".to_owned(),
+            certificate_file,
+            key_file,
+            client_ca_file: folder.join("ca.pem"),
+            limits,
+        };
+        let door = Door::open(&settings, clients, Box::new(permissions), operations).unwrap();
+        let door = Arc::new(door);
+        let port = door.address().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = {
+            let (door, stop) = (Arc::clone(&door), Arc::clone(&stop));
+            Some(std::thread::spawn(move || door.run(&stop)))
+        };
+        // The listener has read its files: nothing is left behind.
+        std::fs::remove_dir_all(&folder).unwrap();
+        Lab {
+            door,
+            stop,
+            running,
+            port,
+            authority,
+            other,
+            stranger,
+            lab,
+            app,
+            late,
+        }
+    }
+
+    /// A client of the library, speaking `version`.
+    fn client(&self, identity: &Identity, version: Version) -> Result<Client, Error> {
+        let tls = TlsConfig::new()
+            .ca_pem(self.authority.pem())
+            .identity_pem(identity.certificate_pem(), identity.key_pem());
+        let client = Client::builder("127.0.0.1").port(self.port).tls(tls);
+        client.version(version).connect()
+    }
+
+    /// A TLS connection with nothing of KMIP on it, or why there is none.
+    fn connect(&self, identity: &Identity) -> Result<SslStream<TcpStream>, String> {
+        let mut tls = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        let authority = X509::from_pem(&self.authority.pem()).unwrap();
+        tls.cert_store_mut().add_cert(authority).unwrap();
+        let certificate = X509::from_pem(&identity.certificate_pem()).unwrap();
+        tls.set_certificate(&certificate).unwrap();
+        let key = openssl::pkey::PKey::private_key_from_pem(&identity.key_pem()).unwrap();
+        tls.set_private_key(&key).unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", self.port)).map_err(|e| e.to_string())?;
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let tls = tls.build().connect("localhost", tcp);
+        tls.map_err(|error| error.to_string())
+    }
+
+    /// Whether the door answers a request of this certificate. A client
+    /// that is refused may learn it at the handshake or after it, as TLS
+    /// 1.3 has it; either way it reads nothing.
+    fn answers(&self, identity: &Identity) -> bool {
+        let Ok(mut connection) = self.connect(identity) else {
+            return false;
+        };
+        exchange(&mut connection, &request(Operation::Query)).is_some()
+    }
+
+    /// Waits until the door has this many connections open.
+    fn has_connections(&self, count: usize) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.door.connections() != count {
+            assert!(
+                Instant::now() < until,
+                "{} are open",
+                self.door.connections()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Stops the door, and says how long it took to stop.
+    fn stop(&mut self) -> Duration {
+        let started = Instant::now();
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(running) = self.running.take() {
+            running.join().unwrap();
+        }
+        started.elapsed()
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn request(operation: Operation) -> Vec<u8> {
+    let item = RequestBatchItem::new(operation, Vec::new());
+    let request = RequestMessage::new(Version::V2_1, vec![item]);
+    ttlv::encode(&request.encode().unwrap()).unwrap()
+}
+
+/// Sends bytes, and reads one response if there is one.
+fn exchange(connection: &mut SslStream<TcpStream>, request: &[u8]) -> Option<ResponseMessage> {
+    connection.write_all(request).ok()?;
+    read(connection)
+}
+
+fn read(connection: &mut SslStream<TcpStream>) -> Option<ResponseMessage> {
+    let mut header = [0; 8];
+    connection.read_exact(&mut header).ok()?;
+    let length = ttlv::message_length(&header, &ttlv::Limits::default()).unwrap();
+    let mut response = header.to_vec();
+    response.resize(length, 0);
+    connection.read_exact(&mut response[8..]).ok()?;
+    Some(ResponseMessage::decode(&ttlv::decode(&response).unwrap()).unwrap())
+}
+
+/// Whether the door closed the connection: nothing more can be read.
+fn is_closed(connection: &mut SslStream<TcpStream>) -> bool {
+    !matches!(connection.read(&mut [0]), Ok(1))
+}
+
+fn reason(response: &ResponseMessage) -> Option<ResultReason> {
+    response.batch_items[0]
+        .result_reason
+        .and_then(|r| r.known())
+}
+
+fn refused_with(result: Result<impl Sized, Error>) -> Option<ResultReason> {
+    match result {
+        Err(Error::Server { reason, .. }) => reason.and_then(|reason| reason.known()),
+        Err(error) => panic!("{error}"),
+        Ok(_) => None,
+    }
+}
+
+fn short(limits: impl FnOnce(&mut Limits)) -> Limits {
+    let mut all = Limits::default();
+    limits(&mut all);
+    all
+}
+
+#[test]
+fn a_client_of_the_library_is_answered_in_each_version() {
+    let lab = Lab::start(Limits::default());
+    for version in Version::ALL {
+        let mut client = lab.client(&lab.lab, version).unwrap();
+        assert_eq!(client.version(), version);
+        let versions = client.discover_versions().send().unwrap().protocol_versions;
+        let versions: Vec<_> = versions.iter().map(ToString::to_string).collect();
+        assert_eq!(versions, ["3.0", "2.1", "2.0"]);
+
+        let functions = [QueryFunction::QueryOperations, QueryFunction::QueryObjects];
+        let answer = client.query(functions).send().unwrap();
+        let names: Vec<_> = answer.operations.iter().map(ToString::to_string).collect();
+        assert_eq!(names, ["Discover Versions", "Query", "Interop", "Log"]);
+        assert!(answer.object_types.is_empty());
+
+        let begin = client.interop(InteropFunction::Begin, "a test");
+        begin.send().unwrap();
+        client.log("a line of the client").send().unwrap();
+        client
+            .interop(InteropFunction::End, "a test")
+            .send()
+            .unwrap();
+
+        // An operation the server does not perform, alone and in a batch
+        // that goes on after it.
+        let unsupported = Some(ResultReason::OperationNotSupported);
+        assert_eq!(refused_with(client.create_aes_key(256).send()), unsupported);
+        let create = client.create_aes_key(256).into_request();
+        let log = client.log("a line").into_request();
+        // A batch of log, create and log, with each option.
+        let feature = Some(ResultReason::FeatureNotSupported);
+        for (option, first) in [
+            (BatchErrorContinuationOption::Continue, None),
+            (BatchErrorContinuationOption::Stop, None),
+            (BatchErrorContinuationOption::Undo, feature),
+        ] {
+            let mut batch = client.batch().on_error(option);
+            let log_receipt = batch.add(&log).unwrap();
+            let create_receipt = batch.add(&create).unwrap();
+            let last_receipt = batch.add(&log).unwrap();
+            let results = batch.send().unwrap();
+            assert_eq!(refused_with(results.get(&log_receipt)), first);
+            let second = refused_with(results.get(&create_receipt));
+            assert_eq!(second, first.or(unsupported), "{option:?}");
+            let last = results.get(&last_receipt);
+            match option {
+                // What follows the failure has no answer.
+                BatchErrorContinuationOption::Stop => {
+                    assert!(matches!(last, Err(error) if !matches!(error, Error::Server { .. })));
+                }
+                _ => assert_eq!(refused_with(last), first),
+            }
+        }
+    }
+    // A client that asks which version to speak is told, and speaks 3.0.
+    let tls = TlsConfig::new()
+        .ca_pem(lab.authority.pem())
+        .identity_pem(lab.lab.certificate_pem(), lab.lab.key_pem());
+    let client = Client::builder("127.0.0.1").port(lab.port).tls(tls);
+    assert_eq!(client.connect().unwrap().version(), Version::V3_0);
+}
+
+#[test]
+fn a_client_is_its_enrolled_certificate_and_nothing_it_says_of_itself() {
+    let lab = Lab::start(Limits::default());
+    // By fingerprint: that certificate, and not another with its name.
+    assert!(lab.answers(&lab.lab));
+    assert!(!lab.answers(&lab.authority.issue("lab")));
+    // By issuer and subject: that certificate and one that renews it, with
+    // another key.
+    assert!(lab.answers(&lab.app));
+    assert!(lab.answers(&lab.authority.issue("app")));
+    // Not the same subject signed by another authority the listener
+    // accepts, which was given the name of the first.
+    assert!(!lab.answers(&lab.other.issue("app")));
+    // A certificate of the right authority that is not enrolled, and one
+    // of an authority the listener does not accept: nothing.
+    assert!(!lab.answers(&lab.authority.issue("someone")));
+    assert!(!lab.answers(&lab.stranger.issue("lab")));
+    lab.has_connections(0);
+}
+
+#[test]
+fn an_expired_certificate_gets_nothing_though_it_is_enrolled() {
+    let lab = Lab::start(Limits::default());
+    assert!(lab.answers(&lab.lab));
+    assert!(!lab.answers(&lab.late));
+    // Nor one that is not valid until tomorrow.
+    assert!(!lab.answers(&lab.authority.issue_for("app", (1, 2))));
+    lab.has_connections(0);
+}
+
+#[test]
+fn a_client_without_a_permission_is_denied() {
+    let lab = Lab::start(Limits::default());
+    let mut app = lab.client(&lab.app, Version::V2_1).unwrap();
+    app.query([QueryFunction::QueryOperations]).send().unwrap();
+    let denied = Some(ResultReason::PermissionDenied);
+    assert_eq!(refused_with(app.log("not written").send()), denied);
+    assert_eq!(refused_with(app.create_aes_key(256).send()), denied);
+}
+
+#[test]
+fn no_more_connections_than_the_limit_in_all() {
+    let lab = Lab::start(short(|limits| limits.max_connections = 2));
+    let mut first = lab.connect(&lab.lab).unwrap();
+    let mut second = lab.connect(&lab.app).unwrap();
+    assert!(exchange(&mut first, &request(Operation::Query)).is_some());
+    assert!(exchange(&mut second, &request(Operation::Query)).is_some());
+    // A third finds no place, whoever it is: it is closed before TLS.
+    assert!(!lab.answers(&lab.lab));
+    assert!(exchange(&mut first, &request(Operation::Query)).is_some());
+    // A place given back is a place for another.
+    drop(first);
+    lab.has_connections(1);
+    assert!(lab.answers(&lab.lab));
+}
+
+#[test]
+fn no_more_connections_of_one_client_than_its_limit() {
+    let lab = Lab::start(short(|limits| limits.max_connections_per_client = 1));
+    let mut first = lab.connect(&lab.lab).unwrap();
+    assert!(exchange(&mut first, &request(Operation::Query)).is_some());
+    assert!(!lab.answers(&lab.lab));
+    // Another client has its own count.
+    assert!(lab.answers(&lab.app));
+    drop(first);
+    lab.has_connections(0);
+    assert!(lab.answers(&lab.lab));
+}
+
+#[test]
+fn a_request_larger_than_the_limit_is_refused_and_the_connection_closed() {
+    let lab = Lab::start(short(|limits| limits.max_request_bytes = 4096));
+    let mut connection = lab.connect(&lab.lab).unwrap();
+    assert!(exchange(&mut connection, &request(Operation::Query)).is_some());
+    // The start of a message that says it has a megabyte: the door does
+    // not wait for it.
+    let mut large = request(Operation::Query);
+    large[4..8].copy_from_slice(&(1024 * 1024_u32).to_be_bytes());
+    let response = exchange(&mut connection, &large[..8]).unwrap();
+    assert_eq!(reason(&response), Some(ResultReason::ServerLimitExceeded));
+    assert!(is_closed(&mut connection));
+    lab.has_connections(0);
+}
+
+#[test]
+fn noise_and_messages_cut_short_end_in_an_error_or_a_closed_connection() {
+    let lab = Lab::start(Limits::default());
+    // Noise where a message starts.
+    let mut connection = lab.connect(&lab.lab).unwrap();
+    let response = exchange(&mut connection, &[0xFF; 64]).unwrap();
+    assert_eq!(reason(&response), Some(ResultReason::InvalidMessage));
+    assert!(is_closed(&mut connection));
+    // Noise inside a message of the right length: the connection stays.
+    let mut connection = lab.connect(&lab.lab).unwrap();
+    let mut noise = request(Operation::Query);
+    noise[8..].fill(0xFF);
+    let response = exchange(&mut connection, &noise).unwrap();
+    assert_eq!(reason(&response), Some(ResultReason::InvalidMessage));
+    assert!(exchange(&mut connection, &request(Operation::Query)).is_some());
+    // A message cut by a client that goes away.
+    let whole = request(Operation::Query);
+    for length in [1, 8, whole.len() - 1] {
+        let mut cut = lab.connect(&lab.lab).unwrap();
+        cut.write_all(&whole[..length]).unwrap();
+        cut.shutdown().ok();
+    }
+    lab.has_connections(1);
+    assert!(exchange(&mut connection, &request(Operation::Query)).is_some());
+    assert!(lab.answers(&lab.lab));
+}
+
+#[test]
+fn a_handshake_that_takes_too_long_is_cut() {
+    let lab = Lab::start(short(|limits| {
+        limits.handshake_timeout = Duration::from_millis(300);
+    }));
+    // A connection that says nothing, and one that starts and stops.
+    let mut silent = TcpStream::connect(("127.0.0.1", lab.port)).unwrap();
+    let mut slow = TcpStream::connect(("127.0.0.1", lab.port)).unwrap();
+    slow.write_all(&[0x16, 0x03, 0x01]).unwrap();
+    lab.has_connections(2);
+    let started = Instant::now();
+    for connection in [&mut silent, &mut slow] {
+        let wait = Some(Duration::from_secs(20));
+        connection.set_read_timeout(wait).unwrap();
+        assert!(!matches!(connection.read(&mut [0; 16]), Ok(16)));
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+    lab.has_connections(0);
+}
+
+#[test]
+fn a_client_that_falls_silent_is_cut_between_requests_and_inside_one() {
+    let lab = Lab::start(short(|limits| {
+        limits.idle_timeout = Duration::from_millis(300);
+    }));
+    let mut idle = lab.connect(&lab.lab).unwrap();
+    assert!(exchange(&mut idle, &request(Operation::Query)).is_some());
+    let mut half = lab.connect(&lab.lab).unwrap();
+    let whole = request(Operation::Query);
+    half.write_all(&whole[..whole.len() / 2]).unwrap();
+    lab.has_connections(2);
+    let started = Instant::now();
+    assert!(is_closed(&mut idle));
+    assert!(is_closed(&mut half));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    lab.has_connections(0);
+}
+
+#[test]
+fn a_panic_in_a_connection_ends_that_connection_and_no_other() {
+    let lab = Lab::start_with(Limits::default(), Box::new(Slow(Duration::ZERO)));
+    let mut witness = lab.connect(&lab.lab).unwrap();
+    let mut unlucky = lab.connect(&lab.lab).unwrap();
+    assert!(exchange(&mut unlucky, &request(Operation::Query)).is_some());
+    assert!(exchange(&mut unlucky, &request(Operation::Destroy)).is_none());
+    // Its place is given back, the one that was open goes on, and a new
+    // one is served.
+    lab.has_connections(1);
+    assert!(exchange(&mut witness, &request(Operation::Query)).is_some());
+    assert!(lab.answers(&lab.lab));
+}
+
+#[test]
+fn stopping_ends_what_is_being_answered_and_then_returns() {
+    let slow = Slow(Duration::from_millis(600));
+    let mut lab = Lab::start_with(Limits::default(), Box::new(slow));
+    let mut idle = lab.connect(&lab.lab).unwrap();
+    assert!(exchange(&mut idle, &request(Operation::Query)).is_some());
+    let mut busy = lab.connect(&lab.lab).unwrap();
+    busy.write_all(&request(Operation::Create)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    // The request under way is answered; the connection with nothing under
+    // way does not hold the server.
+    let took = lab.stop();
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    assert_eq!(reason(&read(&mut busy).unwrap()), None);
+    // No request is answered after it.
+    assert!(exchange(&mut idle, &request(Operation::Query)).is_none());
+}
+
+#[test]
+fn stopping_does_not_wait_longer_than_its_limit() {
+    let limits = short(|limits| {
+        limits.shutdown_timeout = Duration::from_millis(200);
+    });
+    let mut lab = Lab::start_with(limits, Box::new(Slow(Duration::from_secs(4))));
+    let mut busy = lab.connect(&lab.lab).unwrap();
+    busy.write_all(&request(Operation::Create)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let took = lab.stop();
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}

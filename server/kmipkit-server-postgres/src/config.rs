@@ -11,7 +11,7 @@ use postgres::Client;
 use postgres::config::SslMode;
 use postgres_openssl::MakeTlsConnector;
 
-/// The settings of the catalogue on PostgreSQL. `docs/catalogue.md` has
+/// The settings of the catalogue on PostgreSQL. `docs/configuration.md` has
 /// the table of them.
 ///
 /// `Debug` does not show the password.

@@ -1,0 +1,723 @@
+//! What a request is answered, without a connection: every rule of the
+//! batch, in KMIP 2.0, 2.1 and 3.0.
+
+use std::sync::Mutex;
+
+use kmipkit::protocol::credential::Credential;
+use kmipkit::protocol::message::MessageExtension;
+
+use super::*;
+use crate::door::clients::WrittenPermissions;
+
+/// Operations that are not the door's, to try the batch with: `Create`
+/// leaves an identifier in the placeholder, `Get` says which one it finds
+/// there and fails without one, `Destroy` always fails.
+#[derive(Default)]
+struct Stub {
+    made: AtomicU64,
+    found: Mutex<Vec<Option<String>>>,
+}
+
+impl Operations for &'static Stub {
+    fn list(&self) -> &[Operation] {
+        &[Operation::Create, Operation::Get, Operation::Destroy]
+    }
+
+    fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        match call.item.operation.known() {
+            Some(Operation::Create) => {
+                let number = self.made.fetch_add(1, Ordering::Relaxed);
+                *call.placeholder = Some(format!("made-{number}"));
+                Ok(Vec::new())
+            }
+            Some(Operation::Get) => {
+                self.found.lock().unwrap().push(call.placeholder.clone());
+                let missing = Refusal::new(ResultReason::ObjectNotFound, "no identifier");
+                call.placeholder.as_ref().map(|_| Vec::new()).ok_or(missing)
+            }
+            _ => Err(Refusal::new(
+                ResultReason::GeneralFailure,
+                "it always fails",
+            )),
+        }
+    }
+}
+
+/// A responder whose client `lab` may ask for every operation KMIP has,
+/// and `nobody` for none.
+fn responder(operations: Box<dyn Operations>) -> Responder {
+    let mut permissions = WrittenPermissions::default();
+    let all = Operation::ENTRIES.iter().map(|entry| entry.item).collect();
+    permissions.allow("lab", all);
+    let mut limits = Limits::default();
+    limits.max_message_size = 64 * 1024;
+    limits.max_depth = 32;
+    Responder {
+        limits,
+        max_batch_items: 8,
+        permissions: Box::new(permissions),
+        operations,
+        run: 0xA5E8_3842,
+        answered: AtomicU64::new(1),
+    }
+}
+
+fn door() -> Responder {
+    responder(Box::new(NoOperations))
+}
+
+fn stubbed() -> (Responder, &'static Stub) {
+    let stub: &'static Stub = Box::leak(Box::default());
+    (responder(Box::new(stub)), stub)
+}
+
+/// A request of these items, each with its *Unique Batch Item ID* where
+/// the version has them and the batch needs them.
+fn request(version: Version, items: Vec<RequestBatchItem>) -> RequestMessage {
+    let mut request = RequestMessage::new(version, items);
+    let several = request.batch_items.len() > 1;
+    if several && Tag::UniqueBatchItemId.is_defined_in(version) {
+        for (number, item) in request.batch_items.iter_mut().enumerate() {
+            item.unique_batch_item_id = Some(vec![number as u8]);
+        }
+    }
+    request
+}
+
+fn item(operation: Operation) -> RequestBatchItem {
+    RequestBatchItem::new(operation, Vec::new())
+}
+
+fn query(version: Version, functions: &[QueryFunction]) -> RequestBatchItem {
+    let request = QueryRequest {
+        query_functions: functions
+            .iter()
+            .map(|function| (*function).into())
+            .collect(),
+        ..QueryRequest::default()
+    };
+    RequestBatchItem::new(Operation::Query, request.encode(version).unwrap())
+}
+
+fn bytes(request: &RequestMessage) -> Vec<u8> {
+    ttlv::encode(&request.encode().unwrap()).unwrap()
+}
+
+/// The response to these bytes, which is always a response the library
+/// reads, with its *Time Stamp* and its *Server Correlation Value*.
+fn answer_to(responder: &Responder, client: &str, request: &[u8]) -> ResponseMessage {
+    let response = responder.respond(client, request);
+    let response = ResponseMessage::decode(&ttlv::decode(&response).unwrap()).unwrap();
+    assert!(response.header.time_stamp > 1_700_000_000);
+    assert!(response.header.server_correlation_value.is_some());
+    response
+}
+
+fn send(responder: &Responder, request: &RequestMessage) -> ResponseMessage {
+    let response = answer_to(responder, "lab", &bytes(request));
+    assert_eq!(response.header.version, request.header.version);
+    response
+}
+
+fn reasons(response: &ResponseMessage) -> Vec<Option<ResultReason>> {
+    let reason = |item: &ResponseBatchItem| item.result_reason.and_then(Enumerated::known);
+    response.batch_items.iter().map(reason).collect()
+}
+
+/// The one reason of a request that was refused whole.
+fn refusal(response: &ResponseMessage) -> ResultReason {
+    assert_eq!(response.batch_items.len(), 1);
+    assert_eq!(response.batch_items[0].operation, None);
+    reasons(response)[0].unwrap()
+}
+
+/// The item at `path` under `tree`, to change a message the library would
+/// not write.
+fn at<'a>(tree: &'a mut Ttlv, path: &[Tag]) -> &'a mut Ttlv {
+    let Some((first, rest)) = path.split_first() else {
+        return tree;
+    };
+    let Value::Structure(children) = &mut tree.value else {
+        panic!("not a structure");
+    };
+    let child = children.iter_mut().find(|child| child.tag == *first);
+    at(child.expect("no such field"), rest)
+}
+
+const VERSION: [Tag; 2] = [Tag::RequestHeader, Tag::ProtocolVersion];
+
+/// A request that says it is of a version the library does not write.
+fn of_version(major: i32, minor: i32) -> Vec<u8> {
+    let request = request(Version::V2_0, vec![item(Operation::DiscoverVersions)]);
+    let mut tree = request.encode().unwrap();
+    let version = at(&mut tree, &VERSION);
+    at(version, &[Tag::ProtocolVersionMajor]).value = Value::Integer(major);
+    at(version, &[Tag::ProtocolVersionMinor]).value = Value::Integer(minor);
+    ttlv::encode(&tree).unwrap()
+}
+
+#[test]
+fn every_response_has_a_time_stamp_and_a_correlation_value_of_its_own() {
+    let door = door();
+    for version in Version::ALL {
+        let request = request(version, vec![item(Operation::DiscoverVersions)]);
+        let first = send(&door, &request).header.server_correlation_value;
+        let second = send(&door, &request).header.server_correlation_value;
+        assert_ne!(first, second);
+        // A refusal has them too: `answer_to` looks.
+        answer_to(&door, "lab", b"not a message");
+    }
+}
+
+#[test]
+fn discover_versions_answers_what_both_speak_the_newest_first() {
+    let door = door();
+    let discover = |version, asked: &[(i32, i32)]| {
+        let request_payload = DiscoverVersionsRequest {
+            protocol_versions: asked
+                .iter()
+                .map(|(major, minor)| ProtocolVersion {
+                    major: *major,
+                    minor: *minor,
+                })
+                .collect(),
+        };
+        let payload = request_payload.encode(version).unwrap();
+        let item = RequestBatchItem::new(Operation::DiscoverVersions, payload);
+        let response = send(&door, &request(version, vec![item]));
+        let payload = response.batch_items[0].payload.clone().unwrap();
+        let versions = DiscoverVersionsResponse::decode(&payload, version).unwrap();
+        let pair = |version: &ProtocolVersion| (version.major, version.minor);
+        versions
+            .protocol_versions
+            .iter()
+            .map(pair)
+            .collect::<Vec<_>>()
+    };
+    for version in Version::ALL {
+        assert_eq!(discover(version, &[]), [(3, 0), (2, 1), (2, 0)]);
+        assert_eq!(
+            discover(version, &[(1, 4), (2, 0), (2, 1)]),
+            [(2, 1), (2, 0)]
+        );
+        // KMIP 2.1, section 6.1.16: none in common is an empty list.
+        assert_eq!(discover(version, &[(1, 4), (1, 2)]), []);
+    }
+}
+
+#[test]
+fn query_lists_the_operations_the_server_performs_and_no_other() {
+    for (door, own) in [(door(), 4), (stubbed().0, 7)] {
+        for version in Version::ALL {
+            let ask = query(version, &[QueryFunction::QueryOperations]);
+            let response = send(&door, &request(version, vec![ask]));
+            let payload = response.batch_items[0].payload.clone().unwrap();
+            let listed = QueryResponse::decode(&payload, version).unwrap().operations;
+            assert_eq!(listed.len(), own);
+            // Each operation KMIP has in this version is listed, or is not
+            // supported: never both, never neither.
+            for entry in Operation::ENTRIES {
+                if !entry.item.is_defined_in(version) {
+                    continue;
+                }
+                let response = send(&door, &request(version, vec![item(entry.item)]));
+                let unsupported =
+                    reasons(&response)[0] == Some(ResultReason::OperationNotSupported);
+                assert_eq!(
+                    listed.contains(&entry.item.into()),
+                    !unsupported,
+                    "{}",
+                    entry.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn query_answers_every_function_and_claims_nothing_it_does_not_do() {
+    let door = door();
+    for version in Version::ALL {
+        let all: Vec<_> = QueryFunction::ENTRIES
+            .iter()
+            .filter(|entry| entry.item.is_defined_in(version))
+            .map(|entry| entry.item)
+            .collect();
+        let response = send(&door, &request(version, vec![query(version, &all)]));
+        let payload = response.batch_items[0].payload.clone().unwrap();
+        let answer = QueryResponse::decode(&payload, version).unwrap();
+        assert_eq!(answer.vendor_identification.as_deref(), Some("KMIPKit"));
+        let capabilities = &answer.capability_information[0];
+        assert_eq!(capabilities.batch_undo_capability, Some(false));
+        assert_eq!(capabilities.batch_continue_capability, Some(true));
+        assert_eq!(capabilities.asynchronous_capability, Some(false));
+        assert!(answer.object_types.is_empty());
+        assert!(answer.profile_information.is_empty());
+        assert!(answer.extension_information.is_empty());
+    }
+    let mut unknown = query(Version::V2_1, &[]);
+    unknown.payload = vec![Ttlv::new(
+        Tag::QueryFunction,
+        Value::Enumeration(0x8000_0001),
+    )];
+    let response = send(&door, &request(Version::V2_1, vec![unknown]));
+    assert_eq!(reasons(&response), [Some(ResultReason::InvalidField)]);
+}
+
+#[test]
+fn interop_and_log_succeed() {
+    let door = door();
+    for version in Version::ALL {
+        let interop = InteropRequest {
+            interop_function: kmipkit::spec::InteropFunction::Begin.into(),
+            interop_identifier: "BL-M-1".to_owned(),
+        };
+        let log = LogRequest {
+            log_message: "a line\nand another".to_owned(),
+        };
+        let items = vec![
+            RequestBatchItem::new(Operation::Interop, interop.encode(version).unwrap()),
+            RequestBatchItem::new(Operation::Log, log.encode(version).unwrap()),
+        ];
+        let response = send(&door, &request(version, items));
+        assert_eq!(reasons(&response), [None, None]);
+        assert_eq!(response.batch_items[1].payload, Some(Vec::new()));
+    }
+}
+
+#[test]
+fn what_is_not_written_is_denied_whatever_the_server_can_do() {
+    let door = door();
+    for version in Version::ALL {
+        // An operation the server performs, one it does not, and one KMIP
+        // does not have: the same answer, which says nothing of which.
+        for operation in [
+            Operation::Query.into(),
+            Operation::Create.into(),
+            Enumerated::Unknown(0x8000_0001),
+        ] {
+            let request = request(version, vec![RequestBatchItem::new(operation, Vec::new())]);
+            let response = answer_to(&door, "nobody", &bytes(&request));
+            assert_eq!(reasons(&response), [Some(ResultReason::PermissionDenied)]);
+        }
+    }
+}
+
+#[test]
+fn a_version_that_is_not_spoken_gets_an_error_in_the_nearest_one() {
+    let door = door();
+    // KMIP 1.x is answered, in 2.0, and the connection stays: decision 0013.
+    for (asked, answered) in [
+        ((1, 0), Version::V2_0),
+        ((1, 4), Version::V2_0),
+        ((2, 7), Version::V2_1),
+        ((3, 1), Version::V3_0),
+        ((9, 0), Version::V3_0),
+        ((0, 0), Version::V2_0),
+        ((-1, 0), Version::V2_0),
+    ] {
+        let response = answer_to(&door, "lab", &of_version(asked.0, asked.1));
+        assert_eq!(response.header.version, answered, "{asked:?}");
+        assert_eq!(refusal(&response), ResultReason::UnsupportedProtocolVersion);
+    }
+}
+
+#[test]
+fn what_is_not_a_request_is_refused_and_never_a_panic() {
+    let door = door();
+    let good = request(Version::V2_1, vec![item(Operation::DiscoverVersions)]);
+    let good_bytes = bytes(&good);
+    let refused = |request: &[u8]| refusal(&answer_to(&door, "lab", request));
+    let invalid = ResultReason::InvalidMessage;
+    // Nothing, noise, and a message cut at every length.
+    assert_eq!(refused(b""), invalid);
+    assert_eq!(refused(&[0xFF; 64]), invalid);
+    for length in 0..good_bytes.len() {
+        assert_eq!(refused(&good_bytes[..length]), invalid, "cut at {length}");
+    }
+    // A length that lies, in the message and inside it.
+    for offset in [4, 12, 20] {
+        for length in [0, 1, 7, 0x7FFF_FFFF, 0xFFFF_FFFF_u32] {
+            let mut lying = good_bytes.clone();
+            lying[offset..offset + 4].copy_from_slice(&length.to_be_bytes());
+            assert_eq!(refused(&lying), invalid, "length {length} at {offset}");
+        }
+    }
+    // A response, where a request goes.
+    let response = door.respond("lab", &good_bytes);
+    assert_eq!(refused(&response), invalid);
+    // A *Batch Count* that is not the number of items.
+    for count in [0, 2, -1, i32::MAX] {
+        let mut tree = good.encode().unwrap();
+        at(&mut tree, &[Tag::RequestHeader, Tag::BatchCount]).value = Value::Integer(count);
+        let answer = answer_to(&door, "lab", &ttlv::encode(&tree).unwrap());
+        assert_eq!(refusal(&answer), invalid, "count {count}");
+        assert_eq!(answer.header.version, Version::V2_1);
+    }
+    // No items at all.
+    let mut tree = good.encode().unwrap();
+    if let Value::Structure(children) = &mut tree.value {
+        children.truncate(1);
+    }
+    at(&mut tree, &[Tag::RequestHeader, Tag::BatchCount]).value = Value::Integer(0);
+    assert_eq!(refused(&ttlv::encode(&tree).unwrap()), invalid);
+}
+
+#[test]
+fn what_kmip_3_0_dropped_is_refused_in_3_0() {
+    // KMIP 3.0, sections 8.1.2 and 8.1.3: no *Batch Count*, *Batch Order
+    // Option* or *Unique Batch Item ID*.
+    let door = door();
+    let good = request(Version::V3_0, vec![item(Operation::DiscoverVersions)]);
+    for (field, value) in [
+        (Tag::BatchCount, Value::Integer(1)),
+        (Tag::BatchOrderOption, Value::Boolean(true)),
+    ] {
+        let mut tree = good.encode().unwrap();
+        if let Value::Structure(header) = &mut at(&mut tree, &[Tag::RequestHeader]).value {
+            header.push(Ttlv::new(field, value));
+        }
+        let answer = answer_to(&door, "lab", &ttlv::encode(&tree).unwrap());
+        assert_eq!(refusal(&answer), ResultReason::InvalidMessage);
+        assert_eq!(answer.header.version, Version::V3_0);
+    }
+    let mut tree = good.encode().unwrap();
+    if let Value::Structure(item) = &mut at(&mut tree, &[Tag::BatchItem]).value {
+        item.insert(
+            1,
+            Ttlv::new(Tag::UniqueBatchItemId, Value::ByteString(vec![1])),
+        );
+    }
+    let answer = answer_to(&door, "lab", &ttlv::encode(&tree).unwrap());
+    assert_eq!(refusal(&answer), ResultReason::InvalidMessage);
+    // And its responses have none of the three.
+    let response = door.respond("lab", &bytes(&good));
+    let mut tree = ttlv::decode(&response).unwrap();
+    assert!(
+        tree.child(Tag::ResponseHeader)
+            .unwrap()
+            .child(Tag::BatchCount)
+            .is_none()
+    );
+    assert!(
+        at(&mut tree, &[Tag::BatchItem])
+            .child(Tag::UniqueBatchItemId)
+            .is_none()
+    );
+    // KMIP 2.x has them: the count in the header, and an identifier per
+    // item of a batch, or the request is not valid (KMIP 2.1, sections 9.5
+    // and 9.21).
+    for version in [Version::V2_0, Version::V2_1] {
+        let mut several = request(
+            version,
+            vec![item(Operation::Query), item(Operation::Query)],
+        );
+        let response = door.respond("lab", &bytes(&several));
+        let tree = ttlv::decode(&response).unwrap();
+        let count = tree
+            .child(Tag::ResponseHeader)
+            .unwrap()
+            .child(Tag::BatchCount);
+        assert_eq!(count.unwrap().value, Value::Integer(2));
+        several.batch_items[1].unique_batch_item_id = None;
+        let mut tree = RequestMessage::new(version, vec![item(Operation::Query)])
+            .encode()
+            .unwrap();
+        if let Value::Structure(children) = &mut tree.value {
+            children.push(children[1].clone());
+        }
+        at(&mut tree, &[Tag::RequestHeader, Tag::BatchCount]).value = Value::Integer(2);
+        let answer = answer_to(&door, "lab", &ttlv::encode(&tree).unwrap());
+        assert_eq!(refusal(&answer), ResultReason::InvalidMessage);
+    }
+}
+
+#[test]
+fn the_limits_of_a_request_are_kept() {
+    let door = door();
+    let limit = ResultReason::ServerLimitExceeded;
+    for version in Version::ALL {
+        // Nine items where eight are the most.
+        let many = request(version, vec![item(Operation::DiscoverVersions); 9]);
+        let answer = send(&door, &many);
+        assert_eq!(refusal(&answer), limit);
+        let eight = request(version, vec![item(Operation::DiscoverVersions); 8]);
+        assert_eq!(send(&door, &eight).batch_items.len(), 8);
+    }
+    // Structures nested deeper than 32.
+    let mut deep = Ttlv::structure(Tag::RequestPayload, Vec::new());
+    for _ in 0..40 {
+        deep = Ttlv::structure(Tag::RequestPayload, vec![deep]);
+    }
+    let deep = ttlv::encode(&deep).unwrap();
+    assert_eq!(refusal(&answer_to(&door, "lab", &deep)), limit);
+    // More bytes than 64 KiB, whether the connection reads them or not.
+    let large = vec![0; 64 * 1024 + 1];
+    assert_eq!(refusal(&answer_to(&door, "lab", &large)), limit);
+    let mut header = [0x42, 0x00, 0x78, 0x01, 0, 0, 0, 0];
+    header[4..].copy_from_slice(&(64 * 1024_u32).to_be_bytes());
+    let error = ttlv::message_length(&header, &door.limits).unwrap_err();
+    let unread = door.refuse_unread(&error);
+    let unread = ResponseMessage::decode(&ttlv::decode(&unread).unwrap()).unwrap();
+    assert_eq!(refusal(&unread), limit);
+    assert!(unread.header.server_correlation_value.is_some());
+}
+
+#[test]
+fn a_batch_is_performed_in_order_and_each_item_keeps_its_identifier() {
+    let (door, _) = stubbed();
+    for version in Version::ALL {
+        let operations = [
+            Operation::Query,
+            Operation::Create,
+            Operation::DiscoverVersions,
+        ];
+        let mut batch = request(version, operations.map(item).to_vec());
+        // Told that any order will do, the server keeps this one.
+        if Tag::BatchOrderOption.is_defined_in(version) {
+            batch.header.batch_order_option = Some(false);
+        }
+        let response = send(&door, &batch);
+        assert_eq!(reasons(&response), [None, None, None]);
+        for (asked, answered) in batch.batch_items.iter().zip(&response.batch_items) {
+            assert_eq!(answered.operation, Some(asked.operation));
+            assert_eq!(answered.unique_batch_item_id, asked.unique_batch_item_id);
+        }
+    }
+}
+
+#[test]
+fn a_failure_stops_the_batch_unless_told_to_continue() {
+    let (door, _) = stubbed();
+    for version in Version::ALL {
+        let operations = [Operation::Query, Operation::Destroy, Operation::Query];
+        let failed = Some(ResultReason::GeneralFailure);
+        // *Stop*, said or not: the third item is not performed and has no
+        // response.
+        for option in [None, Some(BatchErrorContinuationOption::Stop)] {
+            let mut batch = request(version, operations.map(item).to_vec());
+            batch.header.batch_error_continuation_option = option.map(Into::into);
+            assert_eq!(reasons(&send(&door, &batch)), [None, failed]);
+        }
+        let mut batch = request(version, operations.map(item).to_vec());
+        batch.header.batch_error_continuation_option =
+            Some(BatchErrorContinuationOption::Continue.into());
+        let response = send(&door, &batch);
+        assert_eq!(reasons(&response), [None, failed, None]);
+        assert_eq!(
+            response.batch_items[2].unique_batch_item_id,
+            batch.batch_items[2].unique_batch_item_id
+        );
+    }
+}
+
+#[test]
+fn undo_is_refused_and_nothing_is_performed() {
+    let (door, stub) = stubbed();
+    for version in Version::ALL {
+        let mut batch = request(version, vec![item(Operation::Create), item(Operation::Get)]);
+        batch.header.batch_error_continuation_option =
+            Some(BatchErrorContinuationOption::Undo.into());
+        let response = send(&door, &batch);
+        let refused = Some(ResultReason::FeatureNotSupported);
+        assert_eq!(reasons(&response), [refused, refused]);
+        assert_eq!(
+            response.batch_items[1].operation,
+            Some(Operation::Get.into())
+        );
+        assert_eq!(
+            response.batch_items[1].unique_batch_item_id,
+            batch.batch_items[1].unique_batch_item_id
+        );
+    }
+    assert_eq!(stub.made.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn what_a_header_asks_for_and_the_server_does_not_do_is_refused() {
+    let (door, stub) = stubbed();
+    for version in Version::ALL {
+        let mut with_password = request(version, vec![item(Operation::Create)]);
+        with_password.header.credentials = vec![Credential::UsernameAndPassword {
+            username: "someone".to_owned(),
+            password: Some("its password".into()),
+        }];
+        let response = send(&door, &with_password);
+        assert_eq!(
+            reasons(&response),
+            [Some(ResultReason::AuthenticationNotSuccessful)]
+        );
+        assert!(!format!("{response:?}").contains("its password"));
+
+        let mut asynchronous = request(version, vec![item(Operation::Create)]);
+        asynchronous.header.asynchronous_indicator = Some(AsynchronousIndicator::Mandatory.into());
+        let response = send(&door, &asynchronous);
+        assert_eq!(
+            reasons(&response),
+            [Some(ResultReason::FeatureNotSupported)]
+        );
+        asynchronous.header.asynchronous_indicator = Some(AsynchronousIndicator::Optional.into());
+        asynchronous.batch_items[0].operation = Operation::Query.into();
+        assert_eq!(reasons(&send(&door, &asynchronous)), [None]);
+
+        let extension = |critical| MessageExtension {
+            vendor_identification: "someone".to_owned(),
+            criticality_indicator: critical,
+            vendor_extension: Vec::new(),
+        };
+        // KMIP 2.1, section 9.13: a critical extension that is not
+        // understood rejects the entire message, wherever it is.
+        let mut extended = request(
+            version,
+            vec![item(Operation::Create), item(Operation::Query)],
+        );
+        extended.batch_items[1].message_extensions = vec![extension(false)];
+        assert_eq!(reasons(&send(&door, &extended)), [None, None]);
+        extended.batch_items[1].message_extensions = vec![extension(true)];
+        let unknown = Some(ResultReason::UnknownMessageExtension);
+        assert_eq!(reasons(&send(&door, &extended)), [unknown, unknown]);
+    }
+    // The one batch that was not refused, in each version.
+    assert_eq!(stub.made.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn the_placeholder_goes_from_one_item_to_the_next_and_not_to_the_next_request() {
+    let (door, stub) = stubbed();
+    for version in Version::ALL {
+        stub.found.lock().unwrap().clear();
+        let operations = [
+            Operation::Get,
+            Operation::Create,
+            Operation::Get,
+            Operation::Create,
+            Operation::Get,
+        ];
+        let mut batch = request(version, operations.map(item).to_vec());
+        batch.header.batch_error_continuation_option =
+            Some(BatchErrorContinuationOption::Continue.into());
+        let response = send(&door, &batch);
+        let missing = Some(ResultReason::ObjectNotFound);
+        assert_eq!(reasons(&response), [missing, None, None, None, None]);
+        // The request after it starts with none (KMIP 2.1, section 6.1).
+        let response = send(&door, &request(version, vec![item(Operation::Get)]));
+        assert_eq!(reasons(&response), [missing]);
+        let found = stub.found.lock().unwrap();
+        assert_eq!(found[0], None);
+        assert!(found[1].is_some() && found[2].is_some());
+        assert_ne!(
+            found[1], found[2],
+            "the second Create replaces what the first left"
+        );
+        assert_eq!(found[3], None);
+    }
+}
+
+#[test]
+fn a_response_is_never_larger_than_the_client_asked() {
+    let door = door();
+    let too_large = Some(ResultReason::ResponseTooLarge);
+    for version in Version::ALL {
+        let all: Vec<_> = QueryFunction::ENTRIES
+            .iter()
+            .filter(|entry| entry.item.is_defined_in(version))
+            .map(|entry| entry.item)
+            .collect();
+        let mut asked = request(version, vec![query(version, &all)]);
+        let whole = door.respond("lab", &bytes(&asked)).len();
+        // One byte less than it needs: the item fails, with its operation.
+        asked.header.maximum_response_size = Some(whole as i32 - 1);
+        let response = send(&door, &asked);
+        assert_eq!(reasons(&response), [too_large]);
+        assert_eq!(
+            response.batch_items[0].operation,
+            Some(Operation::Query.into())
+        );
+        // Exactly what it needs.
+        asked.header.maximum_response_size = Some(whole as i32);
+        assert_eq!(reasons(&send(&door, &asked)), [None]);
+        assert_eq!(door.respond("lab", &bytes(&asked)).len(), whole);
+
+        // In a batch, only the item that does not fit fails, and the batch
+        // stops there, or goes on if told to.
+        let log = LogRequest {
+            log_message: "small".to_owned(),
+        };
+        let small = RequestBatchItem::new(Operation::Log, log.encode(version).unwrap());
+        let mut batch = request(version, vec![small.clone(), query(version, &all)]);
+        let two = door.respond("lab", &bytes(&batch)).len() as i32;
+        batch = request(version, vec![small.clone(), query(version, &all), small]);
+        batch.header.maximum_response_size = Some(two - 1);
+        assert_eq!(reasons(&send(&door, &batch)), [None, too_large]);
+        batch.header.batch_error_continuation_option =
+            Some(BatchErrorContinuationOption::Continue.into());
+        assert_eq!(reasons(&send(&door, &batch)), [None, too_large, None]);
+        assert!(door.respond("lab", &bytes(&batch)).len() < two as usize);
+        // A size not even the failure fits in: the failure is all there is
+        // to say, and the batch ends with it, told to continue or not.
+        for size in [0, -1, i32::MIN, 64] {
+            batch.header.maximum_response_size = Some(size);
+            assert_eq!(reasons(&send(&door, &batch)), [too_large]);
+        }
+    }
+}
+
+/// A small generator of numbers, the same on every run: xorshift64.
+struct Numbers(u64);
+
+impl Numbers {
+    fn next(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % below.max(1) as u64) as usize
+    }
+}
+
+#[test]
+fn requests_damaged_at_random_are_always_answered() {
+    let (door, _) = stubbed();
+    let mut seeds = Vec::new();
+    for version in Version::ALL {
+        let all = [
+            QueryFunction::QueryOperations,
+            QueryFunction::QueryCapabilities,
+        ];
+        let operations = [Operation::Create, Operation::Get, Operation::Destroy];
+        let mut items = operations.map(item).to_vec();
+        items.push(query(version, &all));
+        let mut batch = request(version, items);
+        batch.header.maximum_response_size = Some(4096);
+        batch.header.client_correlation_value = Some("a test".to_owned());
+        batch.header.batch_error_continuation_option =
+            Some(BatchErrorContinuationOption::Continue.into());
+        seeds.push(bytes(&batch));
+        seeds.push(bytes(&request(
+            version,
+            vec![item(Operation::DiscoverVersions)],
+        )));
+    }
+    let mut numbers = Numbers(0x2545_F491_4F6C_DD1D);
+    for round in 0..20_000 {
+        let mut damaged = seeds[round % seeds.len()].clone();
+        for _ in 0..=numbers.next(4) {
+            let at = numbers.next(damaged.len());
+            match numbers.next(6) {
+                0 => damaged.truncate(at),
+                1 => damaged.extend_from_within(at..),
+                2 if !damaged.is_empty() => damaged[at] ^= 1 << numbers.next(8),
+                3 if !damaged.is_empty() => damaged[at] = numbers.next(256) as u8,
+                // A length, where lengths are: the second half of a header.
+                4 if damaged.len() >= 8 => {
+                    let header = at / 8 * 8 % (damaged.len() - 7);
+                    let length = (numbers.next(1 << 20) as u32).to_be_bytes();
+                    damaged[header + 4..header + 8].copy_from_slice(&length);
+                }
+                _ => damaged.insert(at, numbers.next(256) as u8),
+            }
+        }
+        // `answer_to` fails the test unless the response is one.
+        let response = answer_to(&door, "lab", &damaged);
+        assert!(!response.batch_items.is_empty());
+    }
+}

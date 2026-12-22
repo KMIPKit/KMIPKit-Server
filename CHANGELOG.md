@@ -49,3 +49,18 @@ released yet.
   [`docs/catalogue.md`](docs/catalogue.md) describes it.
 - The tests of the catalogue need a PostgreSQL and fail without one:
   `scripts/test-postgres.sh start` runs it in a container.
+- **The server starts.** `kmipkit-server run <file>` reads a configuration
+  file in YAML, listens on TLS with client certificates and answers
+  *Discover Versions*, *Query*, *Interop* and *Log* in KMIP 2.0, 2.1 and
+  3.0; any other operation is answered *Operation Not Supported*, and a
+  request in KMIP 1.x an error, not a closed connection. A client is a
+  certificate enrolled by its fingerprint, or by its issuer and subject,
+  and may ask for the operations written for it and no other. Limits, each
+  a setting: connections in all and per client, the size of a request, the
+  items of a batch, the depth of a structure, the time of the handshake,
+  of silence and of stopping. `SIGTERM` and `SIGINT` stop it after what it
+  is answering. `kmipkit-server validate <file>` checks a file and starts
+  nothing. The server holds no keys yet, and does not open the catalogue
+  yet. It says it is not for production each time it starts.
+  [`docs/configuration.md`](docs/configuration.md) has every setting,
+  the ones of the catalogue too (decisions 0013, 0014 and 0015).
