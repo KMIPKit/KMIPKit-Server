@@ -1,0 +1,102 @@
+# Contributing to KMIPKit-Server
+
+A vulnerability is not reported here: see [`SECURITY.md`](SECURITY.md).
+Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md).
+
+## Code from outside cannot be merged yet
+
+**Until a contributor agreement exists, nothing written by someone outside
+the project is merged. In any folder.**
+
+- Why: the core is offered under the AGPL and under a commercial licence.
+  To offer it under a second licence, the project must hold every right to
+  its code. The `Signed-off-by` line of a commit says where the code comes
+  from; it does not give that permission.
+- The agreement will be written when the first contributor arrives. This
+  page will say so, and how to sign it.
+- A pull request from outside is welcome as a proposal: it is read and
+  answered, and stays unmerged. Its code is not copied by hand either.
+- **Reports of bugs and ideas are not code, and are accepted**: open an
+  issue.
+- Version bumps of dependencies made by a robot are not contributions in
+  this sense.
+
+The reasons are in
+[decision 0002](docs/decisions/0002-licences-the-apache-boundary-and-outside-contributions.md).
+The rest of this page is how the repository works, for those who can
+commit to it today and for those who will later.
+
+## Requirements
+
+Rust 1.94 or later, OpenSSL with its headers and a C compiler (the
+[`kmipkit`](https://github.com/garaguv/KMIPKit) library, which the server
+is built on, uses OpenSSL).
+
+## Licences, by folder
+
+| Folder | Licence |
+|---|---|
+| `contract/` | Apache-2.0 |
+| Everything else: `server/`, `plugins/`, `xtask/` | AGPL-3.0-only |
+
+- Each package writes its licence in its own `Cargo.toml`, with
+  `publish = false` until it is released.
+- What is in `contract/` never depends on a package outside `contract/`.
+- A dependency from outside has a permissive licence, one of the list in
+  [`deny.toml`](deny.toml): with a GPL dependency the core could not be
+  offered under another licence.
+
+`cargo xtask check` checks the first two, and `cargo deny check` the third.
+
+## Rules
+
+- No `unsafe` code.
+- No KMIP number written by hand: tags, enumeration values and masks come
+  from `kmipkit::spec`.
+- What may hold a secret is a `kmipkit` `Secret`.
+- Nothing that arrives from outside (a client, a backend, a file) makes
+  the server crash: it ends in an error.
+- What `kmipkit` lacks is added in KMIPKit, with its own pull request, and
+  never copied here
+  ([decision 0006](docs/decisions/0006-how-the-server-depends-on-kmipkit.md)).
+- Code written for one server or one device has a note that starts with
+  `INTEROP` and says which, and why.
+- What the operator decides is a setting, with a default and its row in
+  `docs/configuration.md`.
+- A new dependency is a decision, written in
+  [`docs/decisions/`](docs/decisions/README.md).
+- A change comes with its tests, updates the documentation it makes false,
+  and adds its line under *Unreleased* in [`CHANGELOG.md`](CHANGELOG.md).
+- Documentation is in plain English: short sentences, the concrete thing
+  first. A decision has its own numbered record; a record is never
+  rewritten to change a decision, a new one supersedes it.
+
+## Local checks
+
+What CI runs (`.github/workflows/ci.yml`):
+
+```bash
+cargo fmt --all --check
+cargo xtask check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo test --workspace --locked
+cargo deny check        # cargo install --locked cargo-deny
+```
+
+`git config core.hooksPath .githooks` turns on a hook that runs the first
+two before each push.
+
+## Branches, commits and pull requests
+
+- One piece of work, one branch, one pull request to `main`. The branch is
+  named `feature/...`, `fix/...`, `doc/...` or `chore/...`.
+- A commit message, as `git log` shows it: a first line that says what the
+  change does, in a plain sentence, short, with no full stop. A blank line;
+  then why, as long as it needs.
+- **Every commit is signed off**: it ends with
+  `Signed-off-by: Name <address>`, with the address of the commit's author
+  (`git commit -s`). It certifies the
+  [Developer Certificate of Origin 1.1](https://developercertificate.org).
+  The job `sign-off (DCO)` of CI fails a pull request with a commit that
+  lacks it.
