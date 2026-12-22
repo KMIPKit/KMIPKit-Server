@@ -52,7 +52,9 @@ fn not_supported<T>(call: &str) -> Result<T, BackendError> {
 /// - **The deadline.** After [`Context::deadline`] the answer is of no use.
 ///   Inside the server nothing can cut a call short: a backend that does not
 ///   look at the deadline makes the client wait. A call that arrives with
-///   the deadline already passed answers at once, and does nothing.
+///   the deadline already passed answers at once, and does nothing:
+///   [`Unavailable`](ErrorKind::Unavailable). A call the deadline cuts half
+///   way answers [`OutcomeUnknown`](ErrorKind::OutcomeUnknown).
 /// - **Errors.** Every [`ErrorKind`] but
 ///   [`OutcomeUnknown`](ErrorKind::OutcomeUnknown) promises that nothing
 ///   changed in the backend.
@@ -220,7 +222,7 @@ pub trait Backend: Send + Sync {
     /// [`Capabilities::listing`].
     ///
     /// `after` is the [`KeyPage::next`] of the page before, or `None` to
-    /// start. A page has at most `limit` keys.
+    /// start. A page has at most `limit` keys, and `limit` is at least 1.
     fn list_keys(
         &self,
         ctx: &Context<'_>,

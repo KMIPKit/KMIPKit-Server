@@ -7,7 +7,8 @@ the keys and does the cryptography.
 
 > **Not for production.** Do not put production keys behind it. It is a
 > laboratory server, with no external audit and one maintainer. Today it is
-> not even that: the repository is a skeleton, and its packages are empty.
+> not even that: the repository has the contract of the plugins, as a
+> draft, and no server yet.
 
 Read this first:
 
@@ -71,3 +72,9 @@ A vulnerability is reported in private, never in an issue:
 The decisions behind the design, each with its reasons, are in
 [`docs/decisions/`](docs/decisions/README.md). What changes is in
 [`CHANGELOG.md`](CHANGELOG.md).
+
+The contract a plugin is written against is the package `kmipkit-plugin`,
+documented in its code: `cargo doc --no-deps -p kmipkit-plugin --open`. It
+is version 0.1, a draft that may still change;
+[`docs/contract-notes.md`](docs/contract-notes.md) says what changed in it
+and why.

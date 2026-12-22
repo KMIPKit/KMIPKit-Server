@@ -337,8 +337,10 @@ fn compromised() -> StateChange {
     }
 }
 
+type Check = fn(&mut Run<'_>) -> Checked;
+
 /// The checks, in order, each with what it checks.
-pub(crate) const CHECKS: [(&str, fn(&mut Run<'_>) -> Checked); 11] = [
+pub(crate) const CHECKS: [(&str, Check); 11] = [
     (
         "What is declared works, and what is not declared answers NotSupported",
         declared_works,

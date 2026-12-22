@@ -380,9 +380,9 @@ pub struct KeyFacts {
     pub digests: Vec<Digest>,
     /// The name of the key in the backend, for people to read.
     pub backend_id: Option<String>,
-    /// The values of the KMIP attributes the backend keeps itself
-    /// ([`Capabilities::keeps`]). If somebody changed one behind the
-    /// server's back, the server sees it here.
+    /// The KMIP attributes the backend stores for this key, with their
+    /// values: at least those of [`Capabilities::keeps`]. If somebody
+    /// changed one behind the server's back, the server sees it here.
     pub kept: Vec<Attribute>,
 }
 
