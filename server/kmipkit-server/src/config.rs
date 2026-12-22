@@ -1,0 +1,372 @@
+//! The configuration file: YAML, read whole and checked before anything
+//! starts. `docs/configuration.md` describes it.
+//!
+//! A key that is not known is an error, and so is a file with a secret
+//! that others than its owner can read. No error quotes a value of the
+//! file: it names the key.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use kmipkit::spec::{Enumeration, Operation};
+use kmipkit_server_core::door::{Clients, Enrolment, Limits, Settings, WrittenPermissions};
+use kmipkit_server_postgres::PostgresConfig;
+use saphyr_parser::{Event, Parser, ScalarStyle};
+
+/// What the file says.
+pub struct Config {
+    /// Where the server listens, as whom, and its limits.
+    pub door: Settings,
+    /// The certificates that are clients.
+    pub clients: Clients,
+    /// What each client may do.
+    pub permissions: WrittenPermissions,
+    /// Where the catalogue is.
+    pub catalogue: PostgresConfig,
+    /// How much the server logs.
+    pub log_level: log::LevelFilter,
+}
+
+/// Reads the file. An error says the file, the key and what is wrong.
+pub fn load(path: &Path) -> Result<Config, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()));
+    let folder = path.parent().unwrap_or(Path::new("."));
+    text.and_then(|text| {
+        read(&text, folder).map_err(|error| format!("{}: {error}", path.display()))
+    })
+}
+
+fn read(text: &str, folder: &Path) -> Result<Config, String> {
+    let mut file = Section::of(String::new(), parse(text)?)?;
+
+    let mut listen = file.section("listen")?.ok_or("listen: is missing")?;
+    let key_file = listen.file("key_file", folder)?;
+    private(&key_file).map_err(|why| listen.wrong("key_file", &why))?;
+    let mut door = Settings {
+        address: listen.required("address")?,
+        certificate_file: listen.file("certificate_file", folder)?,
+        key_file,
+        client_ca_file: listen.file("client_ca_file", folder)?,
+        limits: Limits::default(),
+    };
+    listen.end()?;
+
+    if let Some(mut limits) = file.section("limits")? {
+        let all = &mut door.limits;
+        let most = usize::MAX as u64;
+        let counts = [
+            ("max_connections", &mut all.max_connections, most),
+            (
+                "max_connections_per_client",
+                &mut all.max_connections_per_client,
+                most,
+            ),
+            // A length of TTLV has 32 bits.
+            (
+                "max_request_bytes",
+                &mut all.max_request_bytes,
+                u64::from(u32::MAX),
+            ),
+            ("max_batch_items", &mut all.max_batch_items, most),
+            // No deeper than the library reads, whatever it is told.
+            (
+                "max_depth",
+                &mut all.max_depth,
+                kmipkit::ttlv::Limits::DEEPEST as u64,
+            ),
+        ];
+        for (key, count, most) in counts {
+            if let Some(given) = limits.number(key, most)? {
+                *count = given as usize;
+            }
+        }
+        let times = [
+            ("handshake_timeout_seconds", &mut all.handshake_timeout),
+            ("idle_timeout_seconds", &mut all.idle_timeout),
+            ("shutdown_timeout_seconds", &mut all.shutdown_timeout),
+        ];
+        for (key, time) in times {
+            if let Some(seconds) = limits.number(key, DAY)? {
+                *time = Duration::from_secs(seconds);
+            }
+        }
+        limits.end()?;
+    }
+
+    let authorities = std::fs::read(&door.client_ca_file);
+    let authorities = authorities.map_err(|e| format!("listen.client_ca_file: {e}"))?;
+    let (mut clients, mut permissions) = (Clients::default(), WrittenPermissions::default());
+    let mut seen = Vec::new();
+    for (number, client) in file.list("clients")?.into_iter().enumerate() {
+        let mut client = Section::of(format!("clients[{number}]"), client)?;
+        let name = client.required("name")?;
+        let fingerprint = client.text("certificate_sha256")?;
+        let like = client.text("issuer_and_subject_of")?;
+        let (key, enrolment) = match (fingerprint, like) {
+            (Some(fingerprint), None) => {
+                let key = "certificate_sha256";
+                (
+                    key,
+                    Enrolment::fingerprint(&fingerprint)
+                        .map(|e| (e, fingerprint.replace(':', "").to_lowercase())),
+                )
+            }
+            (None, Some(like)) => {
+                let key = "issuer_and_subject_of";
+                let pem = std::fs::read(folder.join(&like)).map_err(|e| e.to_string());
+                let enrolment =
+                    pem.and_then(|pem| Enrolment::issuer_and_subject_of(&pem, &authorities));
+                (key, enrolment.map(|e| (e, like)))
+            }
+            _ => {
+                let why = "give certificate_sha256 or issuer_and_subject_of, one of the two";
+                return Err(client.wrong("name", why));
+            }
+        };
+        let (enrolment, certificate) = enrolment.map_err(|why| client.wrong(key, &why))?;
+        if seen.contains(&name) || seen.contains(&certificate) {
+            return Err(client.wrong("name", "this client, or its certificate, is written twice"));
+        }
+        let mut operations = Vec::new();
+        for operation in client.list("operations")? {
+            let known = match &operation {
+                Node::Text(name, _) => Operation::from_wire_name(name),
+                _ => None,
+            };
+            let unknown = "not an operation of KMIP, written as in JSON and XML: DiscoverVersions";
+            operations.push(known.ok_or_else(|| client.wrong("operations", unknown))?);
+        }
+        client.end()?;
+        clients.enrol(&name, enrolment);
+        permissions.allow(&name, operations);
+        seen.extend([name, certificate]);
+    }
+
+    let mut section = file.section("catalogue")?.ok_or("catalogue: is missing")?;
+    let password_file = section.file("password_file", folder)?;
+    let password = secret(&password_file).map_err(|why| section.wrong("password_file", &why))?;
+    let (host, database) = (section.required("host")?, section.required("database")?);
+    let mut catalogue = PostgresConfig::new(host, database, section.required("user")?, password);
+    if let Some(port) = section.number("port", u64::from(u16::MAX))? {
+        catalogue.port = port as u16;
+    }
+    if let Some(schema) = section.text("schema")? {
+        catalogue.schema = schema;
+    }
+    if let Some(ca_file) = section.text("ca_file")? {
+        catalogue.ca_file = Some(folder.join(ca_file));
+    }
+    if let Some(seconds) = section.number("connect_timeout_seconds", DAY)? {
+        catalogue.connect_timeout = Duration::from_secs(seconds);
+    }
+    if let Some(connections) = section.number("idle_connections", 1024)? {
+        catalogue.idle_connections = connections as usize;
+    }
+    section.end()?;
+
+    let log_level = match file.text("log_level")? {
+        None => log::LevelFilter::Info,
+        Some(level) => level
+            .parse()
+            .map_err(|_| "log_level: one of off, error, warn, info, debug and trace")?,
+    };
+    file.end()?;
+    Ok(Config {
+        door,
+        clients,
+        permissions,
+        catalogue,
+        log_level,
+    })
+}
+
+/// The longest time a setting can say, in seconds.
+const DAY: u64 = 24 * 60 * 60;
+
+/// Refuses a file that holds a secret and that others than its owner can
+/// read or write.
+fn private(path: &Path) -> Result<(), String> {
+    let file = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if !file.is_file() {
+        return Err("it is not a file".to_owned());
+    }
+    if file.permissions().mode() & 0o077 != 0 {
+        return Err("others than its owner can open it: chmod 600".to_owned());
+    }
+    Ok(())
+}
+
+/// The secret in a file of its own: its one line.
+fn secret(path: &Path) -> Result<kmipkit::Secret<String>, String> {
+    private(path)?;
+    let text = std::fs::read(path).map_err(|error| error.to_string())?;
+    // Erased with the rest if it is refused.
+    let text = kmipkit::Secret::new(text);
+    let line = std::str::from_utf8(&text).map_err(|_| "it is not text in UTF-8")?;
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() || line.contains('\n') {
+        return Err("it must hold one line, and nothing else".to_owned());
+    }
+    Ok(line.into())
+}
+
+/// A value of the file.
+enum Node {
+    /// A text, and whether it was written without quotes.
+    Text(String, bool),
+    List(Vec<Node>),
+    Map(Vec<(String, Node)>),
+}
+
+/// The file as a tree. Plain YAML and nothing else: one document, no
+/// anchors, aliases or tags, no key written twice.
+fn parse(text: &str) -> Result<Node, String> {
+    let mut events = Parser::new_from_str(text).map(|event| match event {
+        Ok((event, span)) => Ok((event, span.start.line())),
+        Err(error) => Err(format!("line {}: {}", error.marker().line(), error.info())),
+    });
+    let mut next = || events.next().unwrap_or(Ok((Event::StreamEnd, 0)));
+    let mut document = None;
+    loop {
+        match next()? {
+            (Event::StreamStart | Event::DocumentStart(_) | Event::DocumentEnd, _) => {}
+            (Event::StreamEnd, _) => return document.ok_or("the file is empty".to_owned()),
+            (_, line) if document.is_some() => {
+                return Err(format!("line {line}: a second document"));
+            }
+            (event, line) => document = Some(node(event, line, &mut next, 0)?),
+        }
+    }
+}
+
+fn node<'a>(
+    event: Event<'a>,
+    line: usize,
+    next: &mut impl FnMut() -> Result<(Event<'a>, usize), String>,
+    depth: usize,
+) -> Result<Node, String> {
+    let plain = |what: &str| format!("line {line}: {what}");
+    if depth > 8 {
+        return Err(plain("nested too deep"));
+    }
+    match event {
+        Event::Scalar(text, style, 0, None) => {
+            Ok(Node::Text(text.into_owned(), style == ScalarStyle::Plain))
+        }
+        Event::SequenceStart(0, None) => {
+            let mut items = Vec::new();
+            loop {
+                match next()? {
+                    (Event::SequenceEnd, _) => return Ok(Node::List(items)),
+                    (event, line) => items.push(node(event, line, next, depth + 1)?),
+                }
+            }
+        }
+        Event::MappingStart(0, None) => {
+            let mut fields: Vec<(String, Node)> = Vec::new();
+            loop {
+                let (key, line) = match next()? {
+                    (Event::MappingEnd, _) => return Ok(Node::Map(fields)),
+                    (Event::Scalar(key, _, 0, None), line) => (key.into_owned(), line),
+                    (_, line) => return Err(format!("line {line}: a key must be a plain text")),
+                };
+                if fields.iter().any(|(written, _)| *written == key) {
+                    return Err(format!("line {line}: the key {key} is written twice"));
+                }
+                let (event, line) = next()?;
+                fields.push((key, node(event, line, next, depth + 1)?));
+            }
+        }
+        _ => Err(plain("anchors, aliases and tags are not read")),
+    }
+}
+
+/// A map of the file, whose keys are taken one by one: what is left at the
+/// end is not known.
+struct Section {
+    path: String,
+    fields: Vec<(String, Node)>,
+}
+
+impl Section {
+    fn of(path: String, node: Node) -> Result<Section, String> {
+        match node {
+            Node::Map(fields) => Ok(Section { path, fields }),
+            _ if path.is_empty() => Err("the file must be a map of keys".to_owned()),
+            _ => Err(format!("{path}: must be a map of keys")),
+        }
+    }
+
+    fn name(&self, key: &str) -> String {
+        match self.path.as_str() {
+            "" => key.to_owned(),
+            path => format!("{path}.{key}"),
+        }
+    }
+
+    fn wrong(&self, key: &str, why: &str) -> String {
+        format!("{}: {why}", self.name(key))
+    }
+
+    fn take(&mut self, key: &str) -> Option<Node> {
+        let at = self.fields.iter().position(|(written, _)| written == key)?;
+        Some(self.fields.remove(at).1)
+    }
+
+    fn text(&mut self, key: &str) -> Result<Option<String>, String> {
+        match self.take(key) {
+            None => Ok(None),
+            Some(Node::Text(text, _)) => Ok(Some(text)),
+            Some(_) => Err(self.wrong(key, "must be a text")),
+        }
+    }
+
+    fn required(&mut self, key: &str) -> Result<String, String> {
+        self.text(key)?.ok_or_else(|| self.wrong(key, "is missing"))
+    }
+
+    /// A path, taken from the folder of the configuration file unless it
+    /// starts at the root.
+    fn file(&mut self, key: &str, folder: &Path) -> Result<PathBuf, String> {
+        Ok(folder.join(self.required(key)?))
+    }
+
+    /// A whole number from 1 to `most`.
+    fn number(&mut self, key: &str, most: u64) -> Result<Option<u64>, String> {
+        let number = match self.take(key) {
+            None => return Ok(None),
+            Some(Node::Text(text, true)) => text.parse().ok(),
+            Some(_) => None,
+        };
+        let allowed = number.filter(|number| (1..=most).contains(number));
+        let wrong = || self.wrong(key, &format!("must be a whole number from 1 to {most}"));
+        allowed.map(Some).ok_or_else(wrong)
+    }
+
+    fn section(&mut self, key: &str) -> Result<Option<Section>, String> {
+        let name = self.name(key);
+        self.take(key)
+            .map(|node| Section::of(name, node))
+            .transpose()
+    }
+
+    /// A list, empty if the key is not written.
+    fn list(&mut self, key: &str) -> Result<Vec<Node>, String> {
+        match self.take(key) {
+            None => Ok(Vec::new()),
+            Some(Node::List(items)) => Ok(items),
+            Some(_) => Err(self.wrong(key, "must be a list")),
+        }
+    }
+
+    /// Fails if a key was written that nothing took.
+    fn end(self) -> Result<(), String> {
+        match self.fields.first() {
+            None => Ok(()),
+            Some((key, _)) => Err(self.wrong(key, "is not a setting")),
+        }
+    }
+}

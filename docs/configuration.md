@@ -1,0 +1,242 @@
+# The configuration file
+
+The server starts from one file, in YAML. It says where to listen, who the
+clients are and what each may do, the limits of a connection, and where
+the catalogue is.
+
+```bash
+kmipkit-server validate server.yaml   # reads the file and starts nothing
+kmipkit-server run server.yaml        # serves until SIGTERM or SIGINT
+```
+
+**Not for production.** The server says so each time it starts.
+
+What works today: the server listens, knows its clients, and answers
+*Discover Versions*, *Query*, *Interop* and *Log* in KMIP 2.0, 2.1 and 3.0.
+Any other operation is answered *Operation Not Supported*. It holds no
+keys yet, and **it does not open the catalogue yet**: no operation uses
+it. The settings of the catalogue are read and checked, so that a file
+that is valid today stays valid.
+
+## A complete example
+
+Every setting, with its default where it has one.
+
+```yaml
+listen:
+  address: 0.0.0.0:5696
+  certificate_file: server.pem
+  key_file: server.key
+  client_ca_file: clients-ca.pem
+
+limits:
+  max_connections: 256
+  max_connections_per_client: 16
+  max_request_bytes: 1048576
+  max_batch_items: 64
+  max_depth: 32
+  handshake_timeout_seconds: 10
+  idle_timeout_seconds: 60
+  shutdown_timeout_seconds: 10
+
+clients:
+  - name: backup
+    certificate_sha256: "5F:2A:91:0C:7E:44:B8:D3:19:6A:E0:57:C2:8B:3D:F1:04:9E:63:AA:71:0B:CD:25:86:F4:1E:D9:38:57:C0:6B"
+    operations: [DiscoverVersions, Query]
+  - name: app
+    issuer_and_subject_of: clients/app.pem
+    operations: [DiscoverVersions, Query, Interop, Log]
+
+catalogue:
+  host: db.example.com
+  port: 5432
+  database: kmipkit
+  user: kmipkit_server
+  password_file: catalogue-password
+  schema: kmipkit
+  ca_file: catalogue-ca.pem
+  connect_timeout_seconds: 10
+  idle_connections: 4
+
+log_level: info
+```
+
+## The rules of the file
+
+- **A key that is not a setting is an error**, and the server does not
+  start. So is a key written twice, a second document, an anchor, an alias
+  or a tag: the file is plain YAML.
+- **The file holds no secret.** The private key and the password of the
+  catalogue are in files of their own, and the file names them. It can be
+  kept in a repository.
+- **A file with a secret that others can open is refused.** `key_file` and
+  `password_file` must be files that only their owner can read or write
+  (`chmod 600`).
+- **A secret is never written** to the log or to an error. An error about
+  the file names the key that is wrong, and never quotes its value.
+- A path that does not start at the root is taken from the folder of the
+  configuration file.
+- The file is read once, when the server starts. To change a setting,
+  stop the server and start it again.
+
+## `listen`: where, and as whom
+
+| Setting | Default | What it is |
+|---|---|---|
+| `address` | none | The address and port to listen on: `0.0.0.0:5696`, `[::]:5696`. 5696 is the port of KMIP |
+| `certificate_file` | none | The certificate of the server, in PEM, followed by its chain |
+| `key_file` | none | Its private key, in PEM, not encrypted. Refused if others than its owner can open it |
+| `client_ca_file` | none | The authorities that may have signed the certificate of a client, in PEM |
+
+Messages are TTLV, straight over TLS. Every client must show a
+certificate. TLS is 1.2 or later, with the cipher suites of the `kmipkit`
+library; a setting for both arrives with `kmipkit` 1.2.0.
+
+## `limits`: how much a client may take
+
+Each is a whole number, 1 or more.
+
+| Setting | Default | What it is | When it is reached |
+|---|---|---|---|
+| `max_connections` | 256 | Connections open at once, the ones still in their TLS handshake too. Each is a thread | The new connection is closed, before TLS |
+| `max_connections_per_client` | 16 | Connections open at once of one client | The new connection is closed, after the handshake |
+| `max_request_bytes` | 1048576 (1 MiB) | The largest request | *Server Limit Exceeded*, and the connection is closed: the rest of the message is not read |
+| `max_batch_items` | 64 | The most items in one request | *Server Limit Exceeded* |
+| `max_depth` | 32 | The deepest nesting of structures in a request. 128 at most | *Server Limit Exceeded* |
+| `handshake_timeout_seconds` | 10 | How long the whole TLS handshake may take | The connection is closed |
+| `idle_timeout_seconds` | 60 | How long a connection may say nothing: between two requests, and between two parts of one | The connection is closed |
+| `shutdown_timeout_seconds` | 10 | How long the requests being answered have to end when the server is told to stop | The server stops without them |
+
+A client that keeps a connection open and silent for longer than
+`idle_timeout_seconds` finds it closed, and connects again.
+
+## `clients`: who gets in, and what each may do
+
+A client is a certificate that was enrolled. A list of them; without the
+key, nobody gets in.
+
+| Setting | What it is |
+|---|---|
+| `name` | The name of the client, of your choice. It is what the log says, and who owns what the client creates |
+| `certificate_sha256` | Enrols one certificate: its SHA-256 fingerprint, 64 hexadecimal digits, with or without `:` |
+| `issuer_and_subject_of` | Enrols a certificate and those that renew it: a PEM file with a certificate of the client |
+| `operations` | The operations the client may ask for, named as KMIP writes them in JSON and XML: `DiscoverVersions`, `GetAttributes` |
+
+Each client has `certificate_sha256` or `issuer_and_subject_of`, one of
+the two.
+
+```bash
+openssl x509 -in client.pem -noout -fingerprint -sha256
+```
+
+**How a certificate is compared.** Never by a text: two different names
+can be written as the same text, and an authority chooses what it writes.
+
+- `certificate_sha256`: the SHA-256 of the whole certificate. That
+  certificate and no other. A certificate that renews it has another
+  fingerprint and needs its own entry.
+- `issuer_and_subject_of`: the server takes two things from the file. The
+  **subject**, as its bytes (the DER encoding); and the **key of the
+  authority** that signed the certificate, which must be one of
+  `client_ca_file`. A certificate is of this client if its subject has the
+  same bytes and that key signed it. The name of the authority is not
+  looked at: another authority with the same name is another authority.
+  The certificate in the file may have expired; one with no subject is
+  refused.
+- A certificate that fits a fingerprint and an issuer and subject is the
+  client of the fingerprint.
+
+**What gets nothing.** These connections end without one byte of KMIP:
+
+- a certificate that no authority of `client_ca_file` signed, one that has
+  expired and one that is not valid yet: the TLS handshake fails, enrolled
+  or not;
+- a certificate of the right authority that is not enrolled: the handshake
+  ends and the connection is closed. Nothing is read from it. The log has
+  its fingerprint, to enrol it if it should be a client.
+
+**What is not written is denied.** A client that asks for an operation
+that is not in its `operations` is answered *Permission Denied*, whether
+the server performs the operation or not, and whether KMIP has it or not:
+the answer says nothing about the server. A client with no `operations`
+gets in and may do nothing.
+
+A client sees the objects it owns. One it may not see is answered as one
+that does not exist: *Object Not Found*, with the same words. (No
+operation has objects yet.)
+
+To take a client out, remove it from the file and start the server again.
+
+## `catalogue`: PostgreSQL
+
+Not opened yet. [`catalogue.md`](catalogue.md) describes the catalogue.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `host` | none | The name or address of PostgreSQL, or the folder of its Unix socket |
+| `port` | 5432 | Its port |
+| `database` | none | The database |
+| `user` | none | The role the server connects as. It must be able to create the schema, or own it |
+| `password_file` | none | A file with its password and nothing else, in one line. Refused if others than its owner can open it |
+| `schema` | `kmipkit` | The schema of the catalogue, made if it is not there. One catalogue per schema |
+| `ca_file` | none | The authorities that may have signed the certificate of PostgreSQL, in PEM. Added to those of the system. Giving it asks for TLS with a local server too |
+| `connect_timeout_seconds` | 10 | How long connecting may take |
+| `idle_connections` | 4 | How many connections stay open when nobody uses them |
+
+The connection is over TLS unless PostgreSQL is local, and no setting
+turns that off ([`catalogue.md`](catalogue.md), "Settings").
+
+## `log_level`
+
+`off`, `error`, `warn`, `info` (the default), `debug` or `trace`. The log
+goes to the standard error, one line each, with no time: what runs the
+server stamps it.
+
+- `info`: the address, what was refused and why, what *Interop* and *Log*
+  were told.
+- `debug`: each connection and each request, with its *Server Correlation
+  Value* and the *Client Correlation Value* of the client.
+
+What a client sends is written between quotes, with its line breaks
+escaped: a client cannot write a line of its own in the log.
+
+## What a client is answered
+
+| What arrives | The answer |
+|---|---|
+| A request in KMIP 2.0, 2.1 or 3.0 | A response in the same version, with *Time Stamp* and *Server Correlation Value* |
+| A request in another version, KMIP 1.x among them | *Unsupported Protocol Version*, in the nearest version the server speaks: 2.0 for KMIP 1.x. The connection stays open |
+| What is not a request | *Invalid Message*, in KMIP 2.0 if it does not say its version |
+| A batch | Its items in order. After a failure the batch stops, or goes on if the request says *Continue* |
+| *Batch Error Continuation Option* *Undo* | *Feature Not Supported*, and nothing is performed. *Query* says so: *Batch Undo Capability* is false |
+| *Asynchronous Indicator* *Mandatory* | *Feature Not Supported* |
+| Credentials in the header | *Authentication Not Successful*: a client is its certificate, and a password nobody checks is not accepted |
+| A critical *Message Extension* | *Unknown Message Extension* |
+| A response larger than *Maximum Response Size* | The item that makes it larger fails with *Response Too Large* |
+
+The reasons are in
+[decision 0013](decisions/0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md).
+
+## Stopping
+
+`SIGTERM` and `SIGINT` stop the server: it accepts no connection and no
+new request, answers the requests under way, for
+`shutdown_timeout_seconds` at most, and ends. The other connections end
+with it.
+
+## What it does not do yet
+
+- **No time limit for a whole request.** A client that sends a request a
+  little at a time, never silent for `idle_timeout_seconds`, keeps its
+  connection. It is one of the client's own, within
+  `max_connections_per_client`: only an enrolled client reaches that
+  point. The listener of `kmipkit` has no such limit to set.
+- No setting for the version of TLS or its cipher suites, until `kmipkit`
+  1.2.0.
+- No encrypted private key, and no PKCS#12.
+- No reload: a change to the file needs a restart.
+- No list of revoked certificates. A client is taken out of the file.
+- One certificate, or one issuer and subject, per client.
+- No JSON, XML or HTTPS.
+- No credentials in a request, no asynchronous operations, no *Undo*.
+- Linux and other Unix systems only.

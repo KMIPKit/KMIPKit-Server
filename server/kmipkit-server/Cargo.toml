@@ -8,5 +8,18 @@ repository.workspace = true
 license = "AGPL-3.0-only"
 publish = false
 
+[dependencies]
+kmipkit.workspace = true
+kmipkit-server-core = { path = "../kmipkit-server-core" }
+kmipkit-server-postgres = { path = "../kmipkit-server-postgres" }
+# docs/decisions/0015-the-dependencies-of-the-door.md
+log = "0.4"
+saphyr-parser = "0.4.1"
+signal-hook = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+# The certificates of the tests.
+kmipkit-server-core = { path = "../kmipkit-server-core", features = ["testing"] }
+
 [lints]
 workspace = true

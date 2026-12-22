@@ -34,7 +34,7 @@ impl Enrolment {
     pub fn fingerprint(hex: &str) -> Result<Enrolment, String> {
         let digits: Vec<u8> = hex.bytes().filter(|byte| *byte != b':').collect();
         let wrong = || "a SHA-256 fingerprint is 64 hexadecimal digits".to_owned();
-        if digits.len() != 64 {
+        if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
             return Err(wrong());
         }
         let mut fingerprint = [0; 32];
@@ -164,5 +164,49 @@ pub fn seen<T>(
             ResultReason::ObjectNotFound,
             "no object has this Unique Identifier",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fingerprint_is_64_hexadecimal_digits_and_nothing_else() {
+        let digits = "0123456789abcdefABCDEF".repeat(3);
+        let Ok(Enrolment::Fingerprint(bytes)) = Enrolment::fingerprint(&digits[..64]) else {
+            panic!("it is a fingerprint");
+        };
+        assert_eq!(bytes[..3], [0x01, 0x23, 0x45]);
+        let colons: Vec<_> = digits.as_bytes()[..64].chunks(2).collect();
+        let colons = String::from_utf8(colons.join(&b':')).unwrap();
+        assert!(Enrolment::fingerprint(&colons).is_ok());
+        for wrong in ["", "ab", &digits[..62], &digits[..66], &"+f".repeat(32)] {
+            assert!(Enrolment::fingerprint(wrong).is_err(), "{wrong}");
+        }
+        assert!(Enrolment::fingerprint(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn what_is_not_written_is_denied() {
+        let mut permissions = WrittenPermissions::default();
+        permissions.allow("lab", vec![Operation::Query]);
+        assert!(permissions.may("lab", Operation::Query));
+        assert!(!permissions.may("lab", Operation::Log));
+        assert!(!permissions.may("other", Operation::Query));
+        assert!(!permissions.may("", Operation::Query));
+        assert!(permissions.sees("lab", "lab"));
+        assert!(!permissions.sees("lab", "other"));
+    }
+
+    /// An object of another client answers as one that does not exist.
+    #[test]
+    fn an_object_the_client_may_not_see_answers_as_one_that_is_not_there() {
+        let permissions = WrittenPermissions::default();
+        assert_eq!(seen(&permissions, "lab", Some(("lab", 7))).ok(), Some(7));
+        let hidden = seen(&permissions, "lab", Some(("other", 7))).unwrap_err();
+        let missing = seen::<i32>(&permissions, "lab", None).unwrap_err();
+        assert_eq!(format!("{hidden:?}"), format!("{missing:?}"));
+        assert_eq!(hidden.reason, ResultReason::ObjectNotFound);
     }
 }
