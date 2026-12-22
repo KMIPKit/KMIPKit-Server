@@ -41,7 +41,9 @@
 
 use std::time::{Duration, Instant};
 
-use kmipkit_plugin::kmipkit::client::{CallOptions, Pool, PooledClient, Retry, WithAttributes};
+use kmipkit_plugin::kmipkit::client::{
+    CallOptions, Pool, PooledClient, Retry, UnreadableAttributes, WithAttributes,
+};
 use kmipkit_plugin::kmipkit::protocol::Enumerated;
 use kmipkit_plugin::kmipkit::protocol::attributes::{
     Attribute, Name, RevocationReason, VendorAttribute,
@@ -104,6 +106,19 @@ impl Plugin for BridgePlugin {
             capabilities,
         })))
     }
+}
+
+/// For the tests of the spike, which look at the other server without the
+/// bridge: a client made from the same settings, and the attribute that
+/// labels a key with `id` there (`None` with `label: none`).
+#[doc(hidden)]
+pub fn direct(config: &Config, id: &ObjectId) -> Result<(Client, Option<Attribute>), BackendError> {
+    let settings = Settings::read(&config.settings)?;
+    let client = settings.builder.connect();
+    Ok((
+        client.map_err(|failed| failure(&failed, false, false))?,
+        settings.label.attribute(id),
+    ))
 }
 
 fn error(kind: ErrorKind, detail: impl Into<String>) -> BackendError {
@@ -227,7 +242,10 @@ impl Settings {
             .versions([Version::V2_0, Version::V2_1])
             // Nothing is sent twice here: what to repeat is for the server
             // to decide, with its journal.
-            .retry(Retry::never());
+            .retry(Retry::never())
+            // One attribute the other server writes its own way must not
+            // hide the key that has it: the rest is read.
+            .unreadable_attributes(UnreadableAttributes::Keep);
         if let Some(profile) = text("profile")? {
             let found = profile
                 .rsplit_once('/')
@@ -712,8 +730,8 @@ impl Backend for Bridge {
         Ok(KeyPage::new(keys, next))
     }
 
-    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Option<Found>, BackendError> {
-        Ok(self.talk(ctx)?.labelled(id)?.into_iter().next())
+    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
+        self.talk(ctx)?.labelled(id)
     }
 }
 
