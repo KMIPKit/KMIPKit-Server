@@ -15,3 +15,6 @@ record supersedes the old one and both stay.
 | [0007](0007-one-server-one-plugin.md) | One server, one plugin | Accepted |
 | [0008](0008-cryptoki-for-pkcs11.md) | `cryptoki` to speak PKCS#11 | Accepted |
 | [0009](0009-contract-0-1-is-closed.md) | Contract 0.1 is closed | Accepted |
+| [0010](0010-postgresql-18-and-the-postgres-crate.md) | PostgreSQL 18, spoken to with the crate `postgres` | Accepted |
+| [0011](0011-how-the-schema-changes.md) | How the schema of the catalogue changes | Accepted |
+| [0012](0012-serializable-transactions-and-a-version-per-object.md) | Serializable transactions, and a version on each object | Accepted |

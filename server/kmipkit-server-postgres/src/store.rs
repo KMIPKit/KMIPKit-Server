@@ -1,0 +1,733 @@
+//! `Store` on PostgreSQL. The statements are in `sql.rs`; the choices are in
+//! docs/decisions/0010-postgresql-18-and-the-postgres-crate.md.
+
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use kmipkit::protocol::Enumerated;
+use kmipkit_server_core::store::{
+    Attribute, AuditLine, Audited, Condition, JournalEnd, JournalEntry, JournalId, JournalKind,
+    KeyClass, KeyRef, Match, Object, ObjectId, RequestId, SearchKey, Store, StoreError, Stored,
+    Transaction,
+};
+use postgres::error::SqlState;
+use postgres::types::ToSql;
+use postgres::{Client, Row};
+
+use crate::config::{Connection, PostgresConfig, unavailable};
+use crate::{schema, sql};
+
+/// The longest identifier, tenant, owner, client, operation or name of an
+/// attribute, in bytes. They are in indexes, which refuse long texts.
+const MAX_NAME_BYTES: usize = 1024;
+
+/// The longest text or binary value, in bytes: 64 MiB. PostgreSQL holds
+/// more, and a KMIP message of that size is already past any limit a
+/// server sets.
+const MAX_VALUE_BYTES: usize = 64 << 20;
+
+/// The longest wait the journal takes: a hundred years.
+const MAX_WAIT: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
+/// The catalogue on PostgreSQL.
+///
+/// Every thread of the server uses the same one. A transaction takes a
+/// connection for as long as it lasts: there are as many connections as
+/// transactions at once, and [`PostgresConfig::idle_connections`] of them
+/// stay open in between.
+pub struct PgStore {
+    connection: Connection,
+    idle: Mutex<Vec<Client>>,
+    keep: usize,
+}
+
+impl PgStore {
+    /// Opens the catalogue for the server that runs the plugin `plugin`.
+    ///
+    /// It makes the schema and the tables if they are not there, and
+    /// applies the schema changes the catalogue lacks. Two servers that
+    /// start at once do it one after the other. It refuses a catalogue
+    /// made with another plugin ([`StoreError::WrongPlugin`]), one changed
+    /// by a newer version of the server ([`StoreError::NewerSchema`]), and
+    /// a PostgreSQL older than 18 or a database that is not in UTF8
+    /// ([`StoreError::Invalid`]).
+    pub fn open(config: &PostgresConfig, plugin: &str) -> Result<PgStore, StoreError> {
+        name("the name of the plugin", plugin)?;
+        let connection = config.connection()?;
+        let mut client = connection.connect()?;
+        schema::prepare(&mut client, &config.schema, plugin)?;
+        Ok(PgStore {
+            connection,
+            idle: Mutex::new(vec![client]),
+            keep: config.idle_connections,
+        })
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<Client>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn give_back(&self, client: Client) {
+        let mut idle = self.idle();
+        if !client.is_closed() && idle.len() < self.keep {
+            idle.push(client);
+        }
+    }
+}
+
+impl Store for PgStore {
+    fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError> {
+        // A connection that was idle may have died meanwhile (the database
+        // restarted): it is dropped and the next one tried. A new one that
+        // fails is the answer.
+        loop {
+            let idle = self.idle().pop();
+            let fresh = idle.is_none();
+            let mut client = match idle {
+                Some(client) => client,
+                None => self.connection.connect()?,
+            };
+            match client.batch_execute(sql::BEGIN) {
+                Ok(()) => {
+                    return Ok(Box::new(PgTransaction {
+                        store: self,
+                        client: Some(client),
+                        failed: false,
+                    }));
+                }
+                Err(error) if fresh => return Err(unavailable(error)),
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+/// One transaction of PostgreSQL, at the level `SERIALIZABLE`.
+struct PgTransaction<'a> {
+    store: &'a PgStore,
+    /// `None` once committed.
+    client: Option<Client>,
+    /// A step failed. PostgreSQL would answer `COMMIT` with a rollback and
+    /// no error: the commit is never sent.
+    failed: bool,
+}
+
+impl PgTransaction<'_> {
+    /// One step. An error ends the transaction.
+    fn step<T>(
+        &mut self,
+        work: impl FnOnce(&mut Client) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let client = match &mut self.client {
+            Some(client) if !self.failed => client,
+            _ => return Err(StoreError::Aborted),
+        };
+        let result = work(client);
+        self.failed = result.is_err();
+        result
+    }
+}
+
+impl Drop for PgTransaction<'_> {
+    fn drop(&mut self) {
+        if let Some(mut client) = self.client.take() {
+            // If the rollback does not arrive, the connection is closed,
+            // which rolls back too.
+            if client.batch_execute("ROLLBACK").is_ok() {
+                self.store.give_back(client);
+            }
+        }
+    }
+}
+
+impl Transaction for PgTransaction<'_> {
+    fn insert_object(&mut self, tenant: &str, object: &Object) -> Result<(), StoreError> {
+        self.step(|client| {
+            let fields = Fields::of(tenant, object)?;
+            let done = client.execute(
+                sql::INSERT_OBJECT,
+                &[
+                    &tenant,
+                    &object.id.0,
+                    &fields.object_type,
+                    &fields.state,
+                    &object.owner,
+                    &fields.key,
+                    &fields.class,
+                    &fields.format,
+                    &object.public,
+                ],
+            );
+            done.map_err(error)?;
+            insert_attributes(client, tenant, object)
+        })
+    }
+
+    fn object(&mut self, tenant: &str, id: &ObjectId) -> Result<Option<Stored>, StoreError> {
+        self.step(|client| {
+            let found = client.query_opt(sql::SELECT_OBJECT, &[&tenant, &id.0]);
+            let Some(row) = found.map_err(error)? else {
+                return Ok(None);
+            };
+            let attributes = client
+                .query(sql::SELECT_ATTRIBUTES, &[&tenant, &id.0])
+                .map_err(error)?
+                .iter()
+                .map(attribute)
+                .collect::<Result<Vec<Attribute>, StoreError>>()?;
+            let class: Option<String> = get(&row, 5)?;
+            Ok(Some(Stored {
+                version: unsigned(get::<i64>(&row, 0)?)?,
+                object: Object {
+                    id: id.clone(),
+                    object_type: enumerated(get(&row, 1)?)?,
+                    state: enumerated(get(&row, 2)?)?,
+                    owner: get(&row, 3)?,
+                    key: get::<Option<Vec<u8>>>(&row, 4)?.map(KeyRef),
+                    class: class.as_deref().map(class_of).transpose()?,
+                    format: get::<Option<i64>>(&row, 6)?.map(enumerated).transpose()?,
+                    public: get(&row, 7)?,
+                    attributes,
+                },
+            }))
+        })
+    }
+
+    fn replace_object(
+        &mut self,
+        tenant: &str,
+        version: u64,
+        object: &Object,
+    ) -> Result<(), StoreError> {
+        self.step(|client| {
+            let fields = Fields::of(tenant, object)?;
+            let changed = client.execute(
+                sql::UPDATE_OBJECT,
+                &[
+                    &tenant,
+                    &object.id.0,
+                    &read_version(version),
+                    &fields.object_type,
+                    &fields.state,
+                    &object.owner,
+                    &fields.key,
+                    &fields.class,
+                    &fields.format,
+                    &object.public,
+                ],
+            );
+            if changed.map_err(error)? == 0 {
+                return Err(why_not(
+                    client,
+                    sql::OBJECT_EXISTS,
+                    &[&tenant, &object.id.0],
+                ));
+            }
+            client
+                .execute(sql::DELETE_ATTRIBUTES, &[&tenant, &object.id.0])
+                .map_err(error)?;
+            insert_attributes(client, tenant, object)
+        })
+    }
+
+    fn delete_object(
+        &mut self,
+        tenant: &str,
+        version: u64,
+        id: &ObjectId,
+    ) -> Result<(), StoreError> {
+        self.step(|client| {
+            // The attributes go with the object: the table says so.
+            let removed = client.execute(
+                sql::DELETE_OBJECT,
+                &[&tenant, &id.0, &read_version(version)],
+            );
+            if removed.map_err(error)? == 0 {
+                return Err(why_not(client, sql::OBJECT_EXISTS, &[&tenant, &id.0]));
+            }
+            Ok(())
+        })
+    }
+
+    fn find_objects(
+        &mut self,
+        tenant: &str,
+        conditions: &[Condition],
+    ) -> Result<Vec<ObjectId>, StoreError> {
+        self.step(|client| {
+            // The statement is made of the constants of sql.rs and of the
+            // numbers of its parameters. Every value is a parameter.
+            let mut statement = sql::FIND.to_owned();
+            let mut values: Vec<&(dyn ToSql + Sync)> = vec![&tenant];
+            let (s, v) = (&mut statement, &mut values);
+            for condition in conditions {
+                find_part(s, v, sql::FIND_ATTRIBUTE, &condition.name);
+                match &condition.matches {
+                    Match::Text(text) => find_part(s, v, sql::FIND_TEXT, text),
+                    Match::Number(number) => find_part(s, v, sql::FIND_NUMBER, number),
+                    Match::Between(from, to) => {
+                        find_part(s, v, sql::FIND_FROM, from);
+                        find_part(s, v, sql::FIND_TO, to);
+                    }
+                    Match::Bits(bits) => {
+                        find_part(s, v, sql::FIND_BITS, bits);
+                        find_part(s, v, sql::FIND_BITS_ARE, bits);
+                    }
+                    _ => return Err(unknown("kind of comparison")),
+                }
+                s.push(')');
+            }
+            s.push_str(sql::FIND_ORDER);
+            let rows = client.query(&statement, &values).map_err(error)?;
+            rows.iter().map(|row| get(row, 0).map(ObjectId)).collect()
+        })
+    }
+
+    fn journal_open(
+        &mut self,
+        tenant: &str,
+        object: &ObjectId,
+        kind: JournalKind,
+        deadline: Duration,
+    ) -> Result<JournalId, StoreError> {
+        self.step(|client| {
+            name("the tenant", tenant)?;
+            name("the identifier of the object", &object.0)?;
+            let row = client.query_one(
+                sql::JOURNAL_OPEN,
+                &[
+                    &tenant,
+                    &object.0,
+                    &kind_text(kind)?,
+                    &milliseconds(deadline)?,
+                ],
+            );
+            Ok(JournalId(get(&row.map_err(error)?, 0)?))
+        })
+    }
+
+    fn journal_close(
+        &mut self,
+        tenant: &str,
+        entry: JournalId,
+        end: JournalEnd,
+        error_text: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.step(|client| {
+            if let Some(error_text) = error_text {
+                text("the error of the journal", error_text)?;
+            }
+            let phase = match end {
+                JournalEnd::Done => "done",
+                JournalEnd::Failed => "failed",
+                JournalEnd::Undone => "undone",
+                _ => return Err(unknown("end of an operation")),
+            };
+            let closed = client.execute(
+                sql::JOURNAL_CLOSE,
+                &[&tenant, &entry.0, &phase, &error_text],
+            );
+            if closed.map_err(error)? == 0 {
+                return Err(why_not(client, sql::JOURNAL_EXISTS, &[&tenant, &entry.0]));
+            }
+            Ok(())
+        })
+    }
+
+    fn journal_retry(
+        &mut self,
+        tenant: &str,
+        entry: JournalId,
+        error_text: &str,
+        again: Duration,
+    ) -> Result<(), StoreError> {
+        self.step(|client| {
+            text("the error of the journal", error_text)?;
+            let noted = client.execute(
+                sql::JOURNAL_RETRY,
+                &[&tenant, &entry.0, &error_text, &milliseconds(again)?],
+            );
+            if noted.map_err(error)? == 0 {
+                return Err(why_not(client, sql::JOURNAL_EXISTS, &[&tenant, &entry.0]));
+            }
+            Ok(())
+        })
+    }
+
+    fn journal_open_on(
+        &mut self,
+        tenant: &str,
+        object: &ObjectId,
+    ) -> Result<Option<JournalEntry>, StoreError> {
+        self.step(|client| {
+            let row = client.query_opt(sql::JOURNAL_OPEN_ON, &[&tenant, &object.0]);
+            row.map_err(error)?.as_ref().map(journal_entry).transpose()
+        })
+    }
+
+    fn journal_due_all_tenants(&mut self, limit: u32) -> Result<Vec<JournalEntry>, StoreError> {
+        self.step(|client| {
+            let rows = client.query(sql::JOURNAL_DUE_ALL_TENANTS, &[&i64::from(limit)]);
+            rows.map_err(error)?.iter().map(journal_entry).collect()
+        })
+    }
+
+    fn audit(&mut self, tenant: &str, lines: &[AuditLine]) -> Result<(), StoreError> {
+        self.step(|client| {
+            name("the tenant", tenant)?;
+            for line in lines {
+                if let Some(client_name) = &line.client {
+                    name("the client of an audit line", client_name)?;
+                }
+                name("the operation of an audit line", &line.operation)?;
+                if let Some(object) = &line.object {
+                    name("the identifier of the object", &object.0)?;
+                }
+                if let Some(outcome) = &line.outcome {
+                    text("the outcome of an audit line", outcome)?;
+                }
+            }
+            for line in lines {
+                let object = line.object.as_ref().map(|object| &object.0);
+                let request: &[u8] = &line.request.0;
+                let added = client.execute(
+                    sql::INSERT_AUDIT,
+                    &[
+                        &tenant,
+                        &request,
+                        &line.client,
+                        &line.operation,
+                        &object,
+                        &line.outcome,
+                    ],
+                );
+                added.map_err(error)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn audit_of_object(
+        &mut self,
+        tenant: &str,
+        object: &ObjectId,
+    ) -> Result<Vec<Audited>, StoreError> {
+        self.step(|client| {
+            let rows = client.query(sql::SELECT_AUDIT, &[&tenant, &object.0]);
+            let audited = |row: &Row| {
+                let request: Vec<u8> = get(row, 1)?;
+                let request = <[u8; 16]>::try_from(request).map_err(|_| shape())?;
+                Ok(Audited {
+                    at: get::<SystemTime>(row, 0)?,
+                    line: AuditLine {
+                        request: RequestId(request),
+                        client: get(row, 2)?,
+                        operation: get(row, 3)?,
+                        object: get::<Option<String>>(row, 4)?.map(ObjectId),
+                        outcome: get(row, 5)?,
+                    },
+                })
+            };
+            rows.map_err(error)?.iter().map(audited).collect()
+        })
+    }
+
+    fn commit(mut self: Box<Self>) -> Result<(), StoreError> {
+        let mut client = match self.client.take() {
+            Some(client) if !self.failed => client,
+            // Dropping it rolls back.
+            client => {
+                self.client = client;
+                return Err(StoreError::Aborted);
+            }
+        };
+        match client.batch_execute("COMMIT") {
+            Ok(()) => {
+                self.store.give_back(client);
+                Ok(())
+            }
+            Err(failure) => {
+                // The server answered: the transaction is over and the
+                // connection is good. Otherwise the connection is dropped,
+                // and whether it committed is not known.
+                if failure.as_db_error().is_some() {
+                    self.store.give_back(client);
+                }
+                Err(error(failure))
+            }
+        }
+    }
+}
+
+// --- What goes in ---------------------------------------------------------------
+
+/// The fields of an object as the columns take them, checked.
+struct Fields<'a> {
+    object_type: i64,
+    state: i64,
+    key: Option<&'a [u8]>,
+    class: Option<&'static str>,
+    format: Option<i64>,
+}
+
+impl<'a> Fields<'a> {
+    fn of(tenant: &str, object: &'a Object) -> Result<Fields<'a>, StoreError> {
+        name("the tenant", tenant)?;
+        name("the identifier of the object", &object.id.0)?;
+        name("the owner of the object", &object.owner)?;
+        if let Some(KeyRef(reference)) = &object.key
+            && (reference.is_empty() || reference.len() > KeyRef::MAX_BYTES)
+        {
+            return Err(StoreError::Invalid(format!(
+                "the reference of the key has {} bytes: the contract allows from 1 to {}",
+                reference.len(),
+                KeyRef::MAX_BYTES
+            )));
+        }
+        if let Some(public) = &object.public {
+            bytes("the public part of the object", public)?;
+        }
+        for attribute in &object.attributes {
+            name("the name of an attribute", &attribute.name)?;
+            bytes("the value of an attribute", &attribute.value)?;
+            if let SearchKey::Text(key) = &attribute.key {
+                text("the text of an attribute", key)?;
+            }
+        }
+        let class = match object.class {
+            None => None,
+            Some(KeyClass::Symmetric) => Some("symmetric"),
+            Some(KeyClass::Private) => Some("private"),
+            Some(KeyClass::SecretData) => Some("secret-data"),
+            Some(KeyClass::Opaque) => Some("opaque"),
+            Some(_) => return Err(unknown("class of key")),
+        };
+        Ok(Fields {
+            object_type: i64::from(object.object_type.value()),
+            state: i64::from(object.state.value()),
+            key: object.key.as_ref().map(|key| key.0.as_slice()),
+            class,
+            format: object.format.map(|format| i64::from(format.value())),
+        })
+    }
+}
+
+/// The attributes of an object that was checked by [`Fields::of`].
+fn insert_attributes(client: &mut Client, tenant: &str, object: &Object) -> Result<(), StoreError> {
+    // shortcut: one statement per attribute, prepared again each time;
+    // prepare once per connection and send them together when the
+    // measurements of the server ask for it.
+    for (position, attribute) in object.attributes.iter().enumerate() {
+        let (text, number) = match &attribute.key {
+            SearchKey::None => (None, None),
+            SearchKey::Text(text) => (Some(text), None),
+            SearchKey::Number(number) => (None, Some(number)),
+            _ => return Err(unknown("search key")),
+        };
+        let added = client.execute(
+            sql::INSERT_ATTRIBUTE,
+            &[
+                &tenant,
+                &object.id.0,
+                &(position as i64),
+                &attribute.name,
+                &attribute.value,
+                &text,
+                &number,
+            ],
+        );
+        added.map_err(error)?;
+    }
+    Ok(())
+}
+
+/// Adds to a search a constant of sql.rs, the value it compares with, and
+/// the number of the parameter that value is.
+fn find_part<'a>(
+    statement: &mut String,
+    values: &mut Vec<&'a (dyn ToSql + Sync)>,
+    part: &str,
+    value: &'a (dyn ToSql + Sync),
+) {
+    values.push(value);
+    statement.push_str(part);
+    statement.push_str(&values.len().to_string());
+}
+
+/// A text that is in an index: not empty and not long.
+fn name(what: &str, value: &str) -> Result<(), StoreError> {
+    if value.is_empty() {
+        return Err(StoreError::Invalid(format!("{what} is empty")));
+    }
+    if value.len() > MAX_NAME_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "{what} has {} bytes: at most {MAX_NAME_BYTES}",
+            value.len()
+        )));
+    }
+    text(what, value)
+}
+
+/// Any text: without the zero byte, which KMIP allows and no text of
+/// PostgreSQL can hold, and not over the limit.
+fn text(what: &str, value: &str) -> Result<(), StoreError> {
+    if value.contains('\0') {
+        return Err(StoreError::Invalid(format!(
+            "{what} has the character U+0000, which PostgreSQL cannot hold in a text"
+        )));
+    }
+    bytes(what, value.as_bytes())
+}
+
+/// A binary value: any bytes, not over the limit.
+fn bytes(what: &str, value: &[u8]) -> Result<(), StoreError> {
+    if value.len() > MAX_VALUE_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "{what} has {} bytes: at most {MAX_VALUE_BYTES}",
+            value.len()
+        )));
+    }
+    Ok(())
+}
+
+fn milliseconds(wait: Duration) -> Result<i64, StoreError> {
+    if wait > MAX_WAIT {
+        return Err(StoreError::Invalid(
+            "a wait of the journal of more than a hundred years".to_owned(),
+        ));
+    }
+    Ok(wait.as_millis() as i64)
+}
+
+/// The version a change read, as the column has it. One that no row can
+/// have matches none, which is the right answer.
+fn read_version(version: u64) -> i64 {
+    i64::try_from(version).unwrap_or(-1)
+}
+
+fn kind_text(kind: JournalKind) -> Result<&'static str, StoreError> {
+    Ok(match kind {
+        JournalKind::Create => "create",
+        JournalKind::Import => "import",
+        JournalKind::Destroy => "destroy",
+        JournalKind::State => "state",
+        JournalKind::Attributes => "attributes",
+        _ => return Err(unknown("kind of operation")),
+    })
+}
+
+/// A value of the core that is newer than the schema of this package.
+fn unknown(what: &str) -> StoreError {
+    StoreError::Invalid(format!("a {what} this catalogue does not know yet"))
+}
+
+// --- What comes out -------------------------------------------------------------
+
+fn get<'a, T: postgres::types::FromSql<'a>>(row: &'a Row, column: usize) -> Result<T, StoreError> {
+    row.try_get(column).map_err(|_| shape())
+}
+
+/// A row that is not as this package writes them.
+fn shape() -> StoreError {
+    StoreError::Unavailable("a row of the catalogue is not as this program writes them".to_owned())
+}
+
+fn unsigned(number: i64) -> Result<u64, StoreError> {
+    u64::try_from(number).map_err(|_| shape())
+}
+
+fn enumerated<T: kmipkit::spec::Enumeration>(number: i64) -> Result<Enumerated<T>, StoreError> {
+    u32::try_from(number)
+        .map(Enumerated::from_value)
+        .map_err(|_| shape())
+}
+
+fn class_of(text: &str) -> Result<KeyClass, StoreError> {
+    Ok(match text {
+        "symmetric" => KeyClass::Symmetric,
+        "private" => KeyClass::Private,
+        "secret-data" => KeyClass::SecretData,
+        "opaque" => KeyClass::Opaque,
+        _ => return Err(shape()),
+    })
+}
+
+fn attribute(row: &Row) -> Result<Attribute, StoreError> {
+    let key = match (get::<Option<String>>(row, 2)?, get::<Option<i64>>(row, 3)?) {
+        (None, None) => SearchKey::None,
+        (Some(text), None) => SearchKey::Text(text),
+        (None, Some(number)) => SearchKey::Number(number),
+        (Some(_), Some(_)) => return Err(shape()),
+    };
+    Ok(Attribute {
+        name: get(row, 0)?,
+        value: get(row, 1)?,
+        key,
+    })
+}
+
+fn journal_entry(row: &Row) -> Result<JournalEntry, StoreError> {
+    let kind = match get::<&str>(row, 3)? {
+        "create" => JournalKind::Create,
+        "import" => JournalKind::Import,
+        "destroy" => JournalKind::Destroy,
+        "state" => JournalKind::State,
+        "attributes" => JournalKind::Attributes,
+        _ => return Err(shape()),
+    };
+    let ago = |column| -> Result<Duration, StoreError> {
+        Ok(Duration::from_millis(
+            get::<i64>(row, column)?.max(0).unsigned_abs(),
+        ))
+    };
+    Ok(JournalEntry {
+        id: JournalId(get(row, 0)?),
+        tenant: get(row, 1)?,
+        object: ObjectId(get(row, 2)?),
+        kind,
+        attempts: u32::try_from(get::<i64>(row, 4)?).map_err(|_| shape())?,
+        last_error: get(row, 5)?,
+        open_for: ago(6)?,
+        due_in: ago(7)?,
+    })
+}
+
+// --- Errors ---------------------------------------------------------------------
+
+/// An error of PostgreSQL, as the core understands it.
+fn error(failure: postgres::Error) -> StoreError {
+    let Some(database) = failure.as_db_error() else {
+        return unavailable(failure);
+    };
+    let code = database.code();
+    if *code == SqlState::T_R_SERIALIZATION_FAILURE || *code == SqlState::T_R_DEADLOCK_DETECTED {
+        // Another transaction changed what this one read or wrote.
+        return StoreError::Conflict;
+    }
+    if *code == SqlState::UNIQUE_VIOLATION {
+        match database.constraint() {
+            Some("objects_id" | "objects_tenant_id") => return StoreError::AlreadyExists,
+            Some("journal_one_open") => return StoreError::Busy,
+            _ => {}
+        }
+    }
+    if *code == SqlState::CHARACTER_NOT_IN_REPERTOIRE {
+        // The zero byte in a text that is only compared, such as the
+        // identifier of an object to read: what is stored is checked
+        // before it is sent.
+        return StoreError::Invalid(
+            "a text with the character U+0000, which PostgreSQL cannot hold".to_owned(),
+        );
+    }
+    unavailable(failure)
+}
+
+/// Why a change touched no row: the row is not there for this tenant, or
+/// it is there and is not as the change read it.
+fn why_not(client: &mut Client, exists: &str, key: &[&(dyn ToSql + Sync)]) -> StoreError {
+    match client.query_opt(exists, key) {
+        Ok(Some(_)) => StoreError::Conflict,
+        Ok(None) => StoreError::NotFound,
+        Err(failure) => error(failure),
+    }
+}

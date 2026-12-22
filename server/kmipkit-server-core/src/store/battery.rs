@@ -1,0 +1,1157 @@
+//! The battery every implementation of [`Store`] passes.
+//!
+//! Each check is a function that takes a way to open **one empty
+//! catalogue** with the name of a plugin, and panics if a rule of the
+//! [module](super) does not hold. A package that implements `Store` runs
+//! them all with [`store_battery!`](crate::store_battery), which makes one
+//! test of each, and gives each a catalogue of its own.
+
+use std::sync::Barrier;
+use std::time::Duration;
+
+use kmipkit::protocol::Enumerated;
+use kmipkit::spec::{KeyFormatType, ObjectType, State};
+
+use super::{
+    Attribute, AuditLine, Condition, FailingStore, JournalEnd, JournalKind, KeyClass, KeyRef,
+    Match, Object, ObjectId, RequestId, SearchKey, Store, StoreError, Stored, Transaction,
+};
+
+/// Opens the catalogue of the check with the name of a plugin. Every call
+/// opens the same catalogue.
+pub type Opener<'a> = dyn Fn(&str) -> Result<Box<dyn Store>, StoreError> + Sync + 'a;
+
+/// Makes one test of each check of the battery.
+///
+/// `$with_catalogue` is a function `fn(check: fn(&Opener<'_>))`: it makes
+/// an empty catalogue, calls `check` with the way to open it, and removes
+/// it.
+#[macro_export]
+macro_rules! store_battery {
+    ($with_catalogue:path) => {
+        $crate::store_battery!(@tests $with_catalogue:
+            an_object_comes_back_as_it_went,
+            an_identifier_is_used_once,
+            a_change_names_the_version_it_read,
+            two_changes_at_once_one_wins,
+            a_rule_checked_twice_at_once_passes_once,
+            a_removed_object_leaves_its_audit,
+            tenants_are_apart,
+            a_search_matches_every_condition,
+            text_from_outside_is_never_a_statement,
+            a_value_is_stored_whole_or_refused,
+            object_audit_and_journal_are_saved_together_or_not_at_all,
+            a_step_that_fails_ends_the_transaction,
+            the_journal_has_one_operation_open_per_object,
+            the_journal_waits_and_looks_again,
+            audit_lines_stay_as_written,
+            a_catalogue_belongs_to_one_plugin,
+            opened_at_once_it_is_made_once,
+        );
+    };
+    (@tests $with_catalogue:path: $($check:ident,)*) => {
+        $(
+            #[test]
+            fn $check() {
+                $with_catalogue($crate::store::battery::$check);
+            }
+        )*
+    };
+}
+
+const PLUGIN: &str = "battery";
+const TENANT: &str = "default";
+const OTHER_TENANT: &str = "other";
+
+fn id(text: &str) -> ObjectId {
+    ObjectId(text.to_owned())
+}
+
+/// A symmetric key that a plugin keeps.
+fn key(name: &str) -> Object {
+    Object {
+        id: id(name),
+        object_type: Enumerated::Known(ObjectType::SymmetricKey),
+        state: Enumerated::Known(State::PreActive),
+        owner: "alice".to_owned(),
+        key: Some(KeyRef(vec![1, 0, 2, 0, 3])),
+        class: Some(KeyClass::Symmetric),
+        format: None,
+        public: None,
+        attributes: Vec::new(),
+    }
+}
+
+fn text(name: &str, value: &str) -> Attribute {
+    Attribute {
+        name: name.to_owned(),
+        value: value.as_bytes().to_vec(),
+        key: SearchKey::Text(value.to_owned()),
+    }
+}
+
+fn number(name: &str, value: i64) -> Attribute {
+    Attribute {
+        name: name.to_owned(),
+        value: value.to_be_bytes().to_vec(),
+        key: SearchKey::Number(value),
+    }
+}
+
+fn condition(name: &str, matches: Match) -> Condition {
+    Condition {
+        name: name.to_owned(),
+        matches,
+    }
+}
+
+fn line(object: &ObjectId, outcome: Option<&str>) -> AuditLine {
+    AuditLine {
+        request: RequestId([7; 16]),
+        client: Some("alice".to_owned()),
+        operation: "Create".to_owned(),
+        object: Some(object.clone()),
+        outcome: outcome.map(str::to_owned),
+    }
+}
+
+/// One transaction, committed if `work` succeeds.
+fn change<T>(
+    store: &dyn Store,
+    work: impl FnOnce(&mut dyn Transaction) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let mut transaction = store.begin()?;
+    let value = work(transaction.as_mut())?;
+    transaction.commit()?;
+    Ok(value)
+}
+
+fn read(store: &dyn Store, tenant: &str, id: &ObjectId) -> Option<Stored> {
+    change(store, |t| t.object(tenant, id)).expect("reading an object")
+}
+
+fn insert(store: &dyn Store, tenant: &str, object: &Object) {
+    change(store, |t| t.insert_object(tenant, object)).expect("adding an object");
+}
+
+fn find(store: &dyn Store, tenant: &str, conditions: &[Condition]) -> Vec<ObjectId> {
+    change(store, |t| t.find_objects(tenant, conditions)).expect("searching")
+}
+
+fn open(opener: &Opener<'_>) -> Box<dyn Store> {
+    opener(PLUGIN).expect("opening the catalogue")
+}
+
+/// Every field and every attribute comes back equal: any Unicode, long
+/// values, zero bytes, and numbers at both ends of what KMIP can write.
+pub fn an_object_comes_back_as_it_went(opener: &Opener<'_>) {
+    let store = open(opener);
+    let long = "long name, ñ 鍵 🔑 \u{202e}rtl\u{301} ".repeat(40_000);
+    assert!(long.len() > 1 << 20);
+    let mut full = key("full");
+    full.format = Some(Enumerated::Known(KeyFormatType::Raw));
+    full.public = Some(vec![0, 1, 0, 255]);
+    full.attributes = vec![
+        text("Name", "clave ñ 鍵 🔑"),
+        text("Name", "a second name"),
+        text("Name", &long),
+        text("Empty", ""),
+        number("Activation Date", i64::MIN),
+        number("Deactivation Date", i64::MAX),
+        Attribute {
+            name: "x-opaque".to_owned(),
+            value: vec![0; 1 << 20],
+            key: SearchKey::None,
+        },
+    ];
+    insert(store.as_ref(), TENANT, &full);
+    let stored = read(store.as_ref(), TENANT, &full.id).expect("the object is there");
+    assert_eq!(stored.version, 1);
+    assert!(stored.object == full, "the object came back changed");
+    assert_eq!(
+        find(
+            store.as_ref(),
+            TENANT,
+            &[condition("Name", Match::Text(long))]
+        ),
+        [full.id.clone()]
+    );
+
+    // An object the catalogue keeps whole: no reference, an extension value.
+    let certificate = Object {
+        id: id("certificate"),
+        object_type: Enumerated::Unknown(0x8000_0001),
+        state: Enumerated::Known(State::Active),
+        owner: "bob".to_owned(),
+        key: None,
+        class: None,
+        format: None,
+        public: Some(vec![0x30, 0x82]),
+        attributes: Vec::new(),
+    };
+    insert(store.as_ref(), TENANT, &certificate);
+    assert_eq!(
+        read(store.as_ref(), TENANT, &certificate.id).map(|stored| stored.object),
+        Some(certificate)
+    );
+    assert_eq!(read(store.as_ref(), TENANT, &id("absent")), None);
+}
+
+/// An identifier names one object in the whole catalogue.
+pub fn an_identifier_is_used_once(opener: &Opener<'_>) {
+    let store = open(opener);
+    let first = key("once");
+    insert(store.as_ref(), TENANT, &first);
+    let mut second = key("once");
+    second.owner = "mallory".to_owned();
+    for tenant in [TENANT, OTHER_TENANT] {
+        assert_eq!(
+            change(store.as_ref(), |t| t.insert_object(tenant, &second)),
+            Err(StoreError::AlreadyExists)
+        );
+    }
+    assert_eq!(
+        read(store.as_ref(), TENANT, &first.id).map(|stored| stored.object),
+        Some(first)
+    );
+    assert_eq!(read(store.as_ref(), OTHER_TENANT, &id("once")), None);
+}
+
+/// A change with an old version is refused and changes nothing; with the
+/// current one it replaces the fields and all the attributes.
+pub fn a_change_names_the_version_it_read(opener: &Opener<'_>) {
+    let store = open(opener);
+    let mut object = key("versions");
+    object.attributes = vec![text("Name", "before"), number("Length", 256)];
+    insert(store.as_ref(), TENANT, &object);
+
+    let mut changed = object.clone();
+    changed.state = Enumerated::Known(State::Active);
+    changed.key = Some(KeyRef(vec![2, 9, 9]));
+    changed.attributes = vec![text("Name", "after")];
+    change(store.as_ref(), |t| t.replace_object(TENANT, 1, &changed)).expect("the first change");
+    assert_eq!(
+        read(store.as_ref(), TENANT, &object.id),
+        Some(Stored {
+            version: 2,
+            object: changed.clone()
+        })
+    );
+
+    // Someone who read version 1 comes late.
+    let mut late = object.clone();
+    late.owner = "late".to_owned();
+    for version in [1, 3, 0, u64::MAX] {
+        assert_eq!(
+            change(store.as_ref(), |t| t.replace_object(TENANT, version, &late)),
+            Err(StoreError::Conflict),
+            "version {version}"
+        );
+        assert_eq!(
+            change(store.as_ref(), |t| t
+                .delete_object(TENANT, version, &late.id)),
+            Err(StoreError::Conflict),
+            "version {version}"
+        );
+    }
+    assert_eq!(
+        read(store.as_ref(), TENANT, &object.id),
+        Some(Stored {
+            version: 2,
+            object: changed
+        })
+    );
+    assert_eq!(
+        change(store.as_ref(), |t| t.replace_object(
+            TENANT,
+            1,
+            &key("absent")
+        )),
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        change(store.as_ref(), |t| t.delete_object(
+            TENANT,
+            1,
+            &id("absent")
+        )),
+        Err(StoreError::NotFound)
+    );
+}
+
+/// Two changes at once to one object: one wins, the other is told, and
+/// what is stored is what the winner wrote.
+pub fn two_changes_at_once_one_wins(opener: &Opener<'_>) {
+    let store = open(opener);
+    let object = key("contended");
+    insert(store.as_ref(), TENANT, &object);
+    let by = |owner: &str| {
+        let mut changed = object.clone();
+        changed.owner = owner.to_owned();
+        changed.attributes = vec![text("Name", owner)];
+        changed
+    };
+
+    // Both read the same version, in transactions that are open at once.
+    let mut first = store.begin().expect("begin");
+    let mut second = store.begin().expect("begin");
+    let read_by_first = first
+        .object(TENANT, &object.id)
+        .expect("read")
+        .expect("there");
+    let read_by_second = second
+        .object(TENANT, &object.id)
+        .expect("read")
+        .expect("there");
+    assert_eq!(read_by_first.version, read_by_second.version);
+    first
+        .replace_object(TENANT, read_by_first.version, &by("first"))
+        .expect("the first change");
+    first.commit().expect("the first commit");
+    let outcome = second
+        .replace_object(TENANT, read_by_second.version, &by("second"))
+        .and_then(|()| second.commit());
+    assert_eq!(outcome, Err(StoreError::Conflict));
+    assert_eq!(
+        read(store.as_ref(), TENANT, &object.id),
+        Some(Stored {
+            version: 2,
+            object: by("first")
+        })
+    );
+
+    // And from threads, as requests arrive: of eight that read version 2,
+    // one changes it.
+    const THREADS: usize = 8;
+    let barrier = Barrier::new(THREADS);
+    let outcomes: Vec<Result<(), StoreError>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|number| {
+                let (store, barrier, by) = (&store, &barrier, &by);
+                scope.spawn(move || {
+                    let mut transaction = store.begin()?;
+                    let stored = transaction.object(TENANT, &id("contended"))?;
+                    let version = stored.expect("there").version;
+                    barrier.wait();
+                    transaction.replace_object(
+                        TENANT,
+                        version,
+                        &by(&format!("thread {number}")),
+                    )?;
+                    transaction.commit()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().expect("a thread of the check"))
+            .collect()
+    });
+    let winners: Vec<usize> = (0..THREADS).filter(|&n| outcomes[n].is_ok()).collect();
+    assert_eq!(winners.len(), 1, "{outcomes:?}");
+    for outcome in &outcomes {
+        assert!(
+            matches!(outcome, Ok(()) | Err(StoreError::Conflict)),
+            "{outcomes:?}"
+        );
+    }
+    assert_eq!(
+        read(store.as_ref(), TENANT, &object.id),
+        Some(Stored {
+            version: 3,
+            object: by(&format!("thread {}", winners[0]))
+        })
+    );
+}
+
+/// What a transaction read stays true until it commits: two that check
+/// "nobody has this name" and then take the name cannot both commit.
+pub fn a_rule_checked_twice_at_once_passes_once(opener: &Opener<'_>) {
+    let store = open(opener);
+    let nobody_has_it = [condition("Name", Match::Text("unique".to_owned()))];
+    let named = |identifier: &str| {
+        let mut object = key(identifier);
+        object.attributes = vec![text("Name", "unique")];
+        object
+    };
+
+    let mut first = store.begin().expect("begin");
+    let mut second = store.begin().expect("begin");
+    assert_eq!(first.find_objects(TENANT, &nobody_has_it), Ok(Vec::new()));
+    assert_eq!(second.find_objects(TENANT, &nobody_has_it), Ok(Vec::new()));
+    first
+        .insert_object(TENANT, &named("first"))
+        .expect("the first takes the name");
+    first.commit().expect("the first commit");
+    let outcome = second
+        .insert_object(TENANT, &named("second"))
+        .and_then(|()| second.commit());
+    assert_eq!(outcome, Err(StoreError::Conflict));
+    assert_eq!(find(store.as_ref(), TENANT, &nobody_has_it), [id("first")]);
+}
+
+/// Removing an object removes its attributes, and leaves its audit lines.
+pub fn a_removed_object_leaves_its_audit(opener: &Opener<'_>) {
+    let store = open(opener);
+    let mut object = key("removed");
+    object.attributes = vec![text("Name", "gone")];
+    change(store.as_ref(), |t| {
+        t.insert_object(TENANT, &object)?;
+        t.audit(TENANT, &[line(&object.id, Some("Success"))])
+    })
+    .expect("adding it");
+    change(store.as_ref(), |t| t.delete_object(TENANT, 1, &object.id)).expect("removing it");
+
+    assert_eq!(read(store.as_ref(), TENANT, &object.id), None);
+    let by_name = [condition("Name", Match::Text("gone".to_owned()))];
+    assert_eq!(find(store.as_ref(), TENANT, &by_name), Vec::new());
+    let audit = change(store.as_ref(), |t| t.audit_of_object(TENANT, &object.id)).expect("audit");
+    assert_eq!(audit.len(), 1);
+    // The identifier is free again, and the old attributes do not return.
+    insert(store.as_ref(), TENANT, &key("removed"));
+    assert_eq!(
+        read(store.as_ref(), TENANT, &object.id).map(|stored| stored.object),
+        Some(key("removed"))
+    );
+}
+
+/// What belongs to one tenant is not there for another: not read, not
+/// found, not changed, not removed, in objects, journal and audit.
+pub fn tenants_are_apart(opener: &Opener<'_>) {
+    let store = open(opener);
+    let mut object = key("of-default");
+    object.attributes = vec![text("Name", "shared name")];
+    let entry = change(store.as_ref(), |t| {
+        t.insert_object(TENANT, &object)?;
+        t.audit(TENANT, &[line(&object.id, None)])?;
+        t.journal_open(TENANT, &object.id, JournalKind::Create, Duration::ZERO)
+    })
+    .expect("the object of one tenant");
+
+    let other = store.as_ref();
+    assert_eq!(read(other, OTHER_TENANT, &object.id), None);
+    assert_eq!(find(other, OTHER_TENANT, &[]), Vec::new());
+    let by_name = [condition("Name", Match::Text("shared name".to_owned()))];
+    assert_eq!(find(other, OTHER_TENANT, &by_name), Vec::new());
+    let mut stolen = object.clone();
+    stolen.owner = "mallory".to_owned();
+    assert_eq!(
+        change(other, |t| t.replace_object(OTHER_TENANT, 1, &stolen)),
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        change(other, |t| t.delete_object(OTHER_TENANT, 1, &object.id)),
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        change(other, |t| t.audit_of_object(OTHER_TENANT, &object.id)),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        change(other, |t| t.journal_open_on(OTHER_TENANT, &object.id)),
+        Ok(None)
+    );
+    assert_eq!(
+        change(other, |t| t.journal_close(
+            OTHER_TENANT,
+            entry,
+            JournalEnd::Done,
+            None
+        )),
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        change(other, |t| t.journal_retry(
+            OTHER_TENANT,
+            entry,
+            "no",
+            Duration::ZERO
+        )),
+        Err(StoreError::NotFound)
+    );
+
+    // Nothing of it changed for its own tenant.
+    assert_eq!(
+        read(store.as_ref(), TENANT, &object.id),
+        Some(Stored { version: 1, object })
+    );
+    assert_eq!(find(store.as_ref(), TENANT, &by_name), [id("of-default")]);
+    let open_entry = change(store.as_ref(), |t| {
+        t.journal_open_on(TENANT, &id("of-default"))
+    })
+    .expect("the journal")
+    .expect("still open");
+    assert_eq!((open_entry.id, open_entry.attempts), (entry, 0));
+    // The server's task is the one that sees every tenant, with its name.
+    let due = change(store.as_ref(), |t| t.journal_due_all_tenants(10)).expect("due");
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].tenant, TENANT);
+}
+
+/// A search answers the objects that meet every condition, the most
+/// recently created first.
+pub fn a_search_matches_every_condition(opener: &Opener<'_>) {
+    let store = open(opener);
+    let make = |identifier: &str, name: &str, date: i64, mask: i64| {
+        let mut object = key(identifier);
+        object.attributes = vec![
+            text("Name", name),
+            text("Name", &format!("alias of {identifier}")),
+            number("Activation Date", date),
+            number("Cryptographic Usage Mask", mask),
+            Attribute {
+                name: "Comment".to_owned(),
+                value: name.as_bytes().to_vec(),
+                key: SearchKey::None,
+            },
+        ];
+        insert(store.as_ref(), TENANT, &object);
+    };
+    make("a", "red", 100, 0b0011);
+    make("b", "blue", 200, 0b0100);
+    make("c", "red", 300, 0b0111);
+    let found = |conditions: &[Condition]| -> Vec<String> {
+        find(store.as_ref(), TENANT, conditions)
+            .into_iter()
+            .map(|id| id.0)
+            .collect()
+    };
+    let red = || condition("Name", Match::Text("red".to_owned()));
+
+    assert_eq!(found(&[]), ["c", "b", "a"]);
+    assert_eq!(found(&[red()]), ["c", "a"]);
+    // Any value of an attribute with several.
+    assert_eq!(
+        found(&[condition("Name", Match::Text("alias of b".to_owned()))]),
+        ["b"]
+    );
+    // Whole and exact: not a part, not another case, not another attribute.
+    for miss in ["re", "Red", "red ", "alias"] {
+        assert_eq!(
+            found(&[condition("Name", Match::Text(miss.to_owned()))]),
+            [""; 0],
+            "{miss:?}"
+        );
+    }
+    assert_eq!(
+        found(&[condition("Comment", Match::Text("red".to_owned()))]),
+        [""; 0]
+    );
+    assert_eq!(
+        found(&[condition("Activation Date", Match::Number(200))]),
+        ["b"]
+    );
+    assert_eq!(
+        found(&[condition("Activation Date", Match::Between(100, 200))]),
+        ["b", "a"]
+    );
+    assert_eq!(
+        found(&[condition(
+            "Activation Date",
+            Match::Between(i64::MIN, i64::MAX)
+        )]),
+        ["c", "b", "a"]
+    );
+    assert_eq!(
+        found(&[condition("Cryptographic Usage Mask", Match::Bits(0b0011))]),
+        ["c", "a"]
+    );
+    assert_eq!(
+        found(&[condition("Cryptographic Usage Mask", Match::Bits(0b0100))]),
+        ["c", "b"]
+    );
+    // Every condition, not any.
+    assert_eq!(
+        found(&[
+            red(),
+            condition("Activation Date", Match::Between(250, 400))
+        ]),
+        ["c"]
+    );
+    assert_eq!(
+        found(&[red(), condition("Activation Date", Match::Number(200))]),
+        [""; 0]
+    );
+    // A number is not a text.
+    assert_eq!(
+        found(&[condition("Activation Date", Match::Text("200".to_owned()))]),
+        [""; 0]
+    );
+}
+
+/// Text that looks like a statement is stored and found as the text it is.
+pub fn text_from_outside_is_never_a_statement(opener: &Opener<'_>) {
+    let store = open(opener);
+    let hostile = [
+        "'; DROP TABLE objects; --",
+        "\"; DROP TABLE objects; --",
+        "$1",
+        "%s %d \\ \\' ''",
+        "x' OR '1'='1",
+        "Robert'); DELETE FROM audit; --",
+    ];
+    for (index, text_value) in hostile.iter().enumerate() {
+        let mut object = key(text_value);
+        object.owner = (*text_value).to_owned();
+        object.attributes = vec![text(text_value, text_value), number("n", index as i64)];
+        change(store.as_ref(), |t| {
+            t.insert_object(text_value, &object)?;
+            t.audit(
+                text_value,
+                &[AuditLine {
+                    request: RequestId([0; 16]),
+                    client: Some((*text_value).to_owned()),
+                    operation: (*text_value).to_owned(),
+                    object: Some(object.id.clone()),
+                    outcome: Some((*text_value).to_owned()),
+                }],
+            )?;
+            let entry =
+                t.journal_open(text_value, &object.id, JournalKind::Import, Duration::ZERO)?;
+            t.journal_retry(text_value, entry, text_value, Duration::ZERO)
+        })
+        .expect("hostile text is only text");
+    }
+    for text_value in hostile {
+        let tenant = text_value;
+        assert_eq!(
+            find(
+                store.as_ref(),
+                tenant,
+                &[condition(text_value, Match::Text(text_value.to_owned()))]
+            ),
+            [id(text_value)]
+        );
+        assert_eq!(find(store.as_ref(), tenant, &[]).len(), 1);
+        let stored = read(store.as_ref(), tenant, &id(text_value)).expect("there");
+        assert_eq!(stored.object.owner, text_value);
+        let audit = change(store.as_ref(), |t| {
+            t.audit_of_object(tenant, &id(text_value))
+        })
+        .expect("the audit is there");
+        assert_eq!(audit[0].line.outcome.as_deref(), Some(text_value));
+        let entry = change(store.as_ref(), |t| {
+            t.journal_open_on(tenant, &id(text_value))
+        })
+        .expect("the journal is there")
+        .expect("open");
+        assert_eq!(entry.last_error.as_deref(), Some(text_value));
+    }
+}
+
+/// A value of an awkward size or shape is stored exactly, or refused with
+/// [`StoreError::Invalid`] and not stored at all. Never cut, never changed.
+pub fn a_value_is_stored_whole_or_refused(opener: &Opener<'_>) {
+    let store = open(opener);
+    let mut number_of = 0;
+    let mut check = |what: &str, shape: &dyn Fn(&mut Object)| {
+        number_of += 1;
+        let mut object = key(&format!("value {number_of}"));
+        shape(&mut object);
+        let tenant = TENANT;
+        match change(store.as_ref(), |t| t.insert_object(tenant, &object)) {
+            Ok(()) => {
+                let stored = read(store.as_ref(), tenant, &object.id);
+                assert!(
+                    stored.is_some_and(|stored| stored.object == object),
+                    "{what}: stored, and not as it was given"
+                );
+            }
+            Err(StoreError::Invalid(why)) => {
+                assert!(!why.is_empty(), "{what}: refused without a reason");
+                assert!(
+                    !why.contains("SECRET-MARK"),
+                    "{what}: the refusal repeats the value"
+                );
+                if !object.id.0.contains('\0') {
+                    assert_eq!(read(store.as_ref(), tenant, &object.id), None, "{what}");
+                }
+            }
+            Err(other) => panic!("{what}: neither stored nor refused as invalid: {other}"),
+        }
+    };
+
+    check("a zero byte in a text key", &|o| {
+        o.attributes = vec![text("Name", "SECRET-MARK before\0after")]
+    });
+    check("a zero byte in the name of an attribute", &|o| {
+        o.attributes = vec![text("SECRET-MARK x-\0", "v")]
+    });
+    check("a zero byte in the owner", &|o| {
+        o.owner = "SECRET-MARK\0".to_owned()
+    });
+    check("a zero byte in the identifier", &|o| {
+        o.id = id("SECRET-MARK\0id")
+    });
+    check("an empty identifier", &|o| o.id = id(""));
+    check("an empty owner", &|o| o.owner = String::new());
+    check("an attribute with no name", &|o| {
+        o.attributes = vec![text("", "v")]
+    });
+    check("a very long identifier", &|o| {
+        o.id = id(&"i".repeat(100_000))
+    });
+    check("a very long owner", &|o| o.owner = "o".repeat(100_000));
+    check("a very long name of an attribute", &|o| {
+        o.attributes = vec![text(&"n".repeat(100_000), "v")]
+    });
+    check("a text key of 8 MiB", &|o| {
+        o.attributes = vec![text("Name", &"é".repeat(4 << 20))]
+    });
+    check("a value of 8 MiB", &|o| {
+        o.attributes = vec![Attribute {
+            name: "x-big".to_owned(),
+            value: vec![0xA5; 8 << 20],
+            key: SearchKey::None,
+        }]
+    });
+    check("many attributes", &|o| {
+        o.attributes = (0..5_000).map(|n| number("x-many", n)).collect()
+    });
+    check("the first and the last date of KMIP", &|o| {
+        o.attributes = vec![number("d", i64::MIN), number("d", i64::MAX)]
+    });
+    check("an empty reference", &|o| o.key = Some(KeyRef(Vec::new())));
+    check("the largest reference", &|o| {
+        o.key = Some(KeyRef(vec![0; KeyRef::MAX_BYTES]))
+    });
+    check("a reference over the largest", &|o| {
+        o.key = Some(KeyRef(vec![0; KeyRef::MAX_BYTES + 1]))
+    });
+    check("an empty public part", &|o| o.public = Some(Vec::new()));
+    check("the highest numbers of enumerations", &|o| {
+        o.object_type = Enumerated::Unknown(u32::MAX);
+        o.state = Enumerated::Unknown(u32::MAX);
+        o.format = Some(Enumerated::Unknown(u32::MAX));
+    });
+
+    // The same for the journal and the audit trail: all, or a clear no.
+    let object = id("value journal");
+    let whole_or_refused = |what: &str, outcome: Result<(), StoreError>| {
+        assert!(
+            matches!(outcome, Ok(()) | Err(StoreError::Invalid(_))),
+            "{what}: {outcome:?}"
+        );
+        outcome.is_ok()
+    };
+    let far = change(store.as_ref(), |t| {
+        t.journal_open(TENANT, &object, JournalKind::Create, Duration::MAX)
+            .map(|_| ())
+    });
+    if whole_or_refused("a deadline beyond any date", far) {
+        let entry = change(store.as_ref(), |t| t.journal_open_on(TENANT, &object))
+            .expect("the journal")
+            .expect("open");
+        assert!(entry.due_in > Duration::from_secs(1_000_000_000));
+    }
+    let with_zero = AuditLine {
+        outcome: Some("before\0after".to_owned()),
+        ..line(&object, None)
+    };
+    let stored = whole_or_refused(
+        "a zero byte in an outcome",
+        change(store.as_ref(), |t| {
+            t.audit(TENANT, &[line(&object, None), with_zero.clone()])
+        }),
+    );
+    let audit = change(store.as_ref(), |t| t.audit_of_object(TENANT, &object)).expect("audit");
+    if stored {
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[1].line, with_zero);
+    } else {
+        // Not even the good line that came with it.
+        assert_eq!(audit.len(), 0);
+    }
+}
+
+/// The object, its audit line and the row of the journal are saved
+/// together or not at all: with a failure at each write of the
+/// transaction, at its commit, and with a transaction that is dropped.
+pub fn object_audit_and_journal_are_saved_together_or_not_at_all(opener: &Opener<'_>) {
+    let store = FailingStore::new(open(opener));
+    let object = key("together");
+
+    // Transaction 1 of a creation: the intention.
+    let entry = change(&store, |t| {
+        let entry = t.journal_open(TENANT, &object.id, JournalKind::Create, Duration::ZERO)?;
+        t.audit(TENANT, &[line(&object.id, None)])?;
+        Ok(entry)
+    })
+    .expect("the intention");
+
+    // Transaction 2: the object, the result in the audit trail, the journal
+    // closed. Four writes, counting the commit.
+    let result = |t: &mut dyn Transaction| {
+        t.insert_object(TENANT, &object)?;
+        t.audit(TENANT, &[line(&object.id, Some("Success"))])?;
+        t.journal_close(TENANT, entry, JournalEnd::Done, None)
+    };
+    let state = |store: &dyn Store| {
+        change(store, |t| {
+            Ok((
+                t.object(TENANT, &object.id)?.is_some(),
+                t.audit_of_object(TENANT, &object.id)?.len(),
+                t.journal_open_on(TENANT, &object.id)?.is_some(),
+            ))
+        })
+        .expect("reading what was left")
+    };
+    let nothing = (false, 1, true);
+
+    for failing in 1..=4 {
+        store.fail_at(failing);
+        let outcome = change(&store, result);
+        assert!(
+            matches!(outcome, Err(StoreError::Unavailable(_))),
+            "write {failing}: {outcome:?}"
+        );
+        assert_eq!(store.writes(), failing);
+        store.fail_at(0);
+        assert_eq!(state(&store), nothing, "after a failure at write {failing}");
+    }
+
+    // Written and not committed.
+    let mut dropped = store.begin().expect("begin");
+    result(dropped.as_mut()).expect("the three writes");
+    drop(dropped);
+    assert_eq!(
+        state(&store),
+        nothing,
+        "after a transaction that was dropped"
+    );
+
+    // A caller that does not look at the error and goes on.
+    store.fail_at(2);
+    let mut careless = store.begin().expect("begin");
+    careless.insert_object(TENANT, &object).expect("write 1");
+    let _ = careless.audit(TENANT, &[line(&object.id, Some("Success"))]);
+    assert_eq!(
+        careless.journal_close(TENANT, entry, JournalEnd::Done, None),
+        Err(StoreError::Aborted)
+    );
+    assert_eq!(careless.commit(), Err(StoreError::Aborted));
+    store.fail_at(0);
+    assert_eq!(state(&store), nothing, "after an error nobody looked at");
+
+    // With no failure, the three are there.
+    store.fail_at(0);
+    change(&store, result).expect("the result");
+    assert_eq!(store.writes(), 4);
+    assert_eq!(state(&store), (true, 2, false));
+}
+
+/// After an error of the catalogue itself, nothing else of the transaction
+/// is saved, whatever the caller does next.
+pub fn a_step_that_fails_ends_the_transaction(opener: &Opener<'_>) {
+    let store = open(opener);
+    insert(store.as_ref(), TENANT, &key("already"));
+
+    type Failure<'a> = &'a dyn Fn(&mut dyn Transaction) -> StoreError;
+    let failures: [(&str, Failure<'_>); 4] = [
+        ("an identifier in use", &|t| {
+            t.insert_object(TENANT, &key("already"))
+                .expect_err("in use")
+        }),
+        ("an old version", &|t| {
+            t.replace_object(TENANT, 9, &key("already"))
+                .expect_err("old")
+        }),
+        ("an object that is not there", &|t| {
+            t.delete_object(TENANT, 1, &id("absent"))
+                .expect_err("absent")
+        }),
+        ("a row of the journal that is not there", &|t| {
+            t.journal_close(TENANT, super::JournalId(i64::MAX), JournalEnd::Done, None)
+                .expect_err("absent")
+        }),
+    ];
+    for (number, (what, fail)) in failures.into_iter().enumerate() {
+        let before = key(&format!("before {number}"));
+        let after = key(&format!("after {number}"));
+        let mut transaction = store.begin().expect("begin");
+        transaction
+            .insert_object(TENANT, &before)
+            .expect("the write before");
+        assert_ne!(fail(transaction.as_mut()), StoreError::Aborted, "{what}");
+        assert_eq!(
+            transaction.insert_object(TENANT, &after),
+            Err(StoreError::Aborted),
+            "{what}"
+        );
+        assert_eq!(
+            transaction.object(TENANT, &before.id),
+            Err(StoreError::Aborted),
+            "{what}"
+        );
+        assert_eq!(transaction.commit(), Err(StoreError::Aborted), "{what}");
+        assert_eq!(read(store.as_ref(), TENANT, &before.id), None, "{what}");
+        assert_eq!(read(store.as_ref(), TENANT, &after.id), None, "{what}");
+    }
+    // The catalogue goes on working.
+    insert(store.as_ref(), TENANT, &key("later"));
+}
+
+/// An object has one operation open at a time, and an operation is ended
+/// once.
+pub fn the_journal_has_one_operation_open_per_object(opener: &Opener<'_>) {
+    let store = open(opener);
+    let object = id("journal");
+    let open_one = |tenant: &str, kind: JournalKind| {
+        change(store.as_ref(), |t| {
+            t.journal_open(tenant, &object, kind, Duration::from_secs(3600))
+        })
+    };
+    let first = open_one(TENANT, JournalKind::Create).expect("the first operation");
+    assert_eq!(
+        open_one(TENANT, JournalKind::Destroy),
+        Err(StoreError::Busy)
+    );
+    assert_eq!(
+        open_one(OTHER_TENANT, JournalKind::Create),
+        Err(StoreError::Busy)
+    );
+
+    let entry = change(store.as_ref(), |t| t.journal_open_on(TENANT, &object))
+        .expect("the journal")
+        .expect("open");
+    assert_eq!(entry.id, first);
+    assert_eq!(entry.tenant, TENANT);
+    assert_eq!(entry.object, object);
+    assert_eq!(entry.kind, JournalKind::Create);
+    assert_eq!((entry.attempts, entry.last_error), (0, None));
+
+    change(store.as_ref(), |t| {
+        t.journal_close(TENANT, first, JournalEnd::Done, None)
+    })
+    .expect("ending it");
+    assert_eq!(
+        change(store.as_ref(), |t| t.journal_open_on(TENANT, &object)),
+        Ok(None)
+    );
+    // Ended once: whoever comes second is told.
+    for end in [JournalEnd::Done, JournalEnd::Failed, JournalEnd::Undone] {
+        assert_eq!(
+            change(store.as_ref(), |t| t.journal_close(
+                TENANT,
+                first,
+                end,
+                Some("late")
+            )),
+            Err(StoreError::Conflict)
+        );
+    }
+    assert_eq!(
+        change(store.as_ref(), |t| {
+            t.journal_retry(TENANT, first, "late", Duration::ZERO)
+        }),
+        Err(StoreError::Conflict)
+    );
+
+    // The object can have its next operation, of every kind and end.
+    let kinds = [
+        (JournalKind::Import, JournalEnd::Failed),
+        (JournalKind::Destroy, JournalEnd::Undone),
+        (JournalKind::State, JournalEnd::Done),
+        (JournalKind::Attributes, JournalEnd::Failed),
+    ];
+    for (kind, end) in kinds {
+        let next = open_one(TENANT, kind).expect("the next operation");
+        assert_ne!(next, first);
+        let entry = change(store.as_ref(), |t| t.journal_open_on(TENANT, &object))
+            .expect("the journal")
+            .expect("open");
+        assert_eq!(entry.kind, kind);
+        change(store.as_ref(), |t| {
+            t.journal_close(TENANT, next, end, Some("why"))
+        })
+        .expect("ending it");
+    }
+}
+
+/// A row is not due before its deadline, and an attempt that settles
+/// nothing leaves it open, counted, and due again later: the server can
+/// look again for as long as it decides.
+pub fn the_journal_waits_and_looks_again(opener: &Opener<'_>) {
+    let store = open(opener);
+    let hour = Duration::from_secs(3600);
+    let due = || -> Vec<String> {
+        change(store.as_ref(), |t| t.journal_due_all_tenants(100))
+            .expect("the due rows")
+            .into_iter()
+            .map(|entry| entry.object.0)
+            .collect()
+    };
+    let (in_flight, lost) = change(store.as_ref(), |t| {
+        Ok((
+            t.journal_open(TENANT, &id("in flight"), JournalKind::Create, hour)?,
+            t.journal_open(
+                OTHER_TENANT,
+                &id("lost"),
+                JournalKind::Create,
+                Duration::ZERO,
+            )?,
+        ))
+    })
+    .expect("two operations");
+
+    // The one whose request is still at work is not for the task.
+    assert_eq!(due(), ["lost"]);
+    let waiting = change(store.as_ref(), |t| {
+        t.journal_open_on(TENANT, &id("in flight"))
+    })
+    .expect("the journal")
+    .expect("open");
+    assert!(waiting.due_in > hour - Duration::from_secs(60) && waiting.due_in <= hour);
+
+    // The backend says "no such key": not final, look again in an hour.
+    change(store.as_ref(), |t| {
+        t.journal_retry(OTHER_TENANT, lost, "no key with this label yet", hour)
+    })
+    .expect("an attempt");
+    assert_eq!(due(), [""; 0]);
+    // Look again now: it is due, with what the server needs to decide.
+    change(store.as_ref(), |t| {
+        t.journal_retry(OTHER_TENANT, lost, "still no key", Duration::ZERO)
+    })
+    .expect("another attempt");
+    let entries = change(store.as_ref(), |t| t.journal_due_all_tenants(100)).expect("due");
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!((entry.id, entry.tenant.as_str()), (lost, OTHER_TENANT));
+    assert_eq!(entry.attempts, 2);
+    assert_eq!(entry.last_error.as_deref(), Some("still no key"));
+    assert_eq!(entry.due_in, Duration::ZERO);
+    assert!(entry.open_for < hour);
+
+    // The request that ran out of time: its row is due at its deadline.
+    change(store.as_ref(), |t| {
+        t.journal_retry(TENANT, in_flight, "the deadline passed", Duration::ZERO)
+    })
+    .expect("an attempt");
+    // The longest due first, and no more than asked.
+    assert_eq!(due(), ["lost", "in flight"]);
+    let one = change(store.as_ref(), |t| t.journal_due_all_tenants(1)).expect("due");
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].id, lost);
+
+    // Given up: closed with its reason, and due no more.
+    change(store.as_ref(), |t| {
+        t.journal_close(
+            OTHER_TENANT,
+            lost,
+            JournalEnd::Failed,
+            Some("never appeared"),
+        )
+    })
+    .expect("giving up");
+    assert_eq!(due(), ["in flight"]);
+}
+
+/// The audit lines of an object come back as written, in the order
+/// written, each with its time.
+pub fn audit_lines_stay_as_written(opener: &Opener<'_>) {
+    let store = open(opener);
+    let object = id("audited");
+    let lines = vec![
+        line(&object, None),
+        AuditLine {
+            request: RequestId([0xAB; 16]),
+            client: None,
+            operation: "journal".to_owned(),
+            object: Some(object.clone()),
+            outcome: Some("Undone: ñ 鍵 🔑".to_owned()),
+        },
+        line(&object, Some("Success")),
+    ];
+    // Lines about nothing, and about something else, are not of this one.
+    let apart = vec![
+        AuditLine {
+            object: None,
+            ..line(&object, Some("Success"))
+        },
+        line(&id("another"), Some("Success")),
+    ];
+    change(store.as_ref(), |t| {
+        t.audit(TENANT, &lines[..1])?;
+        t.audit(TENANT, &apart)?;
+        t.audit(TENANT, &[])
+    })
+    .expect("the first line");
+    // Many at once, as the lines of operations that change nothing arrive.
+    change(store.as_ref(), |t| t.audit(TENANT, &lines[1..])).expect("the others");
+
+    let audit = change(store.as_ref(), |t| t.audit_of_object(TENANT, &object)).expect("audit");
+    let read_lines: Vec<AuditLine> = audit.iter().map(|audited| audited.line.clone()).collect();
+    assert_eq!(read_lines, lines);
+    assert!(audit.windows(2).all(|pair| pair[0].at <= pair[1].at));
+    let age = audit[0].at.elapsed().unwrap_or_default();
+    assert!(age < Duration::from_secs(3600), "written {age:?} ago");
+}
+
+/// A catalogue made with one plugin does not open with the name of
+/// another, and what it holds is not touched by the attempt.
+pub fn a_catalogue_belongs_to_one_plugin(opener: &Opener<'_>) {
+    let store = opener("software").expect("the first opening makes the catalogue");
+    insert(store.as_ref(), TENANT, &key("kept"));
+    drop(store);
+
+    for other in ["pkcs11", "Software", "software ", "softwar", ""] {
+        match opener(other) {
+            Err(StoreError::WrongPlugin {
+                catalogue,
+                configured,
+            }) => assert_eq!(
+                (catalogue.as_str(), configured.as_str()),
+                ("software", other)
+            ),
+            // A name the catalogue could never have is refused as such.
+            Err(StoreError::Invalid(_)) => {}
+            Err(error) => panic!("opened with {other:?}: {error}"),
+            Ok(_) => panic!("the catalogue of \"software\" opened with {other:?}"),
+        }
+    }
+    let store = opener("software").expect("its own plugin opens it again");
+    assert!(read(store.as_ref(), TENANT, &id("kept")).is_some());
+}
+
+/// Several servers that start at once on an empty catalogue: it is made
+/// once, and it belongs to one plugin.
+pub fn opened_at_once_it_is_made_once(opener: &Opener<'_>) {
+    const SERVERS: usize = 6;
+    let barrier = Barrier::new(SERVERS);
+    let names = ["one", "two"];
+    let outcomes: Vec<Result<Box<dyn Store>, StoreError>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..SERVERS)
+            .map(|number| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    opener(names[number % 2])
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().expect("a thread of the check"))
+            .collect()
+    });
+    let opened: Vec<usize> = (0..SERVERS).filter(|&n| outcomes[n].is_ok()).collect();
+    let winner = names[opened[0] % 2];
+    for (number, outcome) in outcomes.iter().enumerate() {
+        match outcome {
+            Ok(_) => assert_eq!(names[number % 2], winner, "two plugins opened it"),
+            Err(StoreError::WrongPlugin { catalogue, .. }) => {
+                assert_eq!(catalogue, winner);
+                assert_ne!(names[number % 2], winner);
+            }
+            Err(error) => panic!("server {number}: {error}"),
+        }
+    }
+    assert_eq!(opened.len(), SERVERS / 2);
+    // Every one of them works on the same catalogue.
+    for (count, &number) in opened.iter().enumerate() {
+        let store = outcomes[number].as_ref().expect("opened");
+        insert(store.as_ref(), TENANT, &key(&format!("by server {number}")));
+        assert_eq!(find(store.as_ref(), TENANT, &[]).len(), count + 1);
+    }
+}

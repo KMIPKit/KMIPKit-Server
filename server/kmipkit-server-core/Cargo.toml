@@ -8,8 +8,14 @@ repository.workspace = true
 license = "AGPL-3.0-only"
 publish = false
 
+[features]
+# The battery every implementation of `Store` must pass, and the wrapper
+# that fails on purpose. For tests: the server does not turn it on.
+testing = []
+
 [dependencies]
 kmipkit.workspace = true
+kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
 
 [lints]
 workspace = true

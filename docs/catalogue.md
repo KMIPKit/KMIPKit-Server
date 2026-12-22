@@ -1,0 +1,219 @@
+# The catalogue
+
+The catalogue is what the server knows about every object: its identity,
+its attributes, its state, and the reference of the plugin to its key.
+With it go the audit trail and the journal of operations that are not
+finished. It is always PostgreSQL
+([decision 0005](decisions/0005-always-postgresql-behind-store.md)).
+
+The server does not work yet: this page describes the catalogue, which
+later pieces use.
+
+## Two packages
+
+- **`kmipkit-server-core`, module `store`**: the interface. Two traits:
+  `Store`, the catalogue, and `Transaction`, one change to it. The core
+  speaks to them and never writes SQL.
+- **`kmipkit-server-postgres`**: `PgStore`, the interface on PostgreSQL,
+  with the tables and their changes. No other package depends on a
+  database.
+
+The exact text of the interface is in the code:
+`cargo doc --no-deps -p kmipkit-server-core --features testing --open`.
+
+## What the interface promises
+
+1. **All or nothing.** What a transaction writes is saved when it
+   commits, together, or not at all. The object, its audit line and the
+   row of the journal go in one transaction.
+2. **A step that fails ends the transaction.** After an error, every
+   other call answers `Aborted`, the commit too. Code that forgets to
+   look at an error cannot save half a change.
+3. **Nothing is overwritten in silence.** An object has a version. A
+   change names the version it read, and is refused with `Conflict` if
+   the object changed since. Transactions are serializable: two that
+   check a rule and then write cannot both commit
+   ([decision 0012](decisions/0012-serializable-transactions-and-a-version-per-object.md)).
+   `Conflict` is ordinary: the transaction is tried again.
+4. **A query names its tenant.** It is the first argument of every
+   method. The one exception is `journal_due_all_tenants`, for the
+   server's own task. What belongs to another tenant is not there.
+5. **A value is stored whole or refused.** See "Sizes and shapes".
+6. **A catalogue belongs to one plugin**
+   ([decision 0007](decisions/0007-one-server-one-plugin.md)). It is
+   opened with the name of the plugin, and the first opening writes it
+   down. With another name it does not open.
+
+| Part of `Transaction` | For |
+|---|---|
+| `insert_object`, `object`, `replace_object`, `delete_object` | Creating, reading, changing and removing an object with its attributes |
+| `find_objects` | *Locate*: the objects whose attributes match, the newest first |
+| `journal_open`, `journal_close`, `journal_retry`, `journal_open_on`, `journal_due_all_tenants` | The journal: an operation that goes to the backend, and the task that finishes or undoes what was left |
+| `audit`, `audit_of_object` | The audit trail |
+| `commit` | Saving all of it |
+
+## The tables
+
+They are in one schema of a database, `kmipkit` unless told. The file
+[`0001_catalogue.sql`](../server/kmipkit-server-postgres/migrations/0001_catalogue.sql)
+has them with their comments.
+
+| Table | What it holds |
+|---|---|
+| `meta` | One row: the name of the plugin the catalogue was made with |
+| `objects` | One row per object: identifier, tenant, version, type, state, owner, the reference of the plugin, the class of the key, the format it was registered in, and its public part |
+| `attributes` | One row per value of an attribute: its name, the whole value as the core encodes it, and what a search compares, a text or a number |
+| `journal` | One row per operation that changes something in the backend: the object, the kind, the phase (`open`, `done`, `failed`, `undone`), the attempts, the last error, when it was opened and when it is due |
+| `audit` | One row per line: when, the number of the request, the tenant, the client, the operation, the object and the outcome. Rows are added and never changed |
+| `schema_migrations` | Which schema changes have been applied |
+
+- **The identifier of an object is unique in the whole catalogue**,
+  whatever the tenant. It is also the label of the key in the backend.
+- **The catalogue does not understand attributes.** The core names them
+  and encodes their values in one form for KMIP 2.0, 2.1 and 3.0.
+- **A date is a number**, as KMIP counts it. Every date KMIP can write
+  fits, which is not true of the date type of PostgreSQL.
+- **The journal has one open row per object.** A second operation on the
+  same object is told `Busy`.
+- **A row of the journal is due at a time.** Until then it belongs to the
+  request that opened it. After that, the task of the server takes it. An
+  attempt that settles nothing (`journal_retry`) counts, keeps its reason
+  and sets when to look again: a backend that says "no such key" right
+  after a call whose outcome nobody knows may still create it, so the
+  server looks again for as long as it decides, and the row says how long
+  it has been open.
+- **Removing an object** removes its attributes. Its audit lines and its
+  rows of the journal stay.
+
+How the tables change is
+[decision 0011](decisions/0011-how-the-schema-changes.md): numbered SQL
+files inside the program, applied when the server starts. A catalogue
+changed by a newer server does not open with an older one. Two servers
+that start at once change the schema one after the other.
+
+## Key material
+
+The catalogue holds no key material of the server's own, at this stage or
+by this interface. What it holds of a key is the reference of the plugin,
+which only the plugin understands. A plugin that keeps its keys inside
+the reference, as the software plugin will, wraps them itself before the
+server sees them: what reaches the table is already wrapped. Secret data
+and opaque objects go to the plugin too. The public part of a key pair
+and certificates are kept here, and are public.
+
+A reference is still not shown: no error and no log holds one.
+
+## Sizes and shapes
+
+A value is stored exactly as given, or refused with an error that says
+what and why (`Invalid`). Nothing is cut or changed.
+
+| Value | Stored | Refused |
+|---|---|---|
+| Identifier, tenant, owner, client, operation, name of an attribute | Any Unicode, from 1 to 1024 bytes | Empty, longer, or with the character U+0000 |
+| Text a search compares, error of the journal, outcome of an audit line | Any Unicode, up to 64 MiB | Longer, or with U+0000 |
+| Value of an attribute, public part | Any bytes, up to 64 MiB | Longer |
+| Number a search compares, a date among them | Any 64-bit number | Nothing |
+| Reference of a key | From 1 byte to 64 KiB, as the contract says | Empty, or longer |
+| Wait of the journal | Up to a hundred years | Longer |
+
+U+0000 is valid in a text of KMIP, and no text of PostgreSQL can hold it.
+The database must be encoded in UTF8, or the catalogue does not open.
+
+## SQL
+
+No statement is built from text that comes from outside. The statements
+of requests are constants in one file,
+[`sql.rs`](../server/kmipkit-server-postgres/src/sql.rs), and values
+travel apart, as parameters. The search is put together from those
+constants and the numbers of its parameters. The one name written inside
+a statement is the schema, a setting of the operator, checked first:
+lower-case letters, digits and `_`.
+
+## Settings
+
+They are the fields of `PostgresConfig`. The configuration file of the
+server arrives with the executable; these will be its part about the
+catalogue.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `host` | none | The name or address of PostgreSQL, or the folder of its Unix socket |
+| `port` | 5432 | Its port |
+| `database` | none | The database |
+| `user` | none | The role the server connects as. It must be able to create the schema, or own it |
+| `password` | none | Its password. It is never written to a log or an error |
+| `schema` | `kmipkit` | The schema of the catalogue, made if it is not there. One catalogue per schema |
+| `ca_file` | none | The authorities that may have signed the certificate of PostgreSQL, in PEM. Added to those of the system. Giving it asks for TLS with a local server too |
+| `connect_timeout` | 10 seconds | How long connecting may take |
+| `idle_connections` | 4 | How many connections stay open when nobody uses them |
+
+**TLS.** The connection is over TLS 1.2 or later, with the certificate of
+the server and the name in it checked, unless the server is local. Local
+is a Unix socket, or a loopback address written as an address:
+`127.0.0.1`, `::1`. A name is never local, `localhost` included. No
+setting turns TLS off for a server that is not local.
+
+**Connections.** A transaction takes one for as long as it lasts, so
+there are as many as transactions at once: at most one per thread of the
+server that is using the catalogue.
+
+**PostgreSQL 18 or later**
+([decision 0010](decisions/0010-postgresql-18-and-the-postgres-crate.md)).
+
+## Running the tests
+
+The tests of the catalogue need a PostgreSQL and do not start one. They
+read where it is from the variable `KMIPKIT_SERVER_TEST_POSTGRES`.
+Without it they **fail**, and say what to do: they are not skipped. The
+other tests of the workspace need no database.
+
+```bash
+eval "$(scripts/test-postgres.sh start)"
+cargo test --workspace
+scripts/test-postgres.sh stop
+```
+
+`start` needs Docker and `openssl`. It runs the official image of
+PostgreSQL 18.7, pinned by its digest, in a container named
+`kmipkit-server-test-postgres`:
+
+- it listens on `127.0.0.1`, port 55432 (another with
+  `KMIPKIT_SERVER_TEST_POSTGRES_PORT`);
+- its password is made for the run, and is in the variable;
+- it has 512 MiB of memory at most;
+- it has TLS on, with a certificate for `localhost` made in the
+  container, for the test that reaches it by name;
+- its data is in the container and goes with it at `stop`.
+
+Each test makes a schema with a name of its own and removes it at the
+end, so the tests run at once. Continuous integration runs the same
+script.
+
+Another PostgreSQL works too: give its URL in the variable,
+`postgresql://user:password@host:port/database`. The role must be able to
+create schemas, and the TLS test needs what the script sets up.
+
+### For a test of another package
+
+With the feature `testing`:
+
+- `kmipkit_server_postgres::testing::TestCatalogue` is an empty catalogue
+  of its own for one test.
+- `kmipkit_server_core::store::FailingStore` wraps a store and fails the
+  write it is told to, counting from 1, the commit included. What it
+  leaves is what a real failure leaves.
+- `kmipkit_server_core::store::battery` is the battery every store
+  passes, and `store_battery!` makes one test of each of its checks.
+  Another database enters by passing it.
+
+## What it does not do yet
+
+- No report of the journal: rows that failed are in the table and nothing
+  lists them.
+- No pages in a search: it answers every object that matches.
+- A statement is prepared each time it runs.
+- No limit to how long a statement may take.
+- No certificate of its own for the server to show PostgreSQL.
+- Nothing stops who administers the database from changing a row, the
+  audit trail included.
