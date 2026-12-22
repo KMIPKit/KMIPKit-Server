@@ -113,7 +113,7 @@ impl Folder {
 clients:
   - name: lab
     certificate_sha256: {}
-    operations: [DiscoverVersions, Query, Log, Create, Register, Get, GetAttributes, Activate, Revoke, Destroy, Obliterate]
+    operations: [DiscoverVersions, Query, Interop, Log, Create, Register, Get, GetAttributes, Activate, Revoke, Destroy, Obliterate]
 catalogue:
   host: 127.0.0.1
   port: 1
@@ -380,13 +380,17 @@ fn connect(folder: &Folder, port: u16) -> Client {
     client.connect().unwrap()
 }
 
-/// Tells the server to stop, and reads the rest of what it says.
-fn stop(mut server: Child, mut said: BufReader<ChildStderr>, log: &mut String) {
+fn tell_to_stop(server: &Child) {
     let kill = Command::new("kill")
         .arg("-TERM")
         .arg(server.id().to_string())
         .status();
     assert!(kill.unwrap().success());
+}
+
+/// Tells the server to stop, and reads the rest of what it says.
+fn stop(mut server: Child, mut said: BufReader<ChildStderr>, log: &mut String) {
+    tell_to_stop(&server);
     said.read_to_string(log).unwrap();
     assert!(server.wait().unwrap().success(), "{log}");
 }
@@ -539,7 +543,14 @@ fn played(only: &[String]) -> (Vec<String>, TestCatalogue, String) {
     );
     let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
     let (certificate, key) = folder.lab.write(&folder.path, "lab");
-    let (server, said, mut log, port) = folder.start(&folder.served(&catalogue));
+    let (mut server, mut said, mut log, port) = folder.start(&folder.served(&catalogue));
+    // The log is read while the cases are played: with nobody reading, the
+    // server waits at the first line that no longer fits in the pipe.
+    let reading = std::thread::spawn(move || {
+        let mut rest = String::new();
+        said.read_to_string(&mut rest).unwrap();
+        rest
+    });
 
     let mut reports = Vec::new();
     for (profiles, version) in [
@@ -563,7 +574,9 @@ fn played(only: &[String]) -> (Vec<String>, TestCatalogue, String) {
     }
     // The server is stopped before anything is said of the cases: one left
     // running would keep the output of the test open.
-    stop(server, said, &mut log);
+    tell_to_stop(&server);
+    log.push_str(&reading.join().unwrap());
+    assert!(server.wait().unwrap().success(), "{log}");
     (reports, catalogue, log)
 }
 
