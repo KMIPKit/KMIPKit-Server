@@ -76,7 +76,7 @@ released yet.
   checker and gives the known answers of the OASIS cases `CS-BC-M-*-30`.
   **It is not an HSM**: [`docs/plugin-software.md`](docs/plugin-software.md)
   says what it does not protect, and decision 0016 has the format and what
-  an attacker gets. The server does not load it yet.
+  an attacker gets.
 - **The core, with the journal** (`kmipkit_server_core::core` and
   `gate`): *Create* of a symmetric key and *Destroy*, each in three
   steps, so that whatever is cut between the backend and the catalogue
@@ -90,4 +90,17 @@ released yet.
   keeps its keys and has no labels can be left with an orphan key, which
   the journal says and cannot repair.
   [`docs/journal.md`](docs/journal.md) has every case with its test, and
-  decision 0017 the reasons. The program does not load a plugin yet.
+  decision 0017 the reasons.
+- **The server keeps keys.** `kmipkit-server run` opens the catalogue and
+  then the plugin the file names, and answers *Create* and *Destroy*. The
+  file has two new blocks: `plugin` (its name, the time a call may take
+  and its settings; required) and `journal` (how often its task runs and
+  how long it looks for a key nobody knows about). A configuration file
+  without `plugin` no longer starts. `kmipkit-server create-master-key
+  <new file>` makes a master key for the software plugin; the server
+  never makes one by itself. A catalogue made with another plugin stops
+  the server before it opens anything else.
+- A response has no *Server Correlation Value* when its request has a
+  *Client Correlation Value*, as the OASIS test cases have it; the log
+  has both. The cases SKFF-M-1 to SKFF-M-4 of KMIP 2.0, 2.1 and 3.0 pass
+  against the server with the software plugin, in continuous integration.

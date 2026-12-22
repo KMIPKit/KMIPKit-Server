@@ -1,22 +1,36 @@
 # The configuration file
 
 The server starts from one file, in YAML. It says where to listen, who the
-clients are and what each may do, the limits of a connection, and where
-the catalogue is.
+clients are and what each may do, the limits of a connection, where the
+catalogue is, and which plugin keeps the keys.
 
 ```bash
-kmipkit-server validate server.yaml   # reads the file and starts nothing
-kmipkit-server run server.yaml        # serves until SIGTERM or SIGINT
+kmipkit-server validate server.yaml          # reads the file and starts nothing
+kmipkit-server create-master-key master-1.key  # for the software plugin, once
+kmipkit-server run server.yaml               # serves until SIGTERM or SIGINT
 ```
 
 **Not for production.** The server says so each time it starts.
 
-What works today: the server listens, knows its clients, and answers
-*Discover Versions*, *Query*, *Interop* and *Log* in KMIP 2.0, 2.1 and 3.0.
-Any other operation is answered *Operation Not Supported*. It holds no
-keys yet, and **it does not open the catalogue yet**: no operation uses
-it. The settings of the catalogue are read and checked, so that a file
-that is valid today stays valid.
+What works today: the server listens, knows its clients, opens its
+catalogue and its plugin, and answers *Discover Versions*, *Query*,
+*Interop*, *Log*, *Create* of a symmetric key and *Destroy* in KMIP 2.0,
+2.1 and 3.0. Any other operation is answered *Operation Not Supported*.
+
+## How it starts
+
+1. It reads the file. What is wrong in it stops the server here, and
+   `validate` says the same without starting anything.
+2. It opens the catalogue, and makes or changes its tables if it must
+   ([`catalogue.md`](catalogue.md)). **A catalogue belongs to one
+   plugin**: one that was made with another name does not open, and the
+   server stops before it touches the backend.
+3. It opens the plugin, with its settings, and asks its backend how it
+   is. A plugin that does not open stops the server. A backend that is
+   down does not: the server says so and what needs it fails until it is
+   back.
+4. It listens. A task settles what an earlier run left half done in the
+   backend, now and every few seconds ([`journal.md`](journal.md)).
 
 ## A complete example
 
@@ -58,6 +72,19 @@ catalogue:
   connect_timeout_seconds: 10
   idle_connections: 4
 
+plugin:
+  name: software
+  timeout_seconds: 30
+  settings:
+    master_keys:
+      - number: 1
+        file: master-1.key
+    seal_with: 1
+
+journal:
+  interval_seconds: 5
+  look_for_seconds: 300
+
 log_level: info
 ```
 
@@ -66,12 +93,12 @@ log_level: info
 - **A key that is not a setting is an error**, and the server does not
   start. So is a key written twice, a second document, an anchor, an alias
   or a tag: the file is plain YAML.
-- **The file holds no secret.** The private key and the password of the
-  catalogue are in files of their own, and the file names them. It can be
-  kept in a repository.
-- **A file with a secret that others can open is refused.** `key_file` and
-  `password_file` must be files that only their owner can read or write
-  (`chmod 600`).
+- **The file holds no secret.** The private key, the password of the
+  catalogue and the master key of the software plugin are in files of
+  their own, and the file names them. It can be kept in a repository.
+- **A file with a secret that others can open is refused.** `key_file`,
+  `password_file` and a master key must be files that only their owner can
+  read or write (`chmod 600`).
 - **A secret is never written** to the log or to an error. An error about
   the file names the key that is wrong, and never quotes its value.
 - A path that does not start at the root is taken from the folder of the
@@ -186,6 +213,51 @@ Not opened yet. [`catalogue.md`](catalogue.md) describes the catalogue.
 The connection is over TLS unless PostgreSQL is local, and no setting
 turns that off ([`catalogue.md`](catalogue.md), "Settings").
 
+## `plugin`: where the keys are
+
+A server has exactly one plugin
+([decision 0007](decisions/0007-one-server-one-plugin.md)), and this
+block is required.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `name` | none | The plugin. This program has one: `software`, which keeps the keys itself, sealed inside the catalogue ([`plugin-software.md`](plugin-software.md)) |
+| `timeout_seconds` | 30 | How long one call to the plugin may take, its wait for a place among the calls of the others included. From 1 to 86400. A call that finds no place in that time is answered *Server Limit Exceeded* |
+| `settings` | none | The settings of the plugin, which are its own: the server passes them on and the plugin checks them. Those of `software` are in [`plugin-software.md`](plugin-software.md), "Settings" |
+
+- **The settings are written in YAML and reach the plugin as JSON.** A
+  value without quotes is a whole number if it reads as one, `true` or
+  `false` if it is one of the two, and a text otherwise. A value in quotes
+  is a text.
+- A file the settings of `software` name is taken from the folder of the
+  configuration file unless it starts at the root, as any other file.
+- `validate` checks the settings as far as it can without opening a file.
+  A master key file that is missing, or that others can read, is found
+  when the server starts, and stops it.
+- **The plugin of a catalogue is not changed.** To use another, start
+  with an empty schema.
+
+The master key of the software plugin is made once, on purpose, and never
+by a server that starts:
+
+```bash
+kmipkit-server create-master-key /etc/kmipkit-server/master-1.key
+```
+
+The file is for its owner only, and a file that is there is never written
+over. **Keep a copy, and never beside the copies of the catalogue.**
+
+## `journal`: what was left half done
+
+An operation that makes or destroys a key changes the backend and the
+catalogue, and something may be cut in between. The journal is what
+settles it ([`journal.md`](journal.md)). The block is optional.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `interval_seconds` | 5 | How often the task of the journal runs: it asks the backend how it is, and settles the operations no request answers for any more. From 1 to 86400 |
+| `look_for_seconds` | 300 | After a creation whose outcome nobody knows, how long the task keeps looking for the key in the backend before it decides that none was made. A real server was seen to create a key six seconds after it stopped answering. Shorter, and a key that arrives late stays in the backend with nobody knowing. From 1 to 86400 |
+
 ## `log_level`
 
 `off`, `error`, `warn`, `info` (the default), `debug` or `trace`. The log
@@ -193,7 +265,10 @@ goes to the standard error, one line each, with no time: what runs the
 server stamps it.
 
 - `info`: the address, what was refused and why, what *Interop* and *Log*
-  were told.
+  were told, and each operation the journal settles.
+- `error`: a backend that is down, a catalogue that fails in the middle
+  of an operation, and a key that may have been left in a backend with
+  nobody knowing.
 - `debug`: each connection and each request, with its *Server Correlation
   Value* and the *Client Correlation Value* of the client.
 
@@ -204,7 +279,7 @@ escaped: a client cannot write a line of its own in the log.
 
 | What arrives | The answer |
 |---|---|
-| A request in KMIP 2.0, 2.1 or 3.0 | A response in the same version, with *Time Stamp* and *Server Correlation Value* |
+| A request in KMIP 2.0, 2.1 or 3.0 | A response in the same version, with *Time Stamp*, and with *Server Correlation Value* unless the request has a *Client Correlation Value*, as the OASIS test cases have it (decision 0017). The log has both, at `debug` |
 | A request in another version, KMIP 1.x among them | *Unsupported Protocol Version*, in the nearest version the server speaks: 2.0 for KMIP 1.x. The connection stays open |
 | What is not a request | *Invalid Message*, in KMIP 2.0 if it does not say its version |
 | A batch | Its items in order. After a failure the batch stops, or goes on if the request says *Continue* |

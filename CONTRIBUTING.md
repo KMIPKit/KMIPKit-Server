@@ -98,6 +98,18 @@ container, and sets the variable they read
 ([`docs/catalogue.md`](docs/catalogue.md), "Running the tests"). The other
 tests need no database.
 
+One test plays test cases of OASIS against the server, and is ignored
+unless asked for. Neither the cases nor the program that plays them are
+in this repository: both are in [KMIPKit](https://github.com/garaguv/KMIPKit),
+at the commit `.github/workflows/ci.yml` names.
+
+```bash
+cargo build --manifest-path ../KMIPKit/Cargo.toml -p kmipkit-oasis-player --locked
+export KMIPKIT_OASIS_PLAYER="$PWD/../KMIPKit/target/debug/kmipkit-oasis-player"
+export KMIPKIT_OASIS_CASES="$PWD/../KMIPKit/tests/vectors/oasis"
+cargo test -p kmipkit-server --locked --test server -- --ignored
+```
+
 `git config core.hooksPath .githooks` turns on a hook that runs the first
 two before each push.
 

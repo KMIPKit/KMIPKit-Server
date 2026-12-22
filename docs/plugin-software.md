@@ -72,10 +72,13 @@ A master key is made on purpose, in one of two ways:
   (umask 077; openssl rand -hex 32 > /etc/kmipkit-server/master-1.key)
   ```
 
-- By a program, with `kmipkit_plugin_software::create_master_key_file`.
-  It makes the file for its owner only and never writes over a file that
-  is there. The command of the server that calls it comes with the part
-  of the server that loads the plugin.
+- By the server, with the command made for it, which calls
+  `kmipkit_plugin_software::create_master_key_file`. It makes the file
+  for its owner only and never writes over a file that is there:
+
+  ```sh
+  kmipkit-server create-master-key /etc/kmipkit-server/master-1.key
+  ```
 
 **Keep a copy of the file, and never beside the copies of the catalogue.**
 Without the file the catalogue opens no key. With the file, any copy of
@@ -86,7 +89,11 @@ memory of the server until it stops.
 
 ## Settings
 
-The server gives a plugin its settings as JSON text. Every setting but the
+The server gives a plugin its settings as JSON text: they are the block
+`plugin.settings` of its configuration file, written in YAML
+([`configuration.md`](configuration.md)). The server takes a `file` that
+does not start at the root from the folder of that file, and gives the
+plugin the whole path. Every setting but the
 first two has a default. A name that is not in this table is an error, and
 so is a value out of its range: the plugin does not open
 (`BadSettings`). No error quotes a value.

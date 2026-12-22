@@ -1,18 +1,26 @@
 //! The KMIPKit-Server executable.
 //!
-//! `kmipkit-server run <file>` reads the configuration file, listens, and
-//! serves until it is told to stop (`SIGTERM` or `SIGINT`).
-//! `kmipkit-server validate <file>` reads the file, says whether it is
-//! valid, and starts nothing. `docs/configuration.md` describes the file.
+//! `kmipkit-server run <file>` reads the configuration file, opens the
+//! catalogue and the plugin, listens, and serves until it is told to stop
+//! (`SIGTERM` or `SIGINT`). `kmipkit-server validate <file>` reads the
+//! file, says whether it is valid, and starts nothing.
+//! `kmipkit-server create-master-key <file>` makes a master key for the
+//! software plugin. `docs/configuration.md` describes the file.
 
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
-use kmipkit_server_core::door::{Door, NoOperations};
+use kmipkit_plugin::Health;
+use kmipkit_server_core::core::Core;
+use kmipkit_server_core::door::Door;
+use kmipkit_server_core::gate::Gate;
+use kmipkit_server_postgres::PgStore;
 
 mod config;
+mod plugin;
 
 /// What the server says each time it starts, whatever the level of its log.
 const NOTICE: &str = "KMIPKit-Server is NOT FOR PRODUCTION: it has had no external audit, and it \
@@ -27,9 +35,11 @@ fn main() -> ExitCode {
             run(Path::new(file))
         }
         ["validate", file] => config::load(Path::new(file)).map(|_| println!("{file}: valid")),
+        ["create-master-key", file] => create_master_key(file),
         _ => {
             eprintln!("usage: kmipkit-server run <configuration file>");
             eprintln!("       kmipkit-server validate <configuration file>");
+            eprintln!("       kmipkit-server create-master-key <new file>");
             return ExitCode::from(2);
         }
     };
@@ -53,25 +63,47 @@ fn run(file: &Path) -> Result<(), String> {
         registered.map_err(|error| format!("the stop signals cannot be caught: {error}"))?;
     }
 
+    // The catalogue first: one that was made with another plugin stops
+    // the server here, before the backend is touched.
+    let name = &config.plugin;
+    let catalogue = PgStore::open(&config.catalogue, name)
+        .map_err(|error| format!("the catalogue: {error}"))?;
+    let backend = plugin::open(name, &config.plugin_settings)
+        .map_err(|error| format!("the plugin {name}: {error}"))?;
+    let gate = Gate::new(backend);
+    match gate.ask_health(Instant::now() + config.core.call_timeout) {
+        Health::Ok => log::info!("the plugin {name} is open, and its backend is well"),
+        Health::Degraded(why) => log::warn!("the plugin {name} is open, degraded: {why}"),
+        Health::Down(why) => log::error!(
+            "the plugin {name} is open and its backend is down: {why}. What needs it fails \
+             until it is back"
+        ),
+    }
+    let core = Arc::new(Core::new(Box::new(catalogue), gate, config.core));
+
     let permissions = Box::new(config.permissions);
-    let door = Door::open(
-        &config.door,
-        config.clients,
-        permissions,
-        Box::new(NoOperations),
-    )?;
+    let operations = Box::new(Arc::clone(&core));
+    let door = Door::open(&config.door, config.clients, permissions, operations)?;
     log::info!("listening on {}", door.address()?);
-    // Always PostgreSQL, and nothing uses it yet: its settings are read and
-    // it is not opened until an operation needs it.
-    let catalogue = &config.catalogue;
-    log::info!(
-        "the catalogue, schema {} of {} at {}, is not opened: no operation uses it yet",
-        catalogue.schema,
-        catalogue.database,
-        catalogue.host
-    );
-    door.run(&stop);
+    std::thread::scope(|scope| {
+        // The task of the journal: what an earlier run left half done is
+        // settled now, and what this one leaves, every few seconds.
+        scope.spawn(|| core.run(&stop));
+        door.run(&stop);
+    });
     log::info!("stopped");
+    Ok(())
+}
+
+/// Makes a master key of the software plugin in a new file, which only
+/// its owner can open. A file that is there is never written over.
+fn create_master_key(file: &str) -> Result<(), String> {
+    kmipkit_plugin_software::create_master_key_file(Path::new(file))
+        .map_err(|error| format!("{file}: {error}"))?;
+    println!(
+        "{file}: a new master key, for its owner only. Keep a copy of it, and never beside the \
+         copies of the catalogue: without it the catalogue opens no key."
+    );
     Ok(())
 }
 

@@ -12,6 +12,14 @@ publish = false
 kmipkit.workspace = true
 kmipkit-server-core = { path = "../kmipkit-server-core" }
 kmipkit-server-postgres = { path = "../kmipkit-server-postgres" }
+# The contract, and the plugins this program is built with
+# (docs/decisions/0007-one-server-one-plugin.md).
+kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+kmipkit-plugin-software = { path = "../../plugins/kmipkit-plugin-software" }
+# Writes the settings of the plugin as the JSON text the contract gives it
+# (docs/decisions/0017-the-journal-and-the-gate.md). In the build already,
+# through the software plugin.
+serde_json = "1"
 # docs/decisions/0015-the-dependencies-of-the-door.md
 log = "0.4"
 saphyr-parser = "0.4.1"
@@ -20,6 +28,8 @@ signal-hook = { version = "0.4", default-features = false }
 [dev-dependencies]
 # The certificates of the tests.
 kmipkit-server-core = { path = "../kmipkit-server-core", features = ["testing"] }
+# A catalogue of its own for each test that starts the server.
+kmipkit-server-postgres = { path = "../kmipkit-server-postgres", features = ["testing"] }
 
 [lints]
 workspace = true
