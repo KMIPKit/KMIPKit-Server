@@ -334,10 +334,13 @@ name = "kmipkit-server"
 version = "0.1.0"
 dependencies = [
  "kmipkit",
+ "kmipkit-plugin",
+ "kmipkit-plugin-software",
  "kmipkit-server-core",
  "kmipkit-server-postgres",
  "log",
  "saphyr-parser",
+ "serde_json",
  "signal-hook",
 ]
 

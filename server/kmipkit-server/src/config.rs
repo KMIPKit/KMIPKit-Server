@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kmipkit::spec::{Enumeration, Operation};
+use kmipkit_server_core::core;
 use kmipkit_server_core::door::{Clients, Enrolment, Limits, Settings, WrittenPermissions};
 use kmipkit_server_postgres::PostgresConfig;
 use saphyr_parser::{Event, Parser, ScalarStyle};
@@ -24,6 +25,13 @@ pub struct Config {
     pub permissions: WrittenPermissions,
     /// Where the catalogue is.
     pub catalogue: PostgresConfig,
+    /// The name of the plugin of the server.
+    pub plugin: String,
+    /// The settings of the plugin, as the JSON text the contract gives it.
+    /// A secret: those of a plugin may hold one.
+    pub plugin_settings: kmipkit::Secret<String>,
+    /// The times of a call to the plugin and of the journal.
+    pub core: core::Settings,
     /// How much the server logs.
     pub log_level: log::LevelFilter,
 }
@@ -166,6 +174,29 @@ fn read(text: &str, folder: &Path) -> Result<Config, String> {
     }
     section.end()?;
 
+    let mut core = core::Settings::default();
+    let mut section = file.section("plugin")?.ok_or("plugin: is missing")?;
+    let plugin = section.required("name")?;
+    if let Some(seconds) = section.number("timeout_seconds", DAY)? {
+        core.call_timeout = Duration::from_secs(seconds);
+    }
+    let settings = section
+        .take("settings")
+        .map_or_else(|| json(Node::Map(Vec::new())), json);
+    let plugin_settings = crate::plugin::settings(&plugin, settings, folder)
+        .map_err(|(key, why)| section.wrong(key, &why))?;
+    section.end()?;
+
+    if let Some(mut journal) = file.section("journal")? {
+        if let Some(seconds) = journal.number("interval_seconds", DAY)? {
+            core.journal_interval = Duration::from_secs(seconds);
+        }
+        if let Some(seconds) = journal.number("look_for_seconds", DAY)? {
+            core.journal_look_for = Duration::from_secs(seconds);
+        }
+        journal.end()?;
+    }
+
     let log_level = match file.text("log_level")? {
         None => log::LevelFilter::Info,
         Some(level) => level
@@ -178,6 +209,9 @@ fn read(text: &str, folder: &Path) -> Result<Config, String> {
         clients,
         permissions,
         catalogue,
+        plugin,
+        plugin_settings,
+        core,
         log_level,
     })
 }
@@ -219,6 +253,30 @@ enum Node {
     Text(String, bool),
     List(Vec<Node>),
     Map(Vec<(String, Node)>),
+}
+
+/// The settings of a plugin as JSON, which is how the contract gives them.
+/// A text written without quotes is a whole number if it reads as one,
+/// `true` or `false` if it is one of the two, and a text otherwise; a text
+/// in quotes is a text.
+fn json(node: Node) -> serde_json::Value {
+    use serde_json::Value;
+    match node {
+        Node::Text(text, true) => match (text.parse::<i64>(), text.as_str()) {
+            (Ok(number), _) => number.into(),
+            (_, "true") => true.into(),
+            (_, "false") => false.into(),
+            _ => text.into(),
+        },
+        Node::Text(text, false) => text.into(),
+        Node::List(items) => items.into_iter().map(json).collect(),
+        Node::Map(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, json(value)))
+                .collect(),
+        ),
+    }
 }
 
 /// The file as a tree. Plain YAML and nothing else: one document, no

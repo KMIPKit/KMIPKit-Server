@@ -4,13 +4,16 @@
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kmipkit::spec::{QueryFunction, ResultReason};
+use kmipkit::protocol::attributes::WithAttributes;
+use kmipkit::spec::{CryptographicAlgorithm, CryptographicUsageMask, QueryFunction, ResultReason};
 use kmipkit::transport::tls::TlsConfig;
 use kmipkit::{Client, Error};
 use kmipkit_server_core::door::testing::{Authority, Identity};
+use kmipkit_server_core::store::StoreError;
+use kmipkit_server_postgres::testing::TestCatalogue;
 
 /// The password of the catalogue in these tests: what no output may hold.
 const SECRET: &str = "a-secret-of-the-catalogue";
@@ -51,8 +54,55 @@ impl Folder {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// A configuration the server starts with: [`configuration`] with
+    /// this catalogue, which is there, and a master key made by the
+    /// command of the server.
+    ///
+    /// [`configuration`]: Folder::configuration
+    fn served(&self, catalogue: &TestCatalogue) -> String {
+        let at = catalogue.config();
+        self.write(
+            "catalogue-password",
+            &format!("{}\n", at.password.as_str()),
+            0o600,
+        );
+        let made = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"))
+            .arg("create-master-key")
+            .arg(self.path.join("master-1.key"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let nowhere = "  host: 127.0.0.1\n  port: 1\n  database: kmipkit\n  user: kmipkit\n";
+        let there = format!(
+            "  host: {}\n  port: {}\n  database: {}\n  user: {}\n  schema: {}\n",
+            at.host, at.port, at.database, at.user, at.schema
+        );
+        let configuration = self.configuration();
+        assert!(configuration.contains(nowhere));
+        configuration.replace(nowhere, &there)
+    }
+
+    /// Starts the server and reads what it says until it listens: the
+    /// server, the rest of what it will say, what it said, and its port.
+    fn start(&self, configuration: &str) -> (Child, BufReader<ChildStderr>, String, u16) {
+        let mut server = self.command("run", configuration);
+        let mut server = server.stderr(Stdio::piped()).spawn().unwrap();
+        let mut said = BufReader::new(server.stderr.take().unwrap());
+        let mut log = String::new();
+        let port = loop {
+            let mut line = String::new();
+            assert_ne!(said.read_line(&mut line).unwrap(), 0, "it ended: {log}");
+            log.push_str(&line);
+            if let Some((_, address)) = line.split_once("listening on 127.0.0.1:") {
+                break address.trim().parse::<u16>().unwrap();
+            }
+        };
+        (server, said, log, port)
+    }
+
     /// A configuration that is valid: the client `lab`, enrolled by its
-    /// fingerprint, and a catalogue nobody listens at.
+    /// fingerprint, a catalogue nobody listens at, and the software plugin
+    /// with a master key that is not made.
     fn configuration(&self) -> String {
         format!(
             "listen:
@@ -63,13 +113,20 @@ impl Folder {
 clients:
   - name: lab
     certificate_sha256: {}
-    operations: [DiscoverVersions, Query, Log]
+    operations: [DiscoverVersions, Query, Log, Create, Destroy]
 catalogue:
   host: 127.0.0.1
   port: 1
   database: kmipkit
   user: kmipkit
   password_file: catalogue-password
+plugin:
+  name: software
+  settings:
+    master_keys:
+      - number: 1
+        file: master-1.key
+    seal_with: 1
 log_level: trace
 ",
             self.lab.fingerprint()
@@ -314,35 +371,38 @@ fn a_secret_is_in_no_error() {
     }
 }
 
-#[test]
-fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
-    let folder = Folder::new();
-    let mut server = folder.command("run", &folder.configuration());
-    let mut server = server.stderr(Stdio::piped()).spawn().unwrap();
-    let mut said = BufReader::new(server.stderr.take().unwrap());
-    let mut log = String::new();
-    let port = loop {
-        let mut line = String::new();
-        assert_ne!(said.read_line(&mut line).unwrap(), 0, "it ended: {log}");
-        log.push_str(&line);
-        if let Some((_, address)) = line.split_once("listening on 127.0.0.1:") {
-            break address.trim().parse::<u16>().unwrap();
-        }
-    };
-
+/// A connection of the client `lab`.
+fn connect(folder: &Folder, port: u16) -> Client {
     let tls = TlsConfig::new()
         .ca_pem(folder.authority.pem())
         .identity_pem(folder.lab.certificate_pem(), folder.lab.key_pem());
-    let mut client = Client::builder("127.0.0.1")
-        .port(port)
-        .tls(tls)
-        .connect()
-        .unwrap();
+    let client = Client::builder("127.0.0.1").port(port).tls(tls);
+    client.connect().unwrap()
+}
+
+/// Tells the server to stop, and reads the rest of what it says.
+fn stop(mut server: Child, mut said: BufReader<ChildStderr>, log: &mut String) {
+    let kill = Command::new("kill")
+        .arg("-TERM")
+        .arg(server.id().to_string())
+        .status();
+    assert!(kill.unwrap().success());
+    said.read_to_string(log).unwrap();
+    assert!(server.wait().unwrap().success(), "{log}");
+}
+
+#[test]
+fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let (server, said, mut log, port) = folder.start(&folder.served(&catalogue));
+
+    let mut client = connect(&folder, port);
     let answer = client
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    assert_eq!(answer.operations.len(), 4);
+    // Its own four, and the two of the plugin.
+    assert_eq!(answer.operations.len(), 6);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -361,19 +421,13 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
     );
 
     // Told to stop with a connection open, it ends, and well.
-    let kill = Command::new("kill")
-        .arg("-TERM")
-        .arg(server.id().to_string())
-        .status();
-    assert!(kill.unwrap().success());
-    said.read_to_string(&mut log).unwrap();
-    assert!(server.wait().unwrap().success(), "{log}");
+    stop(server, said, &mut log);
 
     assert!(
         log.starts_with("KMIPKit-Server is NOT FOR PRODUCTION"),
         "{log}"
     );
-    assert!(log.contains("is not opened"), "{log}");
+    assert!(log.contains("the plugin software is open"), "{log}");
     assert!(log.contains("stopped"), "{log}");
     // What the client asked to log is there, on one line of the server's.
     assert!(
@@ -382,7 +436,207 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
     );
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
     // With the log at its most, the secret is not in it.
-    assert!(!log.contains(SECRET), "{log}");
+    assert!(!log.contains(&*catalogue.config().password), "{log}");
+}
+
+#[test]
+fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let configuration = folder.served(&catalogue);
+    let (server, said, mut log, port) = folder.start(&configuration);
+    let usage = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
+    let create = |client: &mut Client| {
+        let key = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
+        let created = key.cryptographic_usage_mask(usage).send().unwrap();
+        created.unique_identifier
+    };
+    let mut client = connect(&folder, port);
+    let (first, second) = (create(&mut client), create(&mut client));
+    assert_ne!(first, second);
+    client.destroy(first.clone()).send().unwrap();
+    stop(server, said, &mut log);
+
+    // Another run of the server, on the same catalogue and the same
+    // master key: what the first left is there.
+    let (server, said, mut again, port) = folder.start(&configuration);
+    let mut client = connect(&folder, port);
+    let gone = client.destroy(first).send();
+    let reason = |error| match error {
+        Error::Server { reason, .. } => reason.and_then(|reason| reason.known()),
+        other => panic!("{other}"),
+    };
+    assert_eq!(
+        gone.map(drop).map_err(reason),
+        Err(Some(ResultReason::ObjectDestroyed))
+    );
+    client.destroy(second).send().unwrap();
+    stop(server, said, &mut again);
+    log.push_str(&again);
+
+    let mut sql = catalogue.client();
+    let mut count = |query: &str| -> i64 { sql.query_one(query, &[]).unwrap().get(0) };
+    assert_eq!(count("SELECT count(*) FROM objects WHERE state = 5"), 2);
+    assert_eq!(
+        count("SELECT count(*) FROM objects WHERE key_ref IS NOT NULL"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM journal WHERE phase <> 'done'"),
+        0
+    );
+    // The audit trail of the two runs: two lines for each operation that
+    // changed something, and one for each of the others.
+    let lines = "SELECT string_agg(operation || ' ' || coalesce(outcome, '-'), ', ' ORDER BY seq) \
+                 FROM audit WHERE client = 'lab'";
+    let audit: String = sql.query_one(lines, &[]).unwrap().get(0);
+    let create = "Create -, Create success";
+    let destroy = "Destroy -, Destroy success";
+    let found = "Discover Versions success";
+    assert_eq!(
+        audit,
+        format!(
+            "{found}, {create}, {create}, {destroy}, {found}, Destroy failed: ObjectDestroyed, \
+             {destroy}"
+        )
+    );
+    let mut count = |query: &str| -> i64 { sql.query_one(query, &[]).unwrap().get(0) };
+    assert_eq!(
+        count("SELECT count(*) FROM meta WHERE plugin = 'software'"),
+        1
+    );
+
+    // Neither the password of the catalogue nor the master key is in what
+    // the server said, with the log at its most.
+    let master = std::fs::read_to_string(folder.path.join("master-1.key")).unwrap();
+    assert!(!log.contains(master.trim()), "{log}");
+    assert!(!log.contains(&*catalogue.config().password), "{log}");
+    assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
+}
+
+/// What the server says when it does not start.
+fn does_not_start(folder: &Folder, configuration: &str) -> String {
+    let output = folder.command("run", configuration).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn a_catalogue_of_another_plugin_stops_the_server_before_its_plugin_is_opened() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let configuration = folder.served(&catalogue);
+    // The catalogue was made by a server with another plugin.
+    drop(catalogue.open("another").unwrap());
+    // And the master key is not there: opening the plugin would say so.
+    std::fs::remove_file(folder.path.join("master-1.key")).unwrap();
+
+    let said = does_not_start(&folder, &configuration);
+    assert!(
+        said.contains("the catalogue was made with the plugin \"another\""),
+        "{said}"
+    );
+    assert!(said.contains("configured with \"software\""), "{said}");
+    assert!(!said.contains("master"), "{said}");
+    assert!(!said.contains("listening"), "{said}");
+    // It is still the catalogue of the other.
+    let wrong = catalogue.open("software").map(drop);
+    assert!(matches!(wrong, Err(StoreError::WrongPlugin { .. })));
+}
+
+#[test]
+fn a_master_key_is_made_on_purpose_and_never_when_the_server_starts() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let configuration = folder.served(&catalogue);
+    let file = folder.path.join("master-1.key");
+    let key = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(key.len(), 65);
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // Made again over a file that is there: refused, and the file is as
+    // it was.
+    let again = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+    let again = { again }
+        .arg("create-master-key")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), key);
+    let said = String::from_utf8(again.stdout).unwrap() + &String::from_utf8_lossy(&again.stderr);
+    assert!(!said.contains(key.trim()), "{said}");
+
+    // Without its master key the server does not start, and makes none.
+    std::fs::remove_file(&file).unwrap();
+    let said = does_not_start(&folder, &configuration);
+    assert!(said.contains("the plugin software:"), "{said}");
+    assert!(!file.exists());
+    // Nor with one that others can read.
+    folder.write("master-1.key", &key, 0o644);
+    let said = does_not_start(&folder, &configuration);
+    assert!(said.contains("the plugin software:"), "{said}");
+    assert!(!said.contains(key.trim()), "{said}");
+}
+
+#[test]
+fn the_plugin_and_the_journal_are_settings_like_any_other() {
+    let folder = Folder::new();
+    let valid = folder.configuration();
+    let without = |from: &str, to: &str| {
+        let (start, end) = (valid.find(from).unwrap(), valid.find(to).unwrap());
+        format!("{}{}", &valid[..start], &valid[end..])
+    };
+    folder.refused(&without("plugin:", "log_level:"), "plugin: is missing");
+    folder.refused(
+        &valid.replace("name: software", "name: hsm"),
+        "plugin.name: this server has no such plugin",
+    );
+    folder.refused(
+        &valid.replace("  name: software\n", ""),
+        "plugin.name: is missing",
+    );
+    // The settings are the plugin's to check, and the error names them.
+    let no_settings = without("  settings:", "log_level:");
+    folder.refused(
+        &no_settings,
+        "plugin.settings: the settings of the software plugin: \"master_keys\" is missing",
+    );
+    folder.refused(
+        &valid.replace("seal_with: 1", "seal_with: 2"),
+        "plugin.settings:",
+    );
+    let unknown = valid.replace("    seal_with: 1\n", "    seal_with: 1\n    colour: blue\n");
+    folder.refused(
+        &unknown,
+        "plugin.settings: the settings of the software plugin: \"colour\" is not a setting",
+    );
+    let text = valid.replace("number: 1", "number: \"1\"");
+    folder.refused(&text, "plugin.settings:");
+    folder.refused(
+        &valid.replace("plugin:\n", "plugin:\n  colour: blue\n"),
+        "plugin.colour: is not a setting",
+    );
+
+    for (block, setting) in [
+        ("plugin", "timeout_seconds"),
+        ("journal", "interval_seconds"),
+        ("journal", "look_for_seconds"),
+    ] {
+        let with = |value: &str| match block {
+            "plugin" => valid.replace("plugin:\n", &format!("plugin:\n  {setting}: {value}\n")),
+            _ => format!("{valid}{block}:\n  {setting}: {value}\n"),
+        };
+        assert_eq!(folder.validate(&with("7")), None);
+        for wrong in ["0", "-1", "1.5", "soon", "86401"] {
+            folder.refused(
+                &with(wrong),
+                &format!("{block}.{setting}: must be a whole number"),
+            );
+        }
+    }
+    folder.refused(
+        &format!("{valid}journal:\n  colour: blue\n"),
+        "journal.colour: is not a setting",
+    );
 }
 
 #[test]
@@ -392,6 +646,7 @@ fn anything_else_on_the_command_line_is_how_to_use_it() {
         vec!["run"],
         vec!["serve", "a.yaml"],
         vec!["run", "a", "b"],
+        vec!["create-master-key"],
     ] {
         let server = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
         let output = { server }.args(&arguments).output().unwrap();
