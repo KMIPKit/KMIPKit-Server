@@ -8,6 +8,7 @@ members = [
     "server/kmipkit-server",
     "plugins/kmipkit-plugin-software",
     "spikes/spike-bridge",
+    "spikes/spike-softhsm",
     "xtask",
 ]
 resolver = "3"

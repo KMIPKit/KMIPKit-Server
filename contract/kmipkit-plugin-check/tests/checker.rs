@@ -65,7 +65,7 @@ fn the_fake_passes_the_eleven_checks_and_none_is_skipped() {
 
     let text = report.to_string();
     let first = text.lines().next().unwrap();
-    assert!(first.contains("contract 0.1 (a draft)"), "{text}");
+    assert!(first.contains("contract 0.1:"), "{text}");
     assert!(first.contains("the plugin fake"), "{text}");
     assert!(text.ends_with("11 passed, 0 failed, 0 skipped"), "{text}");
 }
@@ -127,6 +127,7 @@ fn a_backend_that_keeps_the_key_in_the_reference_is_not_asked_to_forget_it() {
 fn each_fault_fails_its_check() {
     let faults = [
         (Fault::ShortRandom, 1, "32 bytes"),
+        (Fault::SettingsAsInternal, 1, "BadSettings"),
         (Fault::FactsDiffer, 2, "describe_key gives"),
         (Fault::ForgetsOnClose, 3, "closed and opened again"),
         (Fault::DuplicatesOnRepeat, 4, "created a second key"),

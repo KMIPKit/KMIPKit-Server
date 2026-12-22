@@ -139,6 +139,11 @@ jobs:
           rustup default stable
       - name: Start Cosmian KMS
         run: kmipkit/verifications/cosmian/start.sh "$RUNNER_TEMP/certs"
+      # The script waits for the port, which answers before the server is
+      # ready for TLS.
+      - name: Wait for a TLS handshake
+        run: |
+          timeout 60 sh -c 'until openssl s_client -connect 127.0.0.1:5696 -CAfile "$0/ca.crt" -cert "$0/client.crt" -key "$0/client.key" </dev/null >/dev/null 2>&1; do sleep 1; done' "$RUNNER_TEMP/certs"
       - name: The checker of the contract, and the tests of the bridge
         run: |
           certs="$RUNNER_TEMP/certs"
@@ -148,12 +153,44 @@ jobs:
         if: failure()
         run: docker logs cosmian-kms 2>&1 | tail -200
 
+  # The PKCS#11 spike against SoftHSM: the package of the distribution, and
+  # a token made for the job in a folder of its own. SoftHSM is installed
+  # here and nowhere else, so the tests that need it run only here. Only
+  # those run: the job `checks` runs the others.
+  softhsm:
+    name: spike PKCS#11 / SoftHSM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Install SoftHSM and make a token
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends softhsm2
+          dpkg-query --show softhsm2 libsofthsm2
+          mkdir -p "$RUNNER_TEMP/softhsm/tokens"
+          conf="$RUNNER_TEMP/softhsm/softhsm2.conf"
+          printf 'directories.tokendir = %s\nobjectstore.backend = file\n' "$RUNNER_TEMP/softhsm/tokens" > "$conf"
+          echo "SOFTHSM2_CONF=$conf" >> "$GITHUB_ENV"
+          SOFTHSM2_CONF="$conf" softhsm2-util --init-token --free --label kmipkit --so-pin 12345678 --pin 1234
+      - name: The checker of the contract, and the tests of the plugin
+        run: |
+          library="$(dpkg -L libsofthsm2 | grep '/libsofthsm2\.so$' | head -1)"
+          export KMIPKIT_PKCS11_SETTINGS="{\"library\": \"$library\", \"token\": \"kmipkit\", \"pin\": \"1234\"}"
+          cargo test -p spike-softhsm --locked --test token -- --ignored --nocapture --test-threads=1
+
   # One check that stands for every job above: the one a ruleset of `main`
   # can require, so that a job added or renamed needs no change there. A
   # job skipped (the sign-off outside a pull request) counts as passed.
   passed:
     name: CI passed
-    needs: [checks, sign-off, deny, msrv, cosmian]
+    needs: [checks, sign-off, deny, msrv, cosmian, softhsm]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

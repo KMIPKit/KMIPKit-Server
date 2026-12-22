@@ -408,6 +408,23 @@ fn not_declared<T>(
 }
 
 fn declared_works(run: &mut Run<'_>) -> Checked {
+    // Settings that are not the settings of any plugin. The backend is
+    // closed first: two are never open at once.
+    run.backend = Box::new(Closed);
+    let not_settings = Config::new("kmipkit-plugin-check: these are not settings");
+    let answer = run.plugin.open(&not_settings).map(drop);
+    run.reopen()?;
+    match answer {
+        Err(error) if error.kind == ErrorKind::BadSettings => {}
+        Err(error) => {
+            return fail(format!(
+                "open, with settings that are not JSON, answered {error}; the contract asks for \
+                 BadSettings"
+            ));
+        }
+        Ok(()) => run.note("open takes settings that are not JSON: the plugin reads none"),
+    }
+
     let capabilities = run.capabilities.clone();
     ensure!(
         capabilities.max_concurrent >= 1,

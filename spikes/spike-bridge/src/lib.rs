@@ -1,7 +1,7 @@
 //! A throwaway plugin of KMIPKit-Server: a bridge to another KMIP server.
 //!
 //! **It is not a plugin to use.** It exists to try the plugin contract
-//! (`kmipkit-plugin`, version 0.1, a draft) against a real backend before
+//! (`kmipkit-plugin`, version 0.1) against a real backend before
 //! the contract is closed. What it taught is in `docs/contract-notes.md`.
 //! The bridge plugin of the project will be written later, with what was
 //! learnt here, and this package will be deleted.
@@ -189,7 +189,7 @@ impl Settings {
         ];
         let wrong = |why: String| {
             error(
-                ErrorKind::Internal,
+                ErrorKind::BadSettings,
                 format!("the settings of the bridge: {why}"),
             )
         };

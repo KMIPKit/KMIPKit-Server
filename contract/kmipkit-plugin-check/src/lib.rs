@@ -5,8 +5,7 @@
 //! failed or skipped. A check is skipped when the backend does not declare
 //! what it is about, and the report says so.
 //!
-//! It checks contract 0.1 of `kmipkit-plugin`, which is a draft: the checks
-//! may change with it.
+//! It checks contract 0.1 of `kmipkit-plugin`.
 //!
 //! The author of a plugin runs it in a test, against a backend for tests:
 //!
@@ -29,7 +28,9 @@
 //! # The checks
 //!
 //! 1. What is declared works, and what is not declared answers
-//!    `NotSupported`. The capabilities do not contradict themselves.
+//!    `NotSupported`. The capabilities do not contradict themselves. `open`
+//!    answers `BadSettings` to settings that are not JSON, unless the plugin
+//!    reads none.
 //! 2. The facts `create_key` gives are what was asked, and `describe_key`
 //!    gives the same.
 //! 3. A reference is good after the backend is closed and opened again; and
@@ -129,7 +130,7 @@ impl fmt::Display for Report {
         } = &self.plugin;
         writeln!(
             f,
-            "kmipkit-plugin-check, contract {} (a draft): the plugin {name} {version}, by {vendor}",
+            "kmipkit-plugin-check, contract {}: the plugin {name} {version}, by {vendor}",
             self.contract
         )?;
         let (mut passed, mut failed, mut skipped) = (0, 0, 0);

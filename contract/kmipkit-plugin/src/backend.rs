@@ -23,6 +23,12 @@ pub trait Plugin: Send + Sync + 'static {
     /// does not start, and shows the error. The checker opens a backend
     /// several times, one after the other, never two at once.
     ///
+    /// Settings the plugin cannot use answer
+    /// [`BadSettings`](ErrorKind::BadSettings), and so does a backend that
+    /// refuses what they say, such as a PIN. A backend that cannot be
+    /// reached now answers [`Unavailable`](ErrorKind::Unavailable). An
+    /// `open` that fails leaves nothing open.
+    ///
     /// **Return the backend wrapped in [`checked`](crate::checked)**: it
     /// refuses, before they reach the backend, the calls the backend did not
     /// declare, the features it does not understand and the messages that

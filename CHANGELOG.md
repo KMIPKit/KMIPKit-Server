@@ -9,7 +9,7 @@ released yet.
   (AGPL-3.0-only; Apache-2.0 in `contract/`), the rules that keep them apart
   (`cargo xtask check`), the first seven decisions and the continuous
   integration.
-- The contract of the plugins, version 0.1, a draft that may still change:
+- The contract of the plugins, version 0.1:
   the package `kmipkit-plugin` (the traits `Plugin` and `Backend`, their
   types, the errors with the KMIP result reason of each, and `checked`),
   the checker `kmipkit-plugin-check` (eleven checks and a report) and the
@@ -23,3 +23,15 @@ released yet.
   encrypts with it, and the fake backend uses a key only while it is
   Active; `checked` refuses an IV that AES cannot have in CBC, CFB or OFB.
   [`docs/contract-notes.md`](docs/contract-notes.md) has the reasons.
+- The PKCS#11 spike (`spikes/spike-softhsm`): a second throwaway plugin,
+  which keeps AES keys in a PKCS#11 token through the crate `cryptoki`
+  (decision 0008). It is tried with SoftHSM 2.6.1, in continuous
+  integration only. It is not a plugin to use.
+- A new kind of error, `BadSettings`: what `open` answers to settings the
+  plugin cannot use, or the backend refuses, such as a wrong PIN. The
+  checker asks for it, and the fake backend takes `{}` as its settings and
+  nothing else.
+- **Contract 0.1 is closed** (decision 0009). The same checker passes on
+  the fake backend, on Cosmian KMS and on SoftHSM.
+  [`docs/contract.md`](docs/contract.md) describes the whole contract for a
+  vendor. A change to it now takes a written decision.
