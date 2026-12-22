@@ -21,3 +21,4 @@ record supersedes the old one and both stay.
 | [0013](0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md) | What the door answers when it cannot do what it is asked | Accepted |
 | [0014](0014-a-client-is-an-enrolled-certificate.md) | A client is an enrolled certificate | Accepted |
 | [0015](0015-the-dependencies-of-the-door.md) | The dependencies of the door | Accepted |
+| [0016](0016-the-reference-and-the-master-key-of-the-software-plugin.md) | The reference and the master key of the software plugin | Accepted |

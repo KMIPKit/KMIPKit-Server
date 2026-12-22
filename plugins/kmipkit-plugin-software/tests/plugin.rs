@@ -1225,6 +1225,17 @@ fn what_a_request_cannot_ask() {
             "the nonce of ChaCha20-Poly1305",
         );
     }
+    // The shortest and the longest IV of GCM.
+    for bytes in [1, 128] {
+        let iv = vec![7; bytes];
+        let sealed = Ask::encrypt(&gcm, &data)
+            .iv(&iv)
+            .of(&*backend, object, aes_key)
+            .unwrap();
+        let tag = sealed.tag.unwrap();
+        let opened = Ask::decrypt(&gcm, &sealed.data).iv(&iv).tag(&tag);
+        assert_eq!(*opened.of(&*backend, object, aes_key).unwrap().data, data);
+    }
     // A length of IV that is said is the length of the IV that is used.
     let said = gcm.clone().iv_length(96);
     assert!(
