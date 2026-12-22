@@ -1,0 +1,15 @@
+[package]
+name = "kmipkit-server-core"
+description = "The core of KMIPKit-Server, as a library: requests, attributes, states, the journal, the Store interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+kmipkit.workspace = true
+
+[lints]
+workspace = true

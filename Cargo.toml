@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    "contract/kmipkit-plugin",
+    "contract/kmipkit-plugin-check",
+    "contract/kmipkit-plugin-fake",
+    "server/kmipkit-server-core",
+    "server/kmipkit-server-postgres",
+    "server/kmipkit-server",
+    "plugins/kmipkit-plugin-software",
+    "xtask",
+]
+resolver = "3"
+
+# The licence is not here on purpose: each package writes its own, the one
+# of its folder, and `cargo xtask check` compares them (README.md,
+# "Licences").
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+repository = "https://github.com/KMIPKit/KMIPKit-Server"
+
+[workspace.dependencies]
+# By version, as any user of the library. A change of KMIPKit that is not
+# published yet is taken with [patch.crates-io] and a `rev`, never a branch
+# (docs/decisions/0006-how-the-server-depends-on-kmipkit.md).
+kmipkit = "1.1.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

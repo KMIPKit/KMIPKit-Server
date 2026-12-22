@@ -1,0 +1,12 @@
+[package]
+name = "kmipkit-server-postgres"
+description = "The catalogue of KMIPKit-Server on PostgreSQL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[lints]
+workspace = true

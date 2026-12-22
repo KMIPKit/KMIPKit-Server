@@ -1,0 +1,241 @@
+//! The rules of the repository: `cargo xtask check`.
+//!
+//! Two rules keep the licences apart (docs/decisions/0002):
+//!
+//! - what is in `contract/` (Apache-2.0) depends on no package outside
+//!   `contract/`, so that the AGPL of the server never reaches the plugin of
+//!   a vendor;
+//! - each package states the licence of its folder.
+//!
+//! Both read what Cargo itself says of the workspace (`cargo metadata`), not
+//! the text of the manifests.
+
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+use serde_json::Value;
+
+/// What the rules need to know of a package of the workspace.
+struct Package {
+    name: String,
+    /// Its folder, from the root of the repository, with `/` between names.
+    dir: String,
+    license: Option<String>,
+    /// The folders of what it depends on by path, whatever the kind of
+    /// dependency (normal, build or dev).
+    path_dependencies: Vec<String>,
+}
+
+fn in_contract(dir: &str) -> bool {
+    dir.starts_with("contract/")
+}
+
+/// The licence the packages of a folder have: Apache-2.0 in `contract/`, the
+/// licence of the repository everywhere else.
+fn licence_of(dir: &str) -> &'static str {
+    if in_contract(dir) {
+        "Apache-2.0"
+    } else {
+        "AGPL-3.0-only"
+    }
+}
+
+/// Rule (a): `contract/` depends on nothing of ours outside `contract/`.
+fn contract_stands_alone(packages: &[Package]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for package in packages.iter().filter(|package| in_contract(&package.dir)) {
+        for dependency in &package.path_dependencies {
+            if !in_contract(dependency) {
+                problems.push(format!(
+                    "{} ({}) depends on {dependency}: what is in contract/ is Apache-2.0 and \
+                     may depend only on contract/",
+                    package.name, package.dir
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Rule (b): the licence of each package is the one of its folder.
+fn licences_follow_folders(packages: &[Package]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for package in packages {
+        let expected = licence_of(&package.dir);
+        if package.license.as_deref() != Some(expected) {
+            problems.push(format!(
+                "{} ({}): its Cargo.toml must say license = \"{expected}\", the licence of its \
+                 folder; it says {}",
+                package.name,
+                package.dir,
+                package.license.as_deref().unwrap_or("nothing")
+            ));
+        }
+    }
+    problems
+}
+
+/// The packages of the workspace, as `cargo metadata` gives them.
+fn workspace_packages() -> Result<Vec<Package>, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml");
+    let output = Command::new(cargo)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .args(["--manifest-path", manifest])
+        .output()
+        .map_err(|error| format!("cargo metadata did not run: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    let metadata: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("cargo metadata: {error}"))?;
+    let missing = |field: &str| format!("cargo metadata: no {field}");
+    let root = Path::new(
+        metadata["workspace_root"]
+            .as_str()
+            .ok_or_else(|| missing("workspace_root"))?,
+    );
+    // A folder outside the repository keeps its whole path: it is not in
+    // contract/, which is what the rules ask.
+    let relative = |path: &Path| {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let mut packages = Vec::new();
+    for package in metadata["packages"]
+        .as_array()
+        .ok_or_else(|| missing("packages"))?
+    {
+        let name = package["name"].as_str().ok_or_else(|| missing("name"))?;
+        let dir = package["manifest_path"]
+            .as_str()
+            .and_then(|manifest| Path::new(manifest).parent())
+            .ok_or_else(|| missing("manifest_path"))?;
+        let dependencies = package["dependencies"]
+            .as_array()
+            .ok_or_else(|| missing("dependencies"))?;
+        packages.push(Package {
+            name: name.to_owned(),
+            dir: relative(dir),
+            license: package["license"].as_str().map(str::to_owned),
+            path_dependencies: dependencies
+                .iter()
+                .filter_map(|dependency| dependency["path"].as_str())
+                .map(|path| relative(Path::new(path)))
+                .collect(),
+        });
+    }
+    Ok(packages)
+}
+
+fn check() -> Result<(), String> {
+    let packages = workspace_packages()?;
+    let mut problems = contract_stands_alone(&packages);
+    problems.extend(licences_follow_folders(&packages));
+    if problems.is_empty() {
+        println!(
+            "check: {} packages, the licence of each is its folder's and contract/ stands alone",
+            packages.len()
+        );
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let result = match arguments.as_slice() {
+        [command] if command == "check" => check(),
+        _ => Err("usage: cargo xtask check".to_owned()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(dir: &str, license: Option<&str>, path_dependencies: &[&str]) -> Package {
+        Package {
+            name: dir.rsplit('/').next().unwrap_or(dir).to_owned(),
+            dir: dir.to_owned(),
+            license: license.map(str::to_owned),
+            path_dependencies: path_dependencies.iter().map(|&d| d.to_owned()).collect(),
+        }
+    }
+
+    /// A workspace that keeps both rules: the server may use the contract.
+    fn good() -> Vec<Package> {
+        vec![
+            package("contract/kmipkit-plugin", Some("Apache-2.0"), &[]),
+            package(
+                "contract/kmipkit-plugin-check",
+                Some("Apache-2.0"),
+                &["contract/kmipkit-plugin"],
+            ),
+            package(
+                "server/kmipkit-server-core",
+                Some("AGPL-3.0-only"),
+                &["contract/kmipkit-plugin"],
+            ),
+            package(
+                "plugins/kmipkit-plugin-software",
+                Some("AGPL-3.0-only"),
+                &["contract/kmipkit-plugin", "server/kmipkit-server-core"],
+            ),
+            package("xtask", Some("AGPL-3.0-only"), &[]),
+        ]
+    }
+
+    #[test]
+    fn a_workspace_that_keeps_the_rules_passes() {
+        assert!(contract_stands_alone(&good()).is_empty());
+        assert!(licences_follow_folders(&good()).is_empty());
+    }
+
+    #[test]
+    fn the_contract_may_not_depend_on_the_server_nor_on_our_plugins() {
+        for outside in [
+            "server/kmipkit-server-core",
+            "plugins/kmipkit-plugin-software",
+            "/somewhere/else",
+        ] {
+            let mut packages = good();
+            packages[1].path_dependencies.push(outside.to_owned());
+            let problems = contract_stands_alone(&packages);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("kmipkit-plugin-check"));
+            assert!(problems[0].contains(outside));
+        }
+    }
+
+    #[test]
+    fn a_package_must_state_the_licence_of_its_folder() {
+        let cases = [
+            // The AGPL in contract/, Apache-2.0 in the server and in a plugin
+            // of ours, "or later", and no licence at all.
+            ("contract/kmipkit-plugin", Some("AGPL-3.0-only")),
+            ("server/kmipkit-server-core", Some("Apache-2.0")),
+            ("plugins/kmipkit-plugin-software", Some("Apache-2.0")),
+            ("server/kmipkit-server", Some("AGPL-3.0-or-later")),
+            ("contract/kmipkit-plugin-fake", None),
+            ("xtask", None),
+        ];
+        for (dir, license) in cases {
+            let mut packages = good();
+            packages.push(package(dir, license, &[]));
+            let problems = licences_follow_folders(&packages);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains(dir));
+        }
+    }
+}
