@@ -703,7 +703,8 @@ pub struct Capabilities {
     /// With labels, repeating a creation creates nothing
     /// ([`AlreadyExists`](crate::ErrorKind::AlreadyExists)) and
     /// [`find_key`](crate::Backend::find_key) finds a key by its
-    /// identifier.
+    /// identifier. The backend need not keep a label unique: `find_key`
+    /// answers every key that has it.
     pub labels: bool,
     /// Whether the backend can list its keys.
     pub listing: Listing,

@@ -2,9 +2,10 @@
 //!
 //! [`FakePlugin`] is a plugin of KMIPKit-Server whose backend does
 //! everything the contract (`kmipkit-plugin`, version 0.1, a draft) lets a
-//! backend do: it has states of its own, labels and a listing, it applies
-//! the usage mask of a key, it changes the format of its references, and it
-//! encrypts long data in pieces. It passes the checker
+//! backend do: it has states of its own and uses a key only while it is
+//! Active, it has labels and a listing, it applies the usage mask of a key,
+//! it changes the format of its references, and it encrypts long data in
+//! pieces. It passes the checker
 //! (`kmipkit-plugin-check`), and it is the double the tests of the server
 //! use in place of a real backend.
 //!
@@ -667,6 +668,13 @@ impl Backend for FakeBackend {
         let mut store = self.store();
         let (number, found) = key_of(&mut store, id, key)?;
 
+        // As a KMIP server does: a key is used only while it is Active.
+        if self.capabilities.keeps.contains(&Tag::State) && found.state != State::Active {
+            return Err(error(
+                ErrorKind::WrongState,
+                format!("a key that is {:?} is not used", found.state),
+            ));
+        }
         let needed = match req.direction {
             Direction::Encrypt => CryptographicUsageMask::ENCRYPT,
             Direction::Decrypt => CryptographicUsageMask::DECRYPT,
@@ -809,11 +817,13 @@ impl Backend for FakeBackend {
         Ok(KeyPage::new(keys, next))
     }
 
-    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Option<Found>, BackendError> {
+    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
         self.enter(ctx)?;
         let store = self.store();
-        let found = store.keys.iter().find(|(_, key)| key.id == *id);
-        Ok(found.map(|(number, key)| self.found(*number, key)))
+        let labelled = store.keys.iter().filter(|(_, key)| key.id == *id);
+        Ok(labelled
+            .map(|(number, key)| self.found(*number, key))
+            .collect())
     }
 
     fn refresh_ref(
@@ -867,6 +877,15 @@ mod tests {
             let request = CreateKey::new(id.clone(), spec, usage, true);
             let created = self.backend.create_key(&ctx(), &request).unwrap();
             (id, created.key)
+        }
+
+        /// The same, Active: the fake uses no other.
+        fn active_key(&mut self) -> (ObjectId, KeyRef) {
+            let (id, key) = self.key();
+            self.backend
+                .set_state(&ctx(), &id, &key, &StateChange::Activate)
+                .unwrap();
+            (id, key)
         }
 
         fn crypt(
@@ -925,7 +944,7 @@ mod tests {
     #[test]
     fn long_data_in_pieces_is_the_same_as_whole() {
         let mut fake = Fixture::new();
-        let key = fake.key();
+        let key = fake.active_key();
         let parameters = gcm();
         let plaintext: Vec<u8> = (0..50).collect();
         let iv = [9; IV_BYTES];
@@ -965,7 +984,7 @@ mod tests {
     #[test]
     fn a_changed_byte_fails_the_tag() {
         let mut fake = Fixture::new();
-        let key = fake.key();
+        let key = fake.active_key();
         let parameters = gcm();
         let encrypted = fake
             .crypt(
@@ -991,7 +1010,7 @@ mod tests {
     #[test]
     fn the_usage_mask_is_applied() {
         let mut fake = Fixture::new();
-        let key = fake.key();
+        let key = fake.active_key();
         let only_decrypt = AttributeChange::new(
             vec![Attribute::CryptographicUsageMask(
                 CryptographicUsageMask::DECRYPT,
@@ -1006,6 +1025,47 @@ mod tests {
             .crypt(&key, &Crypt::new(Direction::Encrypt, &parameters, b"data"))
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Denied);
+    }
+
+    #[test]
+    fn a_key_is_used_only_while_it_is_active() {
+        let mut fake = Fixture::new();
+        let key = fake.key();
+        let parameters = gcm();
+        let encrypt = Crypt::new(Direction::Encrypt, &parameters, b"data");
+        let used = |fake: &Fixture| fake.crypt(&key, &encrypt).map(drop).map_err(|e| e.kind);
+        let set = |fake: &Fixture, change: StateChange| {
+            fake.backend
+                .set_state(&ctx(), &key.0, &key.1, &change)
+                .unwrap();
+        };
+
+        assert_eq!(used(&fake), Err(ErrorKind::WrongState), "Pre-Active");
+        set(&fake, StateChange::Activate);
+        assert_eq!(used(&fake), Ok(()));
+        set(&fake, StateChange::Deactivate);
+        assert_eq!(used(&fake), Err(ErrorKind::WrongState), "Deactivated");
+    }
+
+    #[test]
+    fn find_key_answers_every_key_with_the_label() {
+        // The fault makes what a real backend allows: two keys, one label.
+        let plugin = FakePlugin::new().with_fault(Fault::DuplicatesOnRepeat);
+        let mut fake = Fixture {
+            backend: plugin.open(&Config::new("{}")).unwrap(),
+            ids: 0,
+        };
+        let (id, first) = fake.key();
+        fake.ids -= 1;
+        let (_, second) = fake.key();
+        let found = fake.backend.find_key(&ctx(), &id).unwrap();
+        let keys: Vec<&KeyRef> = found.iter().map(|found| &found.key).collect();
+        assert_eq!(keys, [&first, &second]);
+
+        fake.backend.destroy_key(&ctx(), &id, &first).unwrap();
+        assert_eq!(fake.backend.find_key(&ctx(), &id).unwrap().len(), 1);
+        let nobody = ObjectId("nobody".to_owned());
+        assert_eq!(fake.backend.find_key(&ctx(), &nobody).unwrap(), []);
     }
 
     #[test]

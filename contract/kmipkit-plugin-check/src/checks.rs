@@ -283,10 +283,11 @@ impl<'a> Run<'a> {
             ));
             return Ok(());
         }
-        if let Some(found) = ok("find_key", self.backend.find_key(&self.ctx(), id))? {
-            self.made.push((id.clone(), found.key));
-            return fail(format!("{what} left a key in the backend"));
-        }
+        let found = ok("find_key", self.backend.find_key(&self.ctx(), id))?;
+        let left = !found.is_empty();
+        self.made
+            .extend(found.into_iter().map(|found| (id.clone(), found.key)));
+        ensure!(!left, "{what} left a key in the backend");
         Ok(())
     }
 
@@ -700,8 +701,15 @@ fn repeat_creates_nothing(run: &mut Run<'_>) -> Checked {
         return Ok(());
     }
     let found = ok("find_key", run.backend.find_key(&run.ctx(), &made.id))?;
-    let Some(found) = found else {
-        return fail("find_key does not find a key by the identifier it was created with");
+    let [found] = found.as_slice() else {
+        // Whatever it found has the label of the checker: it is destroyed.
+        let found_keys = found.len();
+        let others = found.into_iter().filter(|found| found.key != made.key);
+        run.made
+            .extend(others.map(|found| (made.id.clone(), found.key)));
+        return fail(format!(
+            "find_key finds {found_keys} keys by the identifier one key was created with"
+        ));
     };
     ensure!(
         found.id.as_ref() == Some(&made.id) && found.facts == made.facts,
@@ -709,7 +717,7 @@ fn repeat_creates_nothing(run: &mut Run<'_>) -> Checked {
     );
     let nobody = ok("find_key", run.backend.find_key(&run.ctx(), &run.id()))?;
     ensure!(
-        nobody.is_none(),
+        nobody.is_empty(),
         "find_key found a key for an identifier nobody used"
     );
     Ok(())
@@ -793,6 +801,14 @@ fn crypt_round_trip(run: &mut Run<'_>) -> Checked {
     let made = run.make(false)?;
     if made.asked.class != KeyClass::Symmetric || made.asked.algorithm != Some(aes()) {
         return skip("the checker encrypts with AES keys only, and the backend makes none");
+    }
+    // As the server does: a backend with states of its own, a KMIP server
+    // for one, uses a key only while it is Active.
+    if run.keeps(Tag::State) {
+        let activate =
+            run.backend
+                .set_state(&run.ctx(), &made.id, &made.key, &StateChange::Activate);
+        ok("set_state, activating the key to encrypt with,", activate)?;
     }
     let plaintext = pattern(64);
     let crypt = |request: &Crypt<'_>| run.backend.crypt(&run.ctx(), &made.id, &made.key, request);

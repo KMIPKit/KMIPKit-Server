@@ -221,7 +221,7 @@ impl Backend for Checked {
         self.backend.list_keys(ctx, after, limit)
     }
 
-    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Option<Found>, BackendError> {
+    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
         self.declared(ctx, Call::FindKey, "find_key")?;
         self.backend.find_key(ctx, id)
     }
@@ -343,8 +343,8 @@ mod tests {
         ) -> Result<KeyPage, BackendError> {
             self.called(KeyPage::new(Vec::new(), None))
         }
-        fn find_key(&self, _: &Context<'_>, _: &ObjectId) -> Result<Option<Found>, BackendError> {
-            self.called(None)
+        fn find_key(&self, _: &Context<'_>, _: &ObjectId) -> Result<Vec<Found>, BackendError> {
+            self.called(Vec::new())
         }
         fn refresh_ref(
             &self,

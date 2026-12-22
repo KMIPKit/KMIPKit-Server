@@ -121,7 +121,10 @@ pub trait Backend: Send + Sync {
     ///
     /// A backend with labels writes [`CreateKey::id`] as the label of the
     /// key. There, a repeat with the same identifier creates nothing and
-    /// answers [`AlreadyExists`](ErrorKind::AlreadyExists).
+    /// answers [`AlreadyExists`](ErrorKind::AlreadyExists). A backend that
+    /// cannot look and create in one step looks first: the rule holds
+    /// between two calls, one after the other, which is how the server
+    /// makes them.
     fn create_key(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
         let _ = (ctx, req);
         not_supported("create_key")
@@ -233,13 +236,22 @@ pub trait Backend: Send + Sync {
         not_supported("list_keys")
     }
 
-    /// Finds the key that has this label. Declared with
+    /// Finds the keys that have this label. Declared with
     /// [`Call::FindKey`](crate::Call::FindKey), by a backend with labels.
     ///
     /// The server uses it after a creation whose outcome it does not know:
-    /// if the key is there, it destroys it. `None`: the backend has no key
+    /// it destroys every key the answer has. Empty: the backend has no key
     /// with this label.
-    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Option<Found>, BackendError> {
+    ///
+    /// The answer has more than one key when the backend let two take the
+    /// same label. A KMIP server or an HSM does not keep a label unique,
+    /// and the backend is not the only one that writes there: so the
+    /// answer is every key with the label, never the first one. A key that
+    /// was destroyed is not in it.
+    ///
+    /// Empty is what the backend has now. A creation whose answer was lost
+    /// may still be going on there: the key can appear later.
+    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
         let _ = (ctx, id);
         not_supported("find_key")
     }
