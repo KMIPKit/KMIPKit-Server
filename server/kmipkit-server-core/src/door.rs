@@ -19,6 +19,8 @@ use kmipkit::transport::{Error as Transport, Responder as _};
 
 pub mod clients;
 pub mod request;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use clients::{Clients, Enrolment, Permissions, WrittenPermissions, seen};
 pub use kmipkit::s2c::Refusal;
