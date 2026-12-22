@@ -271,17 +271,30 @@ fn a_client_of_the_library_is_answered_in_each_version() {
         assert_eq!(refused_with(client.create_aes_key(256).send()), unsupported);
         let create = client.create_aes_key(256).into_request();
         let log = client.log("a line").into_request();
-        let mut batch = client
-            .batch()
-            .on_error(BatchErrorContinuationOption::Continue);
-        let first = batch.add(&log).unwrap();
-        let second = batch.add(&create).unwrap();
-        let third = batch.add(&log).unwrap();
-        let results = batch.send().unwrap();
-        assert_eq!(results.len(), 3);
-        results.get(&first).unwrap();
-        assert_eq!(refused_with(results.get(&second)), unsupported);
-        results.get(&third).unwrap();
+        // A batch of log, create and log, with each option.
+        let feature = Some(ResultReason::FeatureNotSupported);
+        for (option, first) in [
+            (BatchErrorContinuationOption::Continue, None),
+            (BatchErrorContinuationOption::Stop, None),
+            (BatchErrorContinuationOption::Undo, feature),
+        ] {
+            let mut batch = client.batch().on_error(option);
+            let log_receipt = batch.add(&log).unwrap();
+            let create_receipt = batch.add(&create).unwrap();
+            let last_receipt = batch.add(&log).unwrap();
+            let results = batch.send().unwrap();
+            assert_eq!(refused_with(results.get(&log_receipt)), first);
+            let second = refused_with(results.get(&create_receipt));
+            assert_eq!(second, first.or(unsupported), "{option:?}");
+            let last = results.get(&last_receipt);
+            match option {
+                // What follows the failure has no answer.
+                BatchErrorContinuationOption::Stop => {
+                    assert!(matches!(last, Err(error) if !matches!(error, Error::Server { .. })));
+                }
+                _ => assert_eq!(refused_with(last), first),
+            }
+        }
     }
     // A client that asks which version to speak is told, and speaks 3.0.
     let tls = TlsConfig::new()
