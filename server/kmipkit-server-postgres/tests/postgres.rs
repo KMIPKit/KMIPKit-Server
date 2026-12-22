@@ -4,9 +4,11 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use kmipkit_server_core::store::{Store, StoreError};
-use kmipkit_server_postgres::PgStore;
+use kmipkit::protocol::Enumerated;
+use kmipkit::spec::{ObjectType, State};
+use kmipkit_server_core::store::{KeyRef, Object, ObjectId, Store, StoreError};
 use kmipkit_server_postgres::testing::{TestCatalogue, client};
+use kmipkit_server_postgres::{PgStore, PostgresConfig};
 
 /// What must never be read in an error or in a `Debug`.
 const PASSWORD: &str = "hunter2-MARK";
@@ -191,6 +193,89 @@ fn the_password_is_in_no_error_and_in_no_log() {
             "a record has the real password"
         );
     }
+}
+
+/// An error of PostgreSQL that nobody expected goes to the operator's log
+/// with its code and its first line, not with the row it was about, which
+/// the server adds as a detail.
+#[test]
+fn an_error_of_the_server_does_not_repeat_the_row() {
+    let catalogue = TestCatalogue::new();
+    let store = catalogue.open("software").expect("opening");
+    catalogue
+        .client()
+        .batch_execute("ALTER TABLE objects ADD CONSTRAINT refuses_all CHECK (state < 0)")
+        .expect("a table that refuses every object");
+    let object = Object {
+        id: ObjectId("id-MARK".to_owned()),
+        object_type: Enumerated::Known(ObjectType::SymmetricKey),
+        state: Enumerated::Known(State::Active),
+        owner: "owner-MARK".to_owned(),
+        key: Some(KeyRef(b"reference-MARK".to_vec())),
+        class: None,
+        format: None,
+        public: Some(b"public-MARK".to_vec()),
+        attributes: Vec::new(),
+    };
+    let mut transaction = store.begin().expect("begin");
+    let error = transaction
+        .insert_object("tenant-MARK", &object)
+        .expect_err("the table refuses it");
+    assert!(
+        matches!(&error, StoreError::Unavailable(why) if why.contains("23514")),
+        "{error}"
+    );
+    // The server writes binary values in hexadecimal.
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let values = [
+        "id-MARK".to_owned(),
+        "owner-MARK".to_owned(),
+        "tenant-MARK".to_owned(),
+        hex(b"reference-MARK"),
+        hex(b"public-MARK"),
+    ];
+    for text in [error.to_string(), format!("{error:?}")] {
+        for value in &values {
+            assert!(!text.contains(value.as_str()), "{text}");
+        }
+    }
+}
+
+/// A server reached by name that has no TLS gets nothing in clear: not the
+/// name of the user, not the database, not the password. It needs no
+/// PostgreSQL: the server is a socket of this test.
+#[test]
+fn nothing_is_sent_in_clear_to_a_server_that_is_not_local() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = listener.local_addr().expect("its address").port();
+    let server = std::thread::spawn(move || {
+        let (mut connection, _) = listener.accept().expect("the client");
+        connection
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a limit to the wait");
+        // What a client that wants TLS sends first: eight bytes that ask
+        // for it.
+        let mut request = [0; 8];
+        connection
+            .read_exact(&mut request)
+            .expect("the request for TLS");
+        // "N": this server has none.
+        connection.write_all(b"N").expect("the answer");
+        let mut rest = Vec::new();
+        let _ = connection.read_to_end(&mut rest);
+        (request, rest)
+    });
+    let mut config = PostgresConfig::new("localhost", "kmipkit", "kmipkit", PASSWORD);
+    config.port = port;
+    config.connect_timeout = Duration::from_secs(5);
+    let error = refused(PgStore::open(&config, "software"));
+    assert!(matches!(error, StoreError::Unavailable(_)), "{error}");
+    let (request, rest) = server.join().expect("the server of the test");
+    // The request for TLS of the protocol: its length, 8, and its code,
+    // 80877103.
+    assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+    assert!(rest.is_empty(), "the client went on without TLS: {rest:?}");
 }
 
 /// With the PostgreSQL of `scripts/test-postgres.sh`, which has TLS and a
