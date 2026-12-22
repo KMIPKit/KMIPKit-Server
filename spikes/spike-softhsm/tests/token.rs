@@ -32,7 +32,7 @@ use kmipkit_plugin::kmipkit::spec::{
 };
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, Config, Context, CreateKey, Crypt, Direction,
-    ErrorKind, KeyClass, KeySpec, ObjectId, Plugin, RequestId,
+    ErrorKind, Health, KeyClass, KeySpec, ObjectId, Plugin, RequestId,
 };
 use kmipkit_plugin_check::check;
 use spike_softhsm::SoftHsmPlugin;
@@ -542,6 +542,61 @@ fn the_uses_of_a_key_and_a_token_that_says_no() {
         // What an error promises: nothing changed, or the key is gone.
         assert_eq!(refused.is_err(), still.is_ok());
     }
+}
+
+/// A login is of the whole process. Without it the token hides its keys and
+/// gives no error: the plugin must not say that a key is gone.
+#[test]
+#[ignore = "needs a PKCS#11 token: its settings in KMIPKIT_PKCS11_SETTINGS"]
+fn a_login_that_is_lost() {
+    let settings = settings();
+    let backend = open(&settings);
+    let name = id("login");
+    let created = backend.create_key(&ctx(), &aes(&name, false)).unwrap();
+
+    // Another part of the process, with the same library: the plugin
+    // initialized it already.
+    let other = Pkcs11::new(settings["library"].as_str().unwrap()).unwrap();
+    let has = |slot: &Slot| {
+        let token = other.get_token_info(*slot).unwrap();
+        token.label() == settings["token"].as_str().unwrap()
+    };
+    let slot = other.get_slots_with_token().unwrap().into_iter().find(has);
+    let session = other.open_rw_session(slot.unwrap()).unwrap();
+    let hidden = [Attribute::Label(name.0.clone().into_bytes())];
+    println!(
+        "pkcs11: logged in, another session of the process finds {} keys with the label",
+        session.find_objects(&hidden).unwrap().len()
+    );
+    session.logout().unwrap();
+    println!(
+        "pkcs11: logged out, it finds {}, and the token gives no error",
+        session.find_objects(&hidden).unwrap().len()
+    );
+
+    let described = backend.describe_key(&ctx(), &name, &created.key);
+    println!(
+        "pkcs11: describe_key after the login was lost: {}",
+        said(&described)
+    );
+    assert_eq!(kind(described), Some(ErrorKind::Unavailable));
+    assert_eq!(
+        kind(backend.find_key(&ctx(), &name)),
+        Some(ErrorKind::Unavailable)
+    );
+    let again = backend.create_key(&ctx(), &aes(&name, false));
+    assert_eq!(kind(again), Some(ErrorKind::Unavailable));
+    let health = backend.health(Instant::now() + Duration::from_secs(5));
+    println!("pkcs11: health after the login was lost: {health:?}");
+    assert!(matches!(health, Health::Down(_)));
+
+    let pin = AuthPin::from(settings["pin"].as_str().unwrap().to_owned());
+    session.login(UserType::User, Some(&pin)).unwrap();
+    let facts = backend.describe_key(&ctx(), &name, &created.key).unwrap();
+    assert_eq!(facts, created.facts);
+    assert_eq!(backend.find_key(&ctx(), &name).unwrap().len(), 1);
+    backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+    drop(session);
 }
 
 /// PKCS#11 2.40 takes the IV from the caller. And what the token says to a

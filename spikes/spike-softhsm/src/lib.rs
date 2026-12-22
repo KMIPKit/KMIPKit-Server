@@ -27,6 +27,7 @@
 //! | `crypt` | `C_Encrypt` and `C_Decrypt`, whole data only: AES-GCM, and AES-CBC with PKCS5 padding or none. With no IV the plugin asks the token for random bytes |
 //! | `list_keys` | `C_FindObjects` of every secret key of the token, in the order of their `CKA_ID` |
 //! | Calls at the same time | A session each. All are opened in `open`, which logs in once |
+//! | A login that is lost | Every call answers `Unavailable`, and `health` says the backend is down |
 //!
 //! # The library is in the process
 //!
@@ -55,7 +56,7 @@ use cryptoki::error::{Error, RvError};
 use cryptoki::mechanism::Mechanism;
 use cryptoki::mechanism::aead::GcmParams;
 use cryptoki::object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle};
-use cryptoki::session::{Session, UserType};
+use cryptoki::session::{Session, SessionState, UserType};
 use cryptoki::slot::Slot;
 use cryptoki::types::{AuthPin, Ulong};
 use kmipkit_plugin::kmipkit::Secret;
@@ -448,6 +449,22 @@ struct Token {
     capabilities: Capabilities,
 }
 
+/// Whether a session is still logged in.
+///
+/// A login is of the whole process on the token, and can be lost behind
+/// the plugin. Without it a token hides its private keys and gives no
+/// error: every key would look destroyed. The spike does not log in again;
+/// the plugin of the project must, once, and stop if the PIN is refused.
+fn logged_in(session: &Session) -> Result<(), BackendError> {
+    match session.get_session_info().map_err(read)?.session_state() {
+        SessionState::RwUser => Ok(()),
+        _ => Err(error(
+            ErrorKind::Unavailable,
+            "the login of the token was lost",
+        )),
+    }
+}
+
 impl Token {
     /// Does `work` with a session of its own. A call that arrives after
     /// its deadline does nothing.
@@ -467,7 +484,7 @@ impl Token {
                 "no session is free: more calls at once than max_concurrent",
             )
         })?;
-        let answer = work(&session);
+        let answer = logged_in(&session).and_then(|()| work(&session));
         pool().push(session);
         answer
     }
@@ -608,6 +625,11 @@ impl Backend for Token {
         if Instant::now() >= deadline {
             return Health::Down("the deadline has passed".to_owned());
         }
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Err(lost)) = sessions.first().map(logged_in) {
+            return Health::Down(lost.detail);
+        }
+        drop(sessions);
         match self.library.0.get_token_info(self.slot) {
             Ok(token) if token.user_pin_locked() => {
                 Health::Degraded("the PIN of the user is locked".to_owned())
