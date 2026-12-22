@@ -22,7 +22,7 @@ const OLDEST_SERVER: i32 = 18;
 /// The lock two servers that start at once wait on. It is of the session:
 /// if the server dies, PostgreSQL frees it. The number is "KMIPKit" in
 /// ASCII.
-const LOCK: i64 = 0x4b4d_4950_4b69_74;
+const LOCK: i64 = 0x004b_4d49_504b_6974;
 
 /// Checks the server, brings the schema up to date and checks the plugin.
 /// On a connection that has the schema of the catalogue as its search

@@ -846,7 +846,8 @@ pub fn a_step_that_fails_ends_the_transaction(opener: &Opener<'_>) {
     let store = open(opener);
     insert(store.as_ref(), TENANT, &key("already"));
 
-    let failures: [(&str, &dyn Fn(&mut dyn Transaction) -> StoreError); 4] = [
+    type Failure<'a> = &'a dyn Fn(&mut dyn Transaction) -> StoreError;
+    let failures: [(&str, Failure<'_>); 4] = [
         ("an identifier in use", &|t| {
             t.insert_object(TENANT, &key("already"))
                 .expect_err("in use")

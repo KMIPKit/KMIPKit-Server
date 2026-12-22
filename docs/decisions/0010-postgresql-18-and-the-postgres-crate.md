@@ -27,8 +27,8 @@ What the library must fit:
    pinned by its digest in `scripts/test-postgres.sh`, the same in CI.
    The store refuses to open an older server, because it is not tested
    there. A newer one opens. Version 18 is supported by its project until
-   November 2030; 19.0 came out this month, and a catalogue of keys does
-   not start on a first release. Nothing the store uses is new in 18: the
+   November 2030; 19 is at its first release, 19.0, and a catalogue of keys
+   does not start on a first release. Nothing the store uses is new in 18: the
    reason for the floor is what is tested, not a feature.
 2. **The crate [`postgres`](https://crates.io/crates/postgres) 0.19**,
    with [`postgres-openssl`](https://crates.io/crates/postgres-openssl)
@@ -82,8 +82,8 @@ What the library must fit:
   write, and stops being true of the build.
 - The other new crates are those of the protocol (`postgres-protocol`,
   `postgres-types`, with the hashes of the password exchange) and of
-  `tokio`. All are MIT or Apache-2.0, some with the Unicode licence for
-  their tables: `deny.toml` does not change.
+  `tokio`. Each can be used under MIT or Apache-2.0, some with the
+  Unicode licence for their tables: `deny.toml` does not change.
 - **Checked statements are given up.** A statement that is wrong fails in
   the tests, not in the compiler. It is kept small: the statements are
   few, in one file, and a store that passes the battery has run them all.
