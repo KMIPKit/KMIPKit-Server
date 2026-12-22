@@ -143,7 +143,7 @@ impl Plugin for SoftHsmPlugin {
                 | RvError::PinLocked
                 | RvError::UserPinNotInitialized),
                 _,
-            )) => return Err(wrong(format!("the token refuses the PIN: {refused}"))),
+            )) => return Err(wrong(format!("the token refuses the PIN: CKR {refused:?}"))),
             Err(failed) => return Err(read(failed)),
         }
 
@@ -243,7 +243,7 @@ impl Settings {
 /// of the device in one of those is an outcome nobody knows.
 fn failure(failed: &Error, changes: bool) -> BackendError {
     use RvError as R;
-    let Error::Pkcs11(reason, _) = failed else {
+    let Error::Pkcs11(reason, function) = failed else {
         return error(ErrorKind::Internal, failed.to_string());
     };
     let kind = match reason {
@@ -280,12 +280,30 @@ fn failure(failed: &Error, changes: bool) -> BackendError {
         R::DeviceError | R::DeviceRemoved => ErrorKind::Unavailable,
         _ => ErrorKind::Internal,
     };
-    error(kind, failed.to_string())
+    // The names of PKCS#11, not the paragraph the crate has for each.
+    error(kind, format!("C_{function:?} answered CKR {reason:?}"))
 }
 
 /// The failure of a function that changes nothing.
 fn read(failed: Error) -> BackendError {
     failure(&failed, false)
+}
+
+/// The failure of `C_Decrypt`.
+fn decrypting(failed: Error) -> BackendError {
+    // INTEROP 2026-12-22, SoftHSM 2.6.1.
+    // Change:   CKR_GENERAL_ERROR from C_Decrypt is CryptoFailure.
+    // Reason:   it answers that to a GCM tag that does not verify.
+    // Standard: PKCS#11 2.40 has CKR_ENCRYPTED_DATA_INVALID for it.
+    //           C_DecryptInit took the key and the mechanism before, so
+    //           what is left to be wrong is the data.
+    match failed {
+        Error::Pkcs11(RvError::GeneralError, function) => {
+            let detail = format!("C_{function:?} answered CKR GeneralError");
+            error(ErrorKind::CryptoFailure, detail)
+        }
+        other => read(other),
+    }
 }
 
 /// The failure of a function that changes the token.
@@ -768,7 +786,8 @@ impl Backend for Token {
                     } else {
                         let tag = req.tag.ok_or_else(|| bad("decrypting needs the tag"))?;
                         let whole = [req.data, tag].concat();
-                        Crypted::new(session.decrypt(&mechanism, handle, &whole).map_err(read)?)
+                        let data = session.decrypt(&mechanism, handle, &whole);
+                        Crypted::new(data.map_err(decrypting)?)
                     }
                 }
                 Mode::Cbc { padded } => {
@@ -780,11 +799,12 @@ impl Backend for Token {
                         Mechanism::AesCbc(iv)
                     };
                     let data = if encrypting {
-                        session.encrypt(&mechanism, handle, req.data)
+                        session.encrypt(&mechanism, handle, req.data).map_err(read)
                     } else {
-                        session.decrypt(&mechanism, handle, req.data)
+                        let data = session.decrypt(&mechanism, handle, req.data);
+                        data.map_err(decrypting)
                     };
-                    Crypted::new(data.map_err(read)?)
+                    Crypted::new(data?)
                 }
             };
             crypted.iv = answered;
@@ -883,6 +903,19 @@ mod tests {
         // The session was not there: the function did not start.
         let not_started = failure(&refused(R::SessionClosed), true);
         assert_eq!(not_started.kind, ErrorKind::Unavailable);
+        assert_eq!(
+            not_started.detail,
+            "C_GenerateKey answered CKR SessionClosed"
+        );
+    }
+
+    #[test]
+    fn a_general_error_of_decrypt_is_a_failure_of_the_cryptography() {
+        use cryptoki::context::Function;
+        let wrong_tag = Error::Pkcs11(RvError::GeneralError, Function::Decrypt);
+        assert_eq!(decrypting(wrong_tag).kind, ErrorKind::CryptoFailure);
+        let no_use = Error::Pkcs11(RvError::KeyFunctionNotPermitted, Function::DecryptInit);
+        assert_eq!(decrypting(no_use).kind, ErrorKind::Denied);
     }
 
     #[test]

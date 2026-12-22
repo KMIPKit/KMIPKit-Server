@@ -583,10 +583,9 @@ fn who_makes_the_iv_and_a_tag_that_is_wrong() {
             // No tag: the padding is what can be wrong.
             let mut cut = Crypt::new(Direction::Decrypt, parameters, &encrypted.data[..16]);
             cut.iv = Some(iv);
-            println!(
-                "pkcs11: {name}, a ciphertext cut short: {}",
-                said(&crypt(&cut))
-            );
+            let refused = crypt(&cut);
+            println!("pkcs11: {name}, a ciphertext cut short: {}", said(&refused));
+            assert_eq!(kind(refused), Some(ErrorKind::CryptoFailure));
             continue;
         };
         let mut wrong = tag.clone();
