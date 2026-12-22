@@ -1,0 +1,224 @@
+# The software plugin
+
+The software plugin (`plugins/kmipkit-plugin-software`) is the plugin with
+which the server keeps the keys itself. It needs nothing else: no HSM and
+no other server. It is the plugin a person tries first, and the one a
+laboratory uses.
+
+## What it does not protect
+
+**This plugin is not an HSM.** Read this before a key that matters goes
+into it.
+
+- **Who has the master key file and a copy of the catalogue, of any date,
+  has every key that copy holds.** The administrator of the machine is one
+  such person. So is any process of the user the server runs as.
+- **A destroyed key is not erased from an old backup.** To destroy a key
+  is, for this plugin, that the server forgets its reference. A copy of
+  the catalogue made before still holds the key, encrypted, and the master
+  key still opens it. The one way to take destroyed keys out of old
+  backups is to [replace the master key](#replacing-the-master-key) and
+  destroy the old file.
+- **Who can write the catalogue can make the server use a key for them.**
+  The seal ties a key to the identifier of its object, and to nothing
+  else: not to its owner, its state or its usage mask, which are in the
+  catalogue in the clear. The seal protects from someone who reads a copy
+  of the catalogue, not from someone who changes the live one.
+- **The keys are in the memory of the server while it uses them.** The
+  plugin erases its copies when it drops them, and not before. The memory
+  is not locked: swap and a core dump can hold a key. Turn both off on a
+  machine that matters.
+- **If the master key is lost, every key is lost.** There is no other copy
+  and no way back.
+- **3DES and ECB are here because the KMIP profiles ask for them**, and
+  neither is a cipher to choose today. 3DES has a block of 64 bits: after
+  some tens of gigabytes under one key, equal blocks appear. ECB shows
+  which blocks of the data are equal. The plugin does both when a request
+  asks, the same as any other cipher, and never by itself. **Nothing turns
+  them off**: the plugin has no setting for it, and the server has none
+  yet. A client that may encrypt may encrypt with them.
+
+What an attacker gets in each case is in
+[decision 0016](decisions/0016-the-reference-and-the-master-key-of-the-software-plugin.md).
+
+## How it keeps a key
+
+The plugin stores nothing. A key is **inside its reference**: its bytes,
+encrypted with AES-256-GCM under a master key. The server keeps the
+reference in the catalogue, as it does for every plugin. The master key is
+in a file.
+
+The seal is bound to the identifier of the object. A reference copied onto
+another object of the catalogue does not open, and neither does one with a
+byte changed.
+
+All the cryptography is OpenSSL's. None is written in the plugin.
+
+## The master key file
+
+A master key is 32 random bytes, written in a file as **one line of 64
+hexadecimal digits**. Only its owner may open the file: the plugin refuses
+a file that its group or anyone else can read or write, as the server
+refuses its other secret files.
+
+**The plugin never makes a master key when it opens.** A file that is
+missing is an error: a new key in its place would open none of the keys
+the catalogue holds already, and nobody would know until a key was needed.
+A master key is made on purpose, in one of two ways:
+
+- By the operator, with OpenSSL:
+
+  ```sh
+  (umask 077; openssl rand -hex 32 > /etc/kmipkit-server/master-1.key)
+  ```
+
+- By a program, with `kmipkit_plugin_software::create_master_key_file`.
+  It makes the file for its owner only and never writes over a file that
+  is there. The command of the server that calls it comes with the part
+  of the server that loads the plugin.
+
+**Keep a copy of the file, and never beside the copies of the catalogue.**
+Without the file the catalogue opens no key. With the file, any copy of
+the catalogue opens all of its keys.
+
+The file is read once, when the plugin opens. The key is then in the
+memory of the server until it stops.
+
+## Settings
+
+The server gives a plugin its settings as JSON text. Every setting but the
+first two has a default. A name that is not in this table is an error, and
+so is a value out of its range: the plugin does not open
+(`BadSettings`). No error quotes a value.
+
+| Setting | Default | Range | What it is |
+|---|---|---|---|
+| `master_keys` | none: it must be given | at least one | The master keys the plugin opens references with. Each is a `number`, from 1, and a `file`, as a path from the root. Two keys cannot have the same number, and the same key cannot be under two numbers |
+| `seal_with` | none: it must be given | one of the numbers | The master key that seals new references |
+| `max_concurrent` | 64 | 1 to 1024 | How many calls the plugin takes at the same time |
+| `max_message_bytes` | 16777216 (16 MiB) | 1 to 1073741824 | The largest data of one call. The server answers *Server Limit Exceeded* to more |
+| `max_streams` | 256 | 1 to 65536 | How many long data in pieces may be half way at the same time |
+| `stream_idle_seconds` | 60 | 1 to 86400 | How long a long data in pieces waits for its next piece before the plugin forgets it |
+
+```json
+{
+  "master_keys": [{ "number": 1, "file": "/etc/kmipkit-server/master-1.key" }],
+  "seal_with": 1
+}
+```
+
+**A number is of one key for ever.** A reference says the number of the
+key that sealed it, and nothing else about it. Give a new key a number that
+was never used.
+
+The settings hold no secret. They are read when the server starts: a
+change needs a new start.
+
+## Replacing the master key
+
+1. Make a new master key file, as above.
+2. Add it to `master_keys` with a new number, and write that number in
+   `seal_with`. Leave the old key in the list. Start the server again.
+3. From now on, a new key is sealed with the new master key. The old
+   references still open. The server asks the plugin for a new reference
+   of each key it holds (`refresh_ref`) and writes it in the catalogue;
+   a key that is already sealed with the new master key answers that it
+   needs none.
+4. When every key has answered that it needs none, the old master key
+   opens nothing in the catalogue. Take it out of `master_keys`.
+
+A reference whose master key is not in the settings does not open: the
+call answers `Unavailable`, and the key is not said to be destroyed. Put
+the old key back in the settings and it opens again.
+
+**Keep the old file as long as a copy of the catalogue made before step 4
+may have to be restored.** Destroy it, and every such copy is closed for
+ever: its keys, the destroyed ones too, are gone.
+
+**If a master key file may have been copied by someone**, replacing it is
+not enough. Whoever has the old file opens every copy of the catalogue
+made before step 4. The keys themselves must be replaced.
+
+**One master key seals at most 2^32 references**, counting every key
+created or imported and every reference made again. It is the limit of
+NIST for AES-GCM with a random nonce. A laboratory never gets there; a
+server that makes a thousand keys a second gets there in fifty days. The
+plugin cannot count them, because it stores nothing: replace the master
+key before.
+
+## What it does
+
+| What | Kinds |
+|---|---|
+| Creates and imports symmetric keys | AES of 128, 192 and 256 bits; 3DES of 168 bits (three keys, 24 bytes); ChaCha20 and ChaCha20-Poly1305 of 256 bits |
+| Imports | Secret data and opaque objects, of at most 65493 bytes |
+| Exports | Any of them, in the clear, if it was made to leave |
+| Encrypts and decrypts | See the table below. Whole data, or long data in pieces |
+| Gives random bytes | From the generator of OpenSSL |
+| Makes a reference again | After the master key was replaced |
+
+It does not hold private keys, so it does not sign. It keeps no labels, no
+states and no list of its keys: it stores nothing, and the catalogue is
+the only place where a key is.
+
+| Key | Mode | Padding | IV or nonce | Tag |
+|---|---|---|---|---|
+| AES | ECB | none or PKCS5 | none | none |
+| AES | CBC | none or PKCS5 | 16 bytes | none |
+| AES | GCM | none | 1 to 128 bytes; the plugin chooses 12 | 12 to 16 bytes; 16 if not said |
+| 3DES | ECB | none or PKCS5 | none | none |
+| 3DES | CBC | none or PKCS5 | 8 bytes | none |
+| ChaCha20 | none | none | 8 or 12 bytes; the plugin chooses 12 | none |
+| ChaCha20-Poly1305 | none, or AEAD | none | 12 bytes | 16 bytes |
+
+- **To encrypt with no IV**, the plugin chooses a random one and gives it
+  back. To decrypt, the IV must come in the request.
+- **The same IV twice with one key** breaks GCM, ChaCha20 and
+  ChaCha20-Poly1305. A client that gives the IV itself must never repeat
+  one. The plugin cannot know: it does not remember the IVs it saw.
+- **ChaCha20 with a nonce of 8 bytes** is the first form of the cipher, and
+  with 12 bytes the one of RFC 8439. The counter starts at zero in both.
+- **With no padding**, the data of ECB and CBC is whole blocks.
+- **A mode the plugin lacks** (CTR, CFB, XTS and the others) and the
+  parameters that say how to build an IV or where to start a counter are
+  refused: `UnsupportedParameters`.
+- **Long data in pieces** takes its parameters, its IV and its additional
+  data with the first piece. The tag to check comes with the last. A piece
+  that is refused ends the long data. To decrypt in pieces with GCM or
+  ChaCha20-Poly1305 gives each piece back before the tag is checked, as
+  KMIP asks: a client must not use any of it until the last piece is
+  answered well.
+
+## What it answers when it refuses
+
+| Kind | When |
+|---|---|
+| `BadSettings` | The plugin does not open: settings that cannot be, or a master key file that is missing, open to others or not a master key |
+| `Denied` | The reference does not open for this object: it is of another object, or it was changed |
+| `Unavailable` | The master key that sealed the reference is not in the settings. Also, a call that arrives after its deadline |
+| `KeyNotFound` | The reference is not one of this plugin |
+| `NotExtractable` | The key was made to stay |
+| `CryptoFailure` | The data did not encrypt or did not decrypt |
+| `BadParameters` | Parameters that cannot be: an IV of a wrong length, a tag where there is none, a mode for a key that has none. Also, long data that is not known, ended or waited too long |
+| `UnsupportedParameters` | What the plugin does not do: a key, a mode or a padding it lacks |
+| `NoSpace` | Material too large for a reference, data larger than `max_message_bytes`, or `max_streams` long data half way already |
+
+**A decryption that fails says that it failed, and nothing more.** A wrong
+tag, a wrong padding and a wrong length give the same kind and the same
+words. A client that can ask to decrypt in CBC still learns whether the
+padding was right, because the answer is an error or not: it is the nature
+of CBC with padding. Use GCM or ChaCha20-Poly1305.
+
+No error and no log of the plugin holds key material, a master key or a
+reference.
+
+## Running its tests
+
+```sh
+cargo test -p kmipkit-plugin-software
+```
+
+They need nothing but OpenSSL. They run the checker of the contract, the
+known answers of the OASIS test cases (`CS-BC-M-*-30`, with
+`TC-STREAM-ENC-2-30` and `TC-STREAM-ENCDEC-1-30`) and the tests of the
+seal and of the master key.

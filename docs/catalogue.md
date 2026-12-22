@@ -96,7 +96,7 @@ that start at once change the schema one after the other.
 The catalogue holds no key material of the server's own, at this stage or
 by this interface. What it holds of a key is the reference of the plugin,
 which only the plugin understands. A plugin that keeps its keys inside
-the reference, as the software plugin will, wraps them itself before the
+the reference, as the software plugin does, wraps them itself before the
 server sees them: what reaches the table is already wrapped. Secret data
 and opaque objects go to the plugin too. The public part of a key pair
 and certificates are kept here, and are public.

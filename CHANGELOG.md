@@ -64,3 +64,16 @@ released yet.
   yet. It says it is not for production each time it starts.
   [`docs/configuration.md`](docs/configuration.md) has every setting,
   the ones of the catalogue too (decisions 0013, 0014 and 0015).
+- **The software plugin** (`plugins/kmipkit-plugin-software`): the server
+  keeps the keys itself, with no HSM. A key is inside its reference,
+  sealed with AES-256-GCM under a master key and bound to the identifier
+  of its object; the plugin stores nothing. The master key is a file that
+  only its owner may open, made on purpose and never when the plugin
+  opens; it is replaced without closing the old references. Symmetric keys
+  (AES, 3DES, ChaCha20, ChaCha20-Poly1305), secret data and opaque
+  objects; AES in ECB, CBC and GCM, 3DES in ECB and CBC, whole or in
+  pieces; random bytes. All the cryptography is OpenSSL's. It passes the
+  checker and gives the known answers of the OASIS cases `CS-BC-M-*-30`.
+  **It is not an HSM**: [`docs/plugin-software.md`](docs/plugin-software.md)
+  says what it does not protect, and decision 0016 has the format and what
+  an attacker gets. The server does not load it yet.

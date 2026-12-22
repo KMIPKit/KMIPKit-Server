@@ -85,6 +85,11 @@ Version 0.1 is closed: a change to it takes a written decision
 [`docs/contract-notes.md`](docs/contract-notes.md) says what changed in it
 on the way, and why.
 
+The software plugin keeps the keys in the server itself, sealed with a
+master key that lives in a file. It is not an HSM:
+[`docs/plugin-software.md`](docs/plugin-software.md) says what it does
+not protect, before anything else. The server does not load it yet.
+
 The catalogue, where the server keeps what it knows of every object, is
 PostgreSQL behind an interface. [`docs/catalogue.md`](docs/catalogue.md)
 describes its tables, its settings and how to run its tests, which need a

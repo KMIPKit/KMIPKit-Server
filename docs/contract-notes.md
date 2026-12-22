@@ -389,3 +389,96 @@ Left open, and not part of 0.1:
   an attribute for.
 - Whether a real HSM lets the uses of a key change after it is made.
   SoftHSM does.
+
+## The software plugin, against contract 0.1
+
+The software plugin (`plugins/kmipkit-plugin-software`,
+[`plugin-software.md`](plugin-software.md)) is the first plugin written
+after version 0.1 was closed. **It changed nothing in the contract**, and
+it passes the checker: eight checks, and three skipped because it keeps no
+labels, no states and no list. These are the points where the contract did
+not say what the plugin needed. None stopped it; each is here for the day
+the contract has a next version, and for the server, which must do its
+part of some of them.
+
+### Kinds of error the contract lacks
+
+- **Long data that is not known**, because it ended, waited too long or
+  never began. KMIP has a reason for it, *Invalid Correlation Value*; the
+  contract has no kind. The plugin answers `BadParameters`. The server
+  holds the correlation value of the client and can answer the KMIP
+  reason itself.
+- **A reference whose master key is not loaded.** The key is not gone and
+  the reference is not wrong: the operator took a key file out of the
+  settings too soon. The plugin answers `Unavailable`, as a PKCS#11 token
+  that is not logged in would. `Unavailable` invites the server to try
+  again, which here does not help until the operator acts. `KeyNotFound`
+  would be worse: the server could take the key for destroyed.
+- **A reference that does not open for its object** is `Denied`. The
+  plugin cannot tell a reference of another object from a reference that
+  was changed, and the contract has one kind for both, which is right:
+  to say which would help only an attacker.
+
+### What the OASIS cases expect, and who answers it
+
+Four cases of the profile expect a reason the kinds of the contract do not
+give:
+
+| Case | Request | OASIS expects | The plugin answers |
+|---|---|---|---|
+| `CS-BC-M-11-30`, `CS-BC-M-12-30` | Decrypt in CBC with no IV | *Invalid Message* | `BadParameters` |
+| `CS-BC-M-GCM-1-30`, `CS-BC-M-CHACHA20POLY1305-1-30` | A tag length the cipher cannot have (1 and 32 bytes) | *General Failure* | `BadParameters` |
+
+`BadParameters` reaches the client as *Bad Cryptographic Parameters*.
+For the server to pass these cases it answers the two itself, before the
+plugin: a decryption in a mode with an IV and no IV in the request, and a
+tag length out of range. The tests of the plugin hold both, with the kind
+the plugin gives.
+
+### Small points
+
+- **A reference has at most 64 KiB**, so a plugin that keeps the key
+  inside it holds at most 65493 bytes of material. More is `NoSpace`.
+  It bounds secret data and opaque objects, and will bound a private key
+  with a large algorithm.
+- **The checker takes a key of `n` bits to have `n / 8` bytes.** A 3DES
+  key of 168 bits has 24. The checker tries AES, so the plugin passes;
+  a plugin with 3DES alone would not.
+- **Nothing tells a plugin that every reference was refreshed.** After a
+  master key is replaced, the server asks `refresh_ref` for each key of
+  the catalogue, and knows it has ended when each answers nothing. The
+  plugin stores nothing, and cannot say when the old master key is free
+  to go.
+- **The tenant is not part of a call.** The seal binds the identifier of
+  the object, which is unique in the whole catalogue. A plugin that
+  wanted to keep the keys of each tenant under a key of its own cannot.
+- **The parameters of a later piece of long data are not looked at.**
+  The contract gives them with every piece, and the cipher was chosen
+  with the first. The plugin refuses an IV or additional data in a later
+  piece, and ignores the rest.
+- **`random_iv` is the server's.** With no IV in a request to encrypt,
+  the plugin chooses one and answers it, whether the client asked for a
+  random IV or not. Whether to show it to the client is the server's.
+- **The digest.** The plugin answers the SHA-256 of a symmetric key, in
+  the Raw format, which is what the contract's material is. For secret
+  data and opaque objects it answers none: their KMIP format is the
+  server's to know.
+
+### Different from the design
+
+- **The key calls take the identifier of the object**, and settings that
+  are wrong are `BadSettings`: both were changes of the contract, noted
+  above, that this plugin was the reason for or uses.
+- **Secret data and opaque objects are imported.** The design gave the
+  software plugin symmetric keys only at this stage; *Register* of the
+  other two needs the plugin, since the catalogue holds no material.
+- **No private keys yet**, so no signatures: they come with the stage of
+  the server that has asymmetric keys.
+- **The known answer of 3DES is from `TC-STREAM-ENC-2-30`**, of the test
+  cases document. No `CS-BC` case has a 3DES key.
+- **`CS-BC-M-1`, `2`, `3`, `13` and `14` have no known answer**: the
+  server creates their keys or their IVs. `CS-BC-M-13` (random IV) is a
+  test of the plugin for every cipher.
+- **The command that makes a master key is not here.** The plugin gives
+  `create_master_key_file`; the executable calls it when it loads the
+  plugin.
