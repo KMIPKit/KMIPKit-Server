@@ -411,16 +411,14 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .log("a line\nERROR and a second, forged")
         .send()
         .unwrap();
-    // Written for it, and not performed; not written, and denied.
+    // An operation that is not written for the client is denied.
     let refused = |result| match result {
         Err(Error::Server { reason, .. }) => reason.and_then(|reason| reason.known()),
         _ => panic!("it was not refused"),
     };
-    let interop = client
-        .interop(kmipkit::spec::InteropFunction::Begin, "a test")
-        .send();
+    let not_written = client.rng_retrieve(16).send();
     assert_eq!(
-        refused(interop.map(drop)),
+        refused(not_written.map(drop)),
         Some(ResultReason::PermissionDenied)
     );
 
