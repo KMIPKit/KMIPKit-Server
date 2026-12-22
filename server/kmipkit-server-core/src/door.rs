@@ -272,6 +272,10 @@ impl Place {
             self.client = Some(client.to_owned());
         }
         log::debug!("{peer}: {client:?} connected, certificate SHA-256 {fingerprint}");
+        // `kmipkit` 1.2.0: the deadline for a whole message is set on this
+        // connection, and its handle to end it from another thread is kept
+        // in `shared`, for a server that stops and for a call to the plugin
+        // that outlives its client.
         loop {
             let request = match connection.receive() {
                 Ok(Some(request)) => Secret::new(request),

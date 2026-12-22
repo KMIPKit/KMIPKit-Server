@@ -1,0 +1,206 @@
+# The journal
+
+A KMIP operation that makes or destroys a key changes two things: the
+backend, which holds the key, and the catalogue, which says the key
+exists. They are two systems, and no transaction covers both. The journal
+is how the server keeps them together when something is cut in between:
+the power, the network, the backend, the database, or the server itself.
+
+The rule is one:
+
+> **An operation that was not answered "success": a creation is undone, a
+> destruction is finished.**
+
+So there is never a key in the backend that the catalogue does not know
+(an orphan), nor an object in the catalogue whose key is gone (a ghost).
+The one exception is written below, under "The three kinds of plugin".
+
+The code is `kmipkit_server_core::core` (the journal) and
+`kmipkit_server_core::gate` (the calls to the plugin). The reasons are in
+[decision 0017](decisions/0017-the-journal-and-the-gate.md). Today the
+journal carries *Create* of a symmetric key and *Destroy*.
+
+## The steps
+
+| Step | What | Where |
+|---|---|---|
+| 1 | **The intention.** The row of the journal and the audit line with no outcome, in one transaction | Catalogue |
+| 2 | **The call.** `create_key` or `destroy_key`, with the deadline of the request | Backend |
+| 3 | **The result.** What changes in the catalogue (the new object; or the state *Destroyed* and no reference), the audit line with the outcome and the end of the row, in one transaction | Catalogue |
+
+- The identifier of a new object is made by the server before step 1: a
+  random UUID. It is the label of the key in the backend, and what the
+  task looks for.
+- Whether the response fits in the *Maximum Response Size* of the request
+  is asked before step 1
+  ([decision 0013](decisions/0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md),
+  point 8).
+- A row belongs to the request that opened it for twice the time a call
+  to the plugin may take. After that it is *due*, and the task of the
+  server takes it. Inside one server the task also knows which objects a
+  request is working on, and leaves them alone however long it takes.
+- While an object has an open row, another operation on it waits, until
+  its own deadline, and then fails.
+- **The journal never repeats a creation.** It looks for the key and
+  destroys it: "look, then undo". The client asks again, and gets another
+  object.
+
+## When something is cut
+
+Every row has a test in `server/kmipkit-server-core/tests/journal.rs`,
+against a real PostgreSQL and the fake backend, each behind a wrapper that
+fails on purpose. Every test ends by checking that no row is open and that
+the keys of the backend are exactly those of the objects of the catalogue.
+
+### *Create*
+
+| Where it is cut | The client is told | What is left | Who repairs it | Test |
+|---|---|---|---|---|
+| Step 1 is not saved | *General Failure* | Nothing. The backend was not called | Nobody | `create_when_the_intention_is_not_saved_the_backend_is_not_called` |
+| The commit of step 1 is cut half way, and it was saved | Nothing: the creation goes on | — | The request: it finds its row | `create_when_the_commit_of_the_intention_is_cut_half_way` |
+| The same, and the catalogue cannot be asked | *General Failure* | An open row. The backend was not called | The task: it finds no key, and ends the row "failed" when the time to look is up | the same |
+| The backend says no (`Unavailable`, `Denied`, `NoSpace`...) | Its reason | Nothing: every error but one promises that nothing changed | The request ends the row "failed" at once | `create_when_the_backend_says_no_the_row_is_ended_at_once` |
+| Nobody knows what the backend did (`OutcomeUnknown`: the deadline passed, the plugin fell, the answer was lost) | *Protection Storage Unavailable* | Perhaps a key. An open row | The task: `find_key`, destroys every key with the label, "undone". If there is none it **keeps looking** for the time of the setting, and only then says "failed" | `create_when_nobody_knows_what_the_backend_did`, `create_that_arrives_after_the_plugin_gave_up_is_found_later_and_undone` |
+| The backend made the key and step 3 is not saved | *General Failure* | A key the catalogue does not know. An open row | The request destroys the key at once, with its reference in hand, and ends the row "undone" | `create_when_the_object_is_not_saved_the_key_is_destroyed_at_once` |
+| The same, and the key cannot be destroyed, or the server falls before it does | *General Failure*, or nothing | The same | The task, also the one of the server that starts: `find_key`, destroy, "undone" | `create_when_the_object_is_not_saved_and_the_key_cannot_be_destroyed_the_task_does_it` |
+| The same, and the end of the row cannot be written | *General Failure* | An open row, and no key | The task: it finds none, "failed" | `create_when_the_catalogue_goes_while_the_key_is_undone` |
+| The commit of step 3 is cut half way, and it was saved | Success | The object and its key | Nobody: the request finds the object | `create_when_the_commit_of_the_object_is_cut_half_way` |
+| The same, and the catalogue cannot be asked | *General Failure* | **The key is not touched.** Either the object is whole, a success whose answer did not arrive; or it is not there and the row is open | Nobody, or the task: "undone" | the same |
+| The success was saved and the response did not reach the client | Nothing | The object and its key | Nobody. A client that asks again creates another: KMIP is so | — |
+
+### *Destroy*
+
+| Where it is cut | The client is told | What is left | Who repairs it | Test |
+|---|---|---|---|---|
+| Step 1 is not saved | *General Failure* | Nothing changed | Nobody | `destroy_when_the_intention_is_not_saved_nothing_changes` |
+| The commit of step 1 is cut half way and the catalogue cannot be asked | *General Failure* | Perhaps an open row | The task **finishes** the destruction: the client asked for it | `destroy_when_the_commit_of_the_intention_is_cut_half_way_is_finished` |
+| The backend says no, `Unavailable` too | Its reason | Nothing changed | The request ends the row "failed". It is not left in a queue: the client asks again | `destroy_when_the_backend_says_no_nothing_is_left_to_do` |
+| Nobody knows whether the backend destroyed | *General Failure* | The catalogue says the key exists; the backend may not have it | The task repeats `destroy_key`, which is not an error for a key that is gone, and the object becomes *Destroyed* | `destroy_when_nobody_knows_what_the_backend_did_is_finished` |
+| The backend destroyed and step 3 is not saved | *General Failure* | The same, for certain | The same | `destroy_when_the_catalogue_does_not_save_it_is_finished_by_the_task` |
+| The commit of step 3 is cut half way | Success if it was saved and can be read; else *General Failure* | The object is *Destroyed*, or the row is open | Nobody, or the task | `destroy_when_the_commit_is_cut_half_way` |
+| The task is refused for good by the backend (`Denied`...) | — | The object as it was, with its key | The task ends the row "failed": the backend did nothing | `destroy_that_the_backend_refuses_for_good_is_ended_by_the_task` |
+
+A client that was told a destruction failed may find the object destroyed
+a moment later. That is the rule: it asked to destroy it.
+
+### A commit that is cut half way
+
+When the connection to the catalogue is lost while `COMMIT` is on its
+way, the transaction may have been saved, may not, and **may still be
+saved**: PostgreSQL may be at it. Reading on another connection can answer
+too early. So the core first writes the same row of the journal in a
+transaction it never saves: PostgreSQL answers that write only when the
+lost transaction is over. Then it reads. If it cannot ask at all, the
+answer is "nobody knows", and the table above says what each step does
+with that. `a_write_on_a_row_of_the_journal_waits_for_the_transaction_that_has_it`
+holds PostgreSQL to this.
+
+The task takes a row the same way before it destroys the keys of a
+creation, and ends the row in the same transaction. A request that is
+still alive in another server, and whose backend answers at last, cannot
+then save its object: both transactions end the same row, and the
+catalogue lets one pass
+(`the_task_destroys_no_key_that_a_request_of_another_node_saves_meanwhile`).
+
+## The three kinds of plugin
+
+What a cut between the answer of the backend and the commit of the
+catalogue leaves depends on where the plugin keeps its keys.
+
+| The plugin | A creation whose result was not saved | A creation whose outcome nobody knows |
+|---|---|---|
+| **Keeps its keys, with labels** (`Storage::Resident`, `labels`, `find_key`): an HSM, another KMIP server | The request destroys the key with its reference. If it cannot, the task finds it by its label | The task finds it by its label, now or later, and destroys it |
+| **Keeps nothing** (`Storage::InReference`): the software plugin | Nothing to undo: the key was inside the reference, which was not saved. `destroy_key` is called all the same, and the row is "undone" | Nothing to undo. The task ends the row "failed" without calling the backend |
+| **Keeps its keys, without labels** | The request destroys the key with its reference. If it cannot (the backend is away, the server falls), **the key stays** | **A key may stay.** Nothing can find it |
+
+The last row is the exception to the rule. The journal has no column for
+a reference, and with an unknown outcome there is no reference to keep.
+The task ends such a row "failed" with a note that starts `ORPHAN
+POSSIBLE`, and writes an error in the log, for a person to look at the
+backend (`a_backend_without_labels_may_keep_an_orphan_and_the_journal_says_so`).
+A plugin for a backend that keeps keys should label them.
+
+The tests: `a_backend_that_keeps_its_keys_in_the_reference_leaves_nothing_to_undo`
+and `a_backend_without_labels_undoes_with_the_reference_in_hand`, besides
+those of the tables, which are of the first kind.
+
+A destruction is the same in the three: `destroy_key` takes the reference
+the catalogue has, and repeating it is not an error.
+
+## The task
+
+One thread of the server. It runs when the server starts and then every
+few seconds. Each pass:
+
+1. It asks the backend how it is (`health`). If it says it is down,
+   requests are answered *Unavailable* without calling it, and the pass
+   ends.
+2. It takes the rows that are due, and for each: a creation is undone and
+   a destruction finished, as the tables say; or it notes why not and
+   when to look again, after the interval of the task, doubled with each
+   attempt up to 64 times.
+3. Only then do requests reach a backend that had been down: what it left
+   half done is settled before it is used again.
+
+Each row it ends has its audit line, with no client, and its note in the
+row.
+
+## The gate
+
+Every call to the plugin goes through `Gate`:
+
+- **No more calls at once than the backend said** (`max_concurrent`). A
+  call that finds no room waits, and the wait counts towards its
+  deadline. One that is still waiting at its deadline is answered
+  `NoSpace`, *Server Limit Exceeded* for the client, and never reaches
+  the backend.
+- **The deadline** is the moment the operation starts plus the setting.
+  It goes to the plugin in the context of the call. The plugin is in the process of
+  the server, and nothing can cut it short
+  ([decision 0003](decisions/0003-a-synchronous-core-one-thread-per-connection.md)):
+  one that does not keep its deadline holds its place until it returns.
+- **`checked` again**, whatever the plugin did in its `open`.
+- **A plugin that panics** is answered as `OutcomeUnknown`, and its place
+  is given back.
+
+## The audit trail
+
+- An operation that changes something writes two lines: the intention,
+  with no outcome, in the transaction of step 1; and the result, in the
+  transaction of step 3.
+- Every other item of a batch writes one line: the four operations the
+  door answers itself, and every refusal. **What cannot be audited is
+  refused**, with *General Failure*.
+- A line says who, what, on which object and how it went: `success`,
+  `failed: ` and the name of the result reason, or `unknown: left to the
+  journal`. Never the message of an error, a value or a reference.
+- A request the door refuses whole, because it cannot be read, is in the
+  log of the server and not in the audit trail: it has no client's item
+  to audit.
+
+## Settings
+
+They are fields of `kmipkit_server_core::core::Settings`.
+
+| What | Default | Why |
+|---|---|---|
+| The time one call to the plugin may take, its wait for a place included | 30 seconds | A cloud KMS answers in tenths of a second; a busy HSM in seconds |
+| How often the task runs | 5 seconds | A row that was left to it is settled soon |
+| How long the task keeps looking for the key of a creation whose outcome nobody knows | 300 seconds | A real server was seen to create a key six seconds after the plugin gave up ([`contract-notes.md`](contract-notes.md)). Shorter, and a key that arrives late is an orphan |
+
+## What it does not do yet
+
+- *Register*, *Create Key Pair*, the changes of state and of attributes:
+  the journal has their kinds, and they arrive with their operations.
+- A backend that erases a key some days after it is asked
+  (`DestroyKind::Scheduled`): the contract leaves it to a setting that
+  does not exist yet, so *Destroy* is not offered with such a backend.
+- No report: the rows that ended "failed" are in the table `journal`,
+  with their notes, and nothing lists them. Nor does anything compare the
+  list of keys of a backend with the catalogue, which is what would find
+  an orphan in a backend without labels.
+- A statement of the catalogue has no deadline. Waiting for a commit that
+  was cut takes as long as PostgreSQL takes to give up the connection
+  that died.
+- The audit lines of the operations that only use a key are written one
+  transaction each.

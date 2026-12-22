@@ -90,7 +90,7 @@ fn own_context<'a>(request: RequestId, deadline: Instant) -> Context<'a> {
 }
 
 /// The state of an object once its key is destroyed (KMIP 2.1, section
-/// 5.4: a compromised object stays known as compromised).
+/// 4.57: a compromised object stays known as compromised).
 fn destroyed(state: Option<State>) -> State {
     match state {
         Some(State::Compromised | State::DestroyedCompromised) => State::DestroyedCompromised,

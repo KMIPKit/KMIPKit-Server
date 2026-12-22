@@ -3,7 +3,7 @@
 //!
 //! [`Core`] is what the door gives the operations it does not perform
 //! itself. An operation that changes something in the backend goes through
-//! the journal ([`journal`](self::journal), `docs/journal.md`): the
+//! the journal (the module `journal`, and `docs/journal.md`): the
 //! intention is saved, the backend is called, and the result is saved, so
 //! that whatever cuts it in between leaves a row that says what to finish
 //! or undo. [`Core::run`] is the task that does it.

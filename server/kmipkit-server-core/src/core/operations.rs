@@ -178,7 +178,7 @@ impl Core {
             wanted.bits,
         );
         // *Extractable* is true unless the client says otherwise, and it
-        // cannot say it yet (KMIP 2.1, section 4.20).
+        // cannot say it yet (KMIP 2.1, section 4.23).
         let request = CreateKey::new(id.clone(), spec, wanted.usage, true);
         let owner = call.client.to_owned();
         let object = |created: &Created| {

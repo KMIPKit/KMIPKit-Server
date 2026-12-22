@@ -6,8 +6,8 @@ With it go the audit trail and the journal of operations that are not
 finished. It is always PostgreSQL
 ([decision 0005](decisions/0005-always-postgresql-behind-store.md)).
 
-The server does not work yet: this page describes the catalogue, which
-later pieces use.
+This page describes the catalogue. How the core uses its journal is in
+[`journal.md`](journal.md).
 
 ## Two packages
 
@@ -191,7 +191,9 @@ With the feature `testing`:
   of its own for one test.
 - `kmipkit_server_core::store::FailingStore` wraps a store and fails the
   write it is told to, counting from 1, the commit included. What it
-  leaves is what a real failure leaves.
+  leaves is what a real failure leaves. It can also save a commit and
+  answer that it failed, which is a commit cut half way, and take the
+  catalogue away.
 - `kmipkit_server_core::store::battery` is the battery every store
   passes, and `store_battery!` makes one test of each of its checks.
   Another database enters by passing it.

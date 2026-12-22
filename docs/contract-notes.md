@@ -482,3 +482,86 @@ the plugin gives.
 - **The command that makes a master key is not here.** The plugin gives
   `create_master_key_file`; the executable calls it when it loads the
   plugin.
+
+## The core and the journal, against contract 0.1
+
+The core calls the plugin through the journal
+([`journal.md`](journal.md),
+[decision 0017](decisions/0017-the-journal-and-the-gate.md)): *Create* of
+a symmetric key and *Destroy* so far. **It changed nothing in the
+contract.** These are the points where the contract did not let the core
+do it well, or left it to choose.
+
+### What the contract does not let the core do
+
+- **Find a key that has no label.** After `OutcomeUnknown` the core has
+  no reference, and `find_key` is the only way to the key. A backend that
+  keeps its keys (`Storage::Resident`) and declares no labels can be left
+  with a key nobody knows. The core says so in the journal (`ORPHAN
+  POSSIBLE`) and in the log, and repairs nothing. A next version of the
+  contract could ask every backend that keeps keys for one of two things:
+  labels, or a creation in two calls (reserve, then confirm) whose first
+  answer is a reference. Until then: a plugin for a backend that keeps
+  keys should label them.
+- **Know when to stop looking.** Nothing in the contract says for how
+  long a backend may still finish a call it answered `OutcomeUnknown`
+  to. The core looks for a time that is a setting, 300 seconds unless
+  told. A backend that creates a key later than that leaves an orphan
+  with its label, which a comparison of `list_keys` with the catalogue
+  would find; nothing does that comparison yet.
+- **Cut a call short.** The deadline is the plugin's to keep. One that
+  does not keep it holds one of the `max_concurrent` places, and the
+  thread of its request, until it returns.
+
+### What the core chose
+
+- **`AlreadyExists` from `create_key`** is not a refusal when the
+  identifier was made a moment ago by the server: it is the key of this
+  very call, and the outcome is unknown. The journal looks for it and
+  destroys it.
+- **`Unavailable`, `NoSpace` and `OutcomeUnknown`** may be another answer
+  later; any other kind is the last word of the backend. The task of the
+  journal tries the first three again and ends the row on the others.
+- **`Destroyed::Scheduled`** is accepted when a creation is undone: the
+  key is gone for the contract. For a *Destroy* of a client the contract
+  leaves it to the configuration, which has no setting for it yet, so
+  with a backend that declares `DestroyKind::Scheduled` the server does
+  not offer *Destroy*.
+- **`max_concurrent` of zero** is a backend that takes no call: every
+  call is answered `Unavailable` by the core.
+- **`Health::Down`** stops the calls of requests, not those of the task,
+  which is what finds out that the backend is back.
+- **`Context::client`** is the client of the request in steps of a
+  request, and `None` when the task finishes or undoes, and when a
+  request undoes its own creation: by then the server is asking, not the
+  client. The subject and the issuer are texts for people, `CN=lab,
+  O=Example`, with no promise of a format.
+- **`Context::request`** is the number of the request as the audit trail
+  has it: sixteen bytes, the eight of the run of the server and the eight
+  of the count, which the *Server Correlation Value* writes as text. A
+  call of the task has a random one.
+- **`extractable`** is true in every creation: the client cannot say
+  otherwise yet, and KMIP's default is true.
+
+### Different from the design
+
+- **The fake backend has no wrapper that fails on purpose**: the design
+  and the plan spoke of two. The catalogue had one (`FailingStore`), and
+  the one of the backend is written here
+  (`kmipkit_server_core::gate::FailingBackend`), in the core, behind the
+  feature of its tests: the fake stays what the checker needs.
+- **An empty `find_key` is not believed at once** (section 5.4 said
+  "if it is not there, failed"). See above.
+- **A transaction that fails has three answers**, not two: a commit cut
+  half way may have been saved. Section 5.4 has no row for it.
+- **A row is the request's for twice the timeout of a call**, and inside
+  a process for as long as the request lives. The design said "until its
+  deadline".
+- **The journal has no column for a reference**, so the row "the backend
+  has no labels" of section 5.4 is as the design said: it is in the
+  journal for a person to look at, and nothing more can be done.
+- **The audit line of what the door answers** arrives here: the door was
+  written before there was a catalogue to write it in.
+- **Health has no endpoint yet.** It is asked at every pass of the task,
+  written in the log when it changes, and a backend that is down is not
+  called.
