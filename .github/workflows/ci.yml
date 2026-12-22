@@ -114,12 +114,46 @@ jobs:
         run: rustup toolchain install 1.94 --profile minimal
       - run: cargo +1.94 build --workspace --locked
 
+  # The spike bridge against a real KMIP server: Cosmian KMS in a container,
+  # started as KMIPKit starts it for its own verifications. The script of
+  # that commit of KMIPKit pins the image by its digest. Only the tests that
+  # need the server run here: the job `checks` runs the others.
+  cosmian:
+    name: spike bridge / Cosmian KMS 5.30.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: garaguv/KMIPKit
+          ref: 960bb2e5521118bae3a589826212e1aa2f9421a9
+          path: kmipkit
+          sparse-checkout: verifications/cosmian
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Start Cosmian KMS
+        run: kmipkit/verifications/cosmian/start.sh "$RUNNER_TEMP/certs"
+      - name: The checker of the contract, and the tests of the bridge
+        run: |
+          certs="$RUNNER_TEMP/certs"
+          export KMIPKIT_BRIDGE_SETTINGS="{\"host\": \"127.0.0.1\", \"ca\": \"$certs/ca.crt\", \"cert\": \"$certs/client.crt\", \"key\": \"$certs/client.key\"}"
+          cargo test -p spike-bridge --locked --test server -- --ignored --nocapture --test-threads=1
+      - name: The server's log
+        if: failure()
+        run: docker logs cosmian-kms 2>&1 | tail -200
+
   # One check that stands for every job above: the one a ruleset of `main`
   # can require, so that a job added or renamed needs no change there. A
   # job skipped (the sign-off outside a pull request) counts as passed.
   passed:
     name: CI passed
-    needs: [checks, sign-off, deny, msrv]
+    needs: [checks, sign-off, deny, msrv, cosmian]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
