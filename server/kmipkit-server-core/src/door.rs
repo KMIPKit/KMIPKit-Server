@@ -253,12 +253,13 @@ impl Place {
             Err(error) => return log::info!("{peer}: {error}"),
         };
         let certificate = connection.peer_certificate().unwrap_or_default();
-        let (client, fingerprint) = shared.clients.of_certificate(&certificate);
-        let Some(client) = client else {
+        let (identity, fingerprint) = shared.clients.of_certificate(&certificate);
+        let Some(identity) = identity else {
             // Nothing is read from it, and nothing is said to it.
             log::warn!("{peer}: its certificate, SHA-256 {fingerprint}, is not enrolled: closed");
             return;
         };
+        let client = identity.name.as_str();
         {
             let most = shared.limits.max_connections_per_client;
             let mut of_client = shared.of_client();
@@ -287,7 +288,7 @@ impl Place {
             if shared.stopping.load(Ordering::SeqCst) {
                 break;
             }
-            let response = Secret::new(shared.responder.respond(client, &request));
+            let response = Secret::new(shared.responder.respond(&identity, &request));
             if let Err(error) = connection.reply(&response) {
                 break log::debug!("{peer}: {client:?}: {error}");
             }

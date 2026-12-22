@@ -24,6 +24,8 @@ use kmipkit::spec::{
 };
 use kmipkit::ttlv::{self, DecodeError, DecodeErrorKind, Limits, Ttlv, Value};
 
+use kmipkit_plugin::{Client, RequestId};
+
 use super::clients::Permissions;
 
 /// The operations the door answers itself.
@@ -42,8 +44,33 @@ pub trait Operations: Send + Sync {
     fn list(&self) -> &[Operation];
 
     /// Performs one item of a batch, which the client may ask for: the
-    /// fields of its response payload, or why not.
+    /// fields of its response payload, or why not. It writes its own lines
+    /// of the audit trail, together with what it changes.
     fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal>;
+
+    /// Writes the line of the audit trail of an item the door answered
+    /// itself: one of its four operations, or a refusal, with why. An
+    /// error is the answer of the item instead: what cannot be audited is
+    /// refused. Nothing is written until there is a catalogue.
+    fn audit(&self, call: &Call<'_>, refused: Option<&Refusal>) -> Result<(), Refusal> {
+        let _ = (call, refused);
+        Ok(())
+    }
+}
+
+/// The rest of the core is shared with its own task.
+impl<T: Operations + ?Sized> Operations for std::sync::Arc<T> {
+    fn list(&self) -> &[Operation] {
+        (**self).list()
+    }
+
+    fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        (**self).perform(call)
+    }
+
+    fn audit(&self, call: &Call<'_>, refused: Option<&Refusal>) -> Result<(), Refusal> {
+        (**self).audit(call, refused)
+    }
 }
 
 /// No operation beyond the four of the door.
@@ -63,11 +90,18 @@ impl Operations for NoOperations {
 pub struct Call<'a> {
     /// The name of the client that asks.
     pub client: &'a str,
+    /// The client as a plugin is told of it: its name and its certificate.
+    pub identity: &'a Client,
+    /// What each client may see ([`seen`](super::seen)).
+    pub permissions: &'a dyn Permissions,
     /// The KMIP version of the request, and of its response.
     pub version: Version,
     /// The *Server Correlation Value* of the response: the number of the
     /// request, the same for every item of its batch.
     pub correlation: &'a str,
+    /// The same number, as the audit trail and the plugin have it: the
+    /// sixteen bytes the *Server Correlation Value* writes as text.
+    pub request: RequestId,
     /// The item: its operation and its payload.
     pub item: &'a RequestBatchItem,
     /// The *ID Placeholder* of the batch (KMIP 2.1, section 6.1): the
@@ -75,6 +109,28 @@ pub struct Call<'a> {
     /// An operation that answers one writes it here. It starts empty in
     /// each request and is gone at its end.
     pub placeholder: &'a mut Option<String>,
+    /// The response so far, and the *Maximum Response Size* of the request.
+    so_far: &'a ResponseMessage,
+    most: Option<i32>,
+}
+
+impl Call<'_> {
+    /// Whether the response is still within the *Maximum Response Size* of
+    /// the request with `payload` as the answer of this item. An operation
+    /// that changes something asks **before** it changes it, and refuses
+    /// with *Response Too Large* (decision 0013, point 8): afterwards it
+    /// would be a change the client is told failed.
+    pub fn fits(&self, payload: &[Ttlv]) -> bool {
+        let Some(most) = self.most else {
+            return true;
+        };
+        let mut response = self.so_far.clone();
+        response.batch_items.push(ResponseBatchItem {
+            unique_batch_item_id: self.item.unique_batch_item_id.clone(),
+            ..ResponseBatchItem::success(self.item.operation, payload.to_vec())
+        });
+        encode(&response).is_ok_and(|bytes| fits(bytes.len(), most))
+    }
 }
 
 /// What reads requests and answers them.
@@ -95,10 +151,11 @@ pub(crate) struct Responder {
 impl Responder {
     /// The response to `request`, a message in TTLV, from `client`. There
     /// is always one, whatever the bytes are.
-    pub(crate) fn respond(&self, client: &str, request: &[u8]) -> Vec<u8> {
-        let correlation = self.correlation();
+    pub(crate) fn respond(&self, identity: &Client, request: &[u8]) -> Vec<u8> {
+        let client = identity.name.as_str();
+        let (correlation, number) = self.correlation();
         let response = match self.read(request) {
-            Ok(request) => self.answer(client, &request, &correlation),
+            Ok(request) => self.answer(identity, &request, &correlation, number),
             Err((version, refusal)) => {
                 log::info!(
                     "request {correlation} of {client:?} refused: {}",
@@ -120,13 +177,19 @@ impl Responder {
     /// that is larger than the limit, or does not start as a message. What
     /// follows it on the connection cannot be read either.
     pub(crate) fn refuse_unread(&self, error: &DecodeError) -> Vec<u8> {
-        let response = refused(OLDEST, &self.correlation(), unread(error));
+        let response = refused(OLDEST, &self.correlation().0, unread(error));
         encode(&response).unwrap_or_default()
     }
 
-    fn correlation(&self) -> String {
+    /// The number of a request, in its two writings: the *Server
+    /// Correlation Value*, and the sixteen bytes of the audit trail, which
+    /// are the run and then the count, each with its high byte first.
+    fn correlation(&self) -> (String, RequestId) {
         let number = self.answered.fetch_add(1, Ordering::Relaxed);
-        format!("{:016X}-{number}", self.run)
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&self.run.to_be_bytes());
+        bytes[8..].copy_from_slice(&number.to_be_bytes());
+        (format!("{:016X}-{number}", self.run), RequestId(bytes))
     }
 
     /// The request, or the version to refuse it in and why.
@@ -158,7 +221,14 @@ impl Responder {
         Ok(request)
     }
 
-    fn answer(&self, client: &str, request: &RequestMessage, correlation: &str) -> ResponseMessage {
+    fn answer(
+        &self,
+        identity: &Client,
+        request: &RequestMessage,
+        correlation: &str,
+        number: RequestId,
+    ) -> ResponseMessage {
+        let client = identity.name.as_str();
         let header = &request.header;
         let version = header.version;
         log::debug!(
@@ -190,10 +260,15 @@ impl Responder {
         for item in &request.batch_items {
             let mut call = Call {
                 client,
+                identity,
+                permissions: &*self.permissions,
                 version,
                 correlation,
+                request: number,
                 item,
                 placeholder: &mut placeholder,
+                so_far: &response,
+                most: header.maximum_response_size,
             };
             let mut answered = match self.perform(&mut call) {
                 Ok(payload) => ResponseBatchItem {
@@ -239,12 +314,31 @@ impl Responder {
     /// One item: what is not written is denied, before anything is said
     /// about what the server can do.
     fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let operation = call.item.operation.known();
+        let allowed =
+            operation.is_some_and(|operation| self.permissions.may(call.client, operation));
+        let of_the_core = |operation: Operation| {
+            !OPERATIONS.contains(&operation) && self.operations.list().contains(&operation)
+        };
+        if allowed && operation.is_some_and(of_the_core) {
+            return self.operations.perform(call);
+        }
+        let answer = if allowed {
+            self.own(call)
+        } else {
+            let why = format!("this client may not ask for {}", call.item.operation);
+            Err(Refusal::new(ResultReason::PermissionDenied, why))
+        };
+        // The line of the audit trail of what the door answers itself.
+        // What cannot be audited is refused.
+        self.operations.audit(call, answer.as_ref().err())?;
+        answer
+    }
+
+    /// The four operations of the door, and the answer to any other.
+    fn own(&self, call: &Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
         let item = call.item;
         let operation = item.operation.known();
-        if !operation.is_some_and(|operation| self.permissions.may(call.client, operation)) {
-            let why = format!("this client may not ask for {}", item.operation);
-            return Err(Refusal::new(ResultReason::PermissionDenied, why));
-        }
         let (fields, version) = (item.payload.as_slice(), call.version);
         let invalid =
             |error: Unreadable| Refusal::new(ResultReason::InvalidMessage, error.to_string());
@@ -276,9 +370,6 @@ impl Responder {
                         log::info!("log of {:?}: {:?}", call.client, request.log_message);
                         LogResponse::default().encode(version)
                     })
-            }
-            Some(operation) if self.operations.list().contains(&operation) => {
-                return self.operations.perform(call);
             }
             _ => return Err(not_supported(item.operation)),
         }?;

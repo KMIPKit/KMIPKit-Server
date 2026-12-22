@@ -25,6 +25,9 @@ openssl = "0.10"
 [dev-dependencies]
 # The package itself, with what its own tests of the door need.
 kmipkit-server-core = { path = ".", features = ["testing"] }
+# The tests of the journal: a real catalogue, and the fake backend.
+kmipkit-server-postgres = { path = "../kmipkit-server-postgres", features = ["testing"] }
+kmipkit-plugin-fake = { path = "../../contract/kmipkit-plugin-fake" }
 
 [lints]
 workspace = true

@@ -66,6 +66,14 @@ pub trait Store: Send + Sync {
     fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError>;
 }
 
+/// A catalogue that is shared: a test keeps a hand on the one it gave the
+/// core.
+impl<T: Store + ?Sized> Store for std::sync::Arc<T> {
+    fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError> {
+        (**self).begin()
+    }
+}
+
 /// One change to the catalogue, whole or not at all. The rules are in the
 /// [module](self).
 pub trait Transaction {

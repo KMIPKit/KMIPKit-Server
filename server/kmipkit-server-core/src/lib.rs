@@ -5,5 +5,7 @@
 //! catalogue as the core sees it. The rest of the core arrives in later
 //! pull requests.
 
+pub mod core;
 pub mod door;
+pub mod gate;
 pub mod store;

@@ -1,0 +1,317 @@
+//! The gate: the one plugin of the server, open, and every call to it.
+//!
+//! A server has one plugin (decision 0007) and opens it once. The gate
+//! holds its backend and keeps the rules of the design that are the
+//! core's (`docs/journal.md`, "The gate"):
+//!
+//! - never more calls at once than the backend said it takes
+//!   ([`Capabilities::max_concurrent`]); a call that finds no room waits,
+//!   and the wait counts towards its deadline;
+//! - a call that is still waiting at its deadline is answered here, and
+//!   never reaches the backend;
+//! - while the backend says it is down, requests are answered here too;
+//! - the rules of [`checked`], whatever the plugin did in its `open`.
+//!
+//! Nothing here can cut a call short: the plugin is in the process of the
+//! server, and the deadline is the backend's to keep (decision 0003).
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use kmipkit_plugin::{Backend, BackendError, Capabilities, ErrorKind, Health, checked};
+
+#[cfg(feature = "testing")]
+mod failing;
+#[cfg(feature = "testing")]
+pub use failing::{Cut, Cuts, FailingBackend};
+
+/// The backend of the server, and the count of the calls inside it.
+pub struct Gate {
+    backend: Box<dyn Backend>,
+    capabilities: Capabilities,
+    /// How many calls are in the backend now.
+    inside: Mutex<u32>,
+    /// Told each time one of them leaves.
+    left: Condvar,
+    /// Why requests do not reach the backend, while they do not: it said
+    /// it was down, and the journal has not had its pass since.
+    closed: Mutex<Option<String>>,
+}
+
+impl Gate {
+    /// Around a backend that a plugin has just opened. It is wrapped in
+    /// [`checked`] again: a plugin that forgot to is checked all the same,
+    /// and one that did not loses nothing.
+    pub fn new(backend: Box<dyn Backend>) -> Gate {
+        let backend = checked(backend);
+        Gate {
+            capabilities: backend.capabilities(),
+            backend,
+            inside: Mutex::new(0),
+            left: Condvar::new(),
+            closed: Mutex::new(None),
+        }
+    }
+
+    /// What the backend said it can do, read once, when it was opened.
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    /// One call of a request to the backend, which must answer by
+    /// `deadline`.
+    ///
+    /// Three answers are the gate's, and promise that the backend was not
+    /// called:
+    ///
+    /// - [`Unavailable`](ErrorKind::Unavailable) while the backend is down;
+    /// - [`NoSpace`](ErrorKind::NoSpace) when no call left its place before
+    ///   the deadline, which a client reads as *Server Limit Exceeded*;
+    /// - [`Unavailable`](ErrorKind::Unavailable) when the backend says it
+    ///   takes no call at all.
+    ///
+    /// A plugin that panics is answered as
+    /// [`OutcomeUnknown`](ErrorKind::OutcomeUnknown): nobody knows what it
+    /// had done.
+    pub fn call<T>(
+        &self,
+        deadline: Instant,
+        call: impl FnOnce(&dyn Backend) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        if let Some(why) = &*lock(&self.closed) {
+            let why = format!("the backend is down, and was not called: {why}");
+            return Err(BackendError::new(ErrorKind::Unavailable, why));
+        }
+        self.call_always(deadline, call)
+    }
+
+    /// [`call`](Gate::call) for the task of the journal, which is what
+    /// finds out that the backend is back: it is not stopped by a backend
+    /// that said it was down.
+    pub(crate) fn call_always<T>(
+        &self,
+        deadline: Instant,
+        call: impl FnOnce(&dyn Backend) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let most = self.capabilities.max_concurrent;
+        if most == 0 {
+            let why = "the backend takes no call at once (max_concurrent is 0)";
+            return Err(BackendError::new(ErrorKind::Unavailable, why));
+        }
+        let mut inside = lock(&self.inside);
+        while *inside >= most {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                let why = format!("{most} calls are in the backend: no room before the deadline");
+                return Err(BackendError::new(ErrorKind::NoSpace, why));
+            }
+            let waited = self.left.wait_timeout(inside, wait);
+            inside = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        *inside += 1;
+        drop(inside);
+        // Given back however the call ends, a panic included.
+        let _place = Place(self);
+        catch_unwind(AssertUnwindSafe(|| call(&*self.backend))).unwrap_or_else(|_| {
+            let why = "the plugin panicked during the call";
+            Err(BackendError::new(ErrorKind::OutcomeUnknown, why))
+        })
+    }
+
+    /// Asks the backend how it is, as one more call, and remembers the
+    /// answer: a backend that is down is closed to requests from now.
+    /// A backend with no room to be asked is degraded, not down.
+    pub fn ask_health(&self, deadline: Instant) -> Health {
+        let health = self
+            .call_always(deadline, |backend| Ok(backend.health(deadline)))
+            .unwrap_or_else(|error| Health::Degraded(error.detail));
+        if let Health::Down(why) = &health {
+            *lock(&self.closed) = Some(why.clone());
+        }
+        health
+    }
+
+    /// Lets requests reach the backend again. The task of the journal
+    /// calls it after its pass: what a backend that was down left half
+    /// done is settled before it is used again.
+    pub(crate) fn reopen(&self) {
+        *lock(&self.closed) = None;
+    }
+
+    /// Whether requests reach the backend now.
+    pub fn is_open(&self) -> bool {
+        lock(&self.closed).is_none()
+    }
+}
+
+/// A thread that panicked while it held a count does not take it away
+/// from the others.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The place of a call among those the backend takes at once.
+struct Place<'a>(&'a Gate);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.inside) -= 1;
+        self.0.left.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use kmipkit::spec::ProtectionStorageMask;
+    use kmipkit_plugin::{Context, Destroyed, KeyFacts, KeyRef, ObjectId, Storage};
+
+    use super::*;
+
+    /// A backend that takes `most` calls at once, says how many it saw
+    /// together, and is as healthy as it is told.
+    struct Counting {
+        most: u32,
+        now: AtomicU32,
+        peak: Arc<AtomicU32>,
+        health: Arc<Mutex<Health>>,
+    }
+
+    impl Backend for Counting {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::new(
+                Storage::Resident,
+                ProtectionStorageMask::SOFTWARE,
+                self.most,
+                1024,
+            )
+        }
+        fn health(&self, _: Instant) -> Health {
+            lock(&self.health).clone()
+        }
+        fn describe_key(
+            &self,
+            _: &Context<'_>,
+            _: &ObjectId,
+            _: &KeyRef,
+        ) -> Result<KeyFacts, BackendError> {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            Err(BackendError::new(ErrorKind::KeyNotFound, "it has no keys"))
+        }
+        fn destroy_key(
+            &self,
+            _: &Context<'_>,
+            _: &ObjectId,
+            _: &KeyRef,
+        ) -> Result<Destroyed, BackendError> {
+            panic!("a defect of the plugin, on purpose");
+        }
+    }
+
+    fn gate(most: u32) -> (Gate, Arc<AtomicU32>, Arc<Mutex<Health>>) {
+        let (peak, health) = (Arc::default(), Arc::new(Mutex::new(Health::Ok)));
+        let backend = Counting {
+            most,
+            now: AtomicU32::new(0),
+            peak: Arc::clone(&peak),
+            health: Arc::clone(&health),
+        };
+        (Gate::new(Box::new(backend)), peak, health)
+    }
+
+    fn describe(gate: &Gate, wait: Duration) -> ErrorKind {
+        let deadline = Instant::now() + wait;
+        let ctx = Context::new(kmipkit_plugin::RequestId([0; 16]), deadline);
+        let (id, key) = (ObjectId("id".to_owned()), KeyRef(vec![1]));
+        let call = gate.call(deadline, |backend| backend.describe_key(&ctx, &id, &key));
+        call.expect_err("the backend has no keys").kind
+    }
+
+    #[test]
+    fn never_more_calls_at_once_than_the_backend_takes_and_the_rest_wait() {
+        let (gate, peak, _) = gate(2);
+        std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| describe(&gate, Duration::from_secs(20))))
+                .collect();
+            for call in calls {
+                // Each waited for its place and reached the backend.
+                assert_eq!(call.join().unwrap(), ErrorKind::KeyNotFound);
+            }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn with_no_room_before_the_deadline_the_backend_is_not_called() {
+        let (gate, peak, _) = gate(1);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| describe(&gate, Duration::from_secs(20)));
+            while peak.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            // The place is taken for 40 ms, and this one has 5.
+            assert_eq!(
+                describe(&gate, Duration::from_millis(5)),
+                ErrorKind::NoSpace
+            );
+            assert_eq!(first.join().unwrap(), ErrorKind::KeyNotFound);
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        // NoSpace is what a client reads as Server Limit Exceeded.
+        let reason = ErrorKind::NoSpace.result_reason(true);
+        assert_eq!(
+            reason,
+            Some(kmipkit::spec::ResultReason::ServerLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn a_plugin_that_panics_gives_its_place_back_and_nobody_knows_the_outcome() {
+        let (gate, _, _) = gate(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ctx = Context::new(kmipkit_plugin::RequestId([0; 16]), deadline);
+        let (id, key) = (ObjectId("id".to_owned()), KeyRef(vec![1]));
+        for _ in 0..3 {
+            let destroyed = gate.call(deadline, |backend| backend.destroy_key(&ctx, &id, &key));
+            assert_eq!(destroyed.unwrap_err().kind, ErrorKind::OutcomeUnknown);
+        }
+        assert_eq!(
+            describe(&gate, Duration::from_secs(5)),
+            ErrorKind::KeyNotFound
+        );
+    }
+
+    #[test]
+    fn a_backend_that_is_down_is_not_called_until_it_is_let_in_again() {
+        let (gate, peak, health) = gate(1);
+        let soon = || Instant::now() + Duration::from_secs(5);
+        assert_eq!(gate.ask_health(soon()), Health::Ok);
+        assert!(gate.is_open());
+
+        *lock(&health) = Health::Down("the token was removed".to_owned());
+        assert!(matches!(gate.ask_health(soon()), Health::Down(_)));
+        assert_eq!(
+            describe(&gate, Duration::from_secs(5)),
+            ErrorKind::Unavailable
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 0, "it was not called");
+
+        // Back: but requests wait for the journal to have its pass.
+        *lock(&health) = Health::Ok;
+        assert_eq!(gate.ask_health(soon()), Health::Ok);
+        assert!(!gate.is_open());
+        gate.reopen();
+        assert_eq!(
+            describe(&gate, Duration::from_secs(5)),
+            ErrorKind::KeyNotFound
+        );
+    }
+}
