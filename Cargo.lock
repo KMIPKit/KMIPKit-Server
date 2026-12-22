@@ -67,14 +67,24 @@ dependencies = [
 [[package]]
 name = "kmipkit-plugin"
 version = "0.1.0"
+dependencies = [
+ "kmipkit",
+]
 
 [[package]]
 name = "kmipkit-plugin-check"
 version = "0.1.0"
+dependencies = [
+ "kmipkit-plugin",
+ "kmipkit-plugin-fake",
+]
 
 [[package]]
 name = "kmipkit-plugin-fake"
 version = "0.1.0"
+dependencies = [
+ "kmipkit-plugin",
+]
 
 [[package]]
 name = "kmipkit-plugin-software"

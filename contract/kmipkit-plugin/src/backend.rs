@@ -1,0 +1,261 @@
+//! The two traits a plugin writes.
+
+use std::time::Instant;
+
+use kmipkit::Secret;
+
+use crate::error::{BackendError, ErrorKind};
+use crate::types::{
+    AttributeChange, Capabilities, Config, Context, CreateKey, Created, Crypt, Crypted, Cursor,
+    Destroyed, Found, Health, ImportKey, KeyFacts, KeyPage, KeyRef, Material, ObjectId, PluginInfo,
+    StateChange,
+};
+
+/// The code that knows how to speak to one kind of backend. A server has
+/// one.
+pub trait Plugin: Send + Sync + 'static {
+    /// Who the plugin is, and the versions of the contract it speaks.
+    fn info(&self) -> PluginInfo;
+
+    /// Opens the backend.
+    ///
+    /// The server calls it once, when it starts. If it fails, the server
+    /// does not start, and shows the error. The checker opens a backend
+    /// several times, one after the other, never two at once.
+    ///
+    /// **Return the backend wrapped in [`checked`](crate::checked)**: it
+    /// refuses, before they reach the backend, the calls the backend did not
+    /// declare, the features it does not understand and the messages that
+    /// are too large for it. The checker fails a plugin that does not.
+    fn open(&self, config: &Config) -> Result<Box<dyn Backend>, BackendError>;
+}
+
+/// The answer of an optional call that the plugin did not write.
+fn not_supported<T>(call: &str) -> Result<T, BackendError> {
+    Err(BackendError::new(
+        ErrorKind::NotSupported,
+        format!("the plugin does not have {call}"),
+    ))
+}
+
+/// An open backend. Dropping it closes it.
+///
+/// Four calls are required. The others have a body that answers
+/// [`NotSupported`](ErrorKind::NotSupported): a plugin writes the ones its
+/// backend can do, and declares them in [`Capabilities`].
+///
+/// # What holds for every call
+///
+/// - **The server decided first.** The client is known, has permission, and
+///   the state of the object allows the operation. A backend may still say
+///   no; it never needs to say yes.
+/// - **The deadline.** After [`Context::deadline`] the answer is of no use.
+///   Inside the server nothing can cut a call short: a backend that does not
+///   look at the deadline makes the client wait. A call that arrives with
+///   the deadline already passed answers at once, and does nothing:
+///   [`Unavailable`](ErrorKind::Unavailable). A call the deadline cuts half
+///   way answers [`OutcomeUnknown`](ErrorKind::OutcomeUnknown).
+/// - **Errors.** Every [`ErrorKind`] but
+///   [`OutcomeUnknown`](ErrorKind::OutcomeUnknown) promises that nothing
+///   changed in the backend.
+/// - **At the same time.** The server sends at most
+///   [`Capabilities::max_concurrent`] calls at once, and never two changes
+///   of the same key at once. Uses of one key ([`crypt`](Backend::crypt))
+///   may come together.
+/// - **The identifier.** Each call about a key gives the [`KeyRef`] the
+///   backend made for it and the [`ObjectId`] the server knows it by. A
+///   backend that only needs the reference ignores the identifier. A plugin
+///   that tied the reference to its object, so that a reference copied to
+///   another object is of no use, checks it, and answers
+///   [`Denied`](ErrorKind::Denied) when they do not match.
+/// - **Memory.** A plugin remembers nothing about an operation between
+///   calls, except long data ([`Step`](crate::Step)). What must survive a
+///   restart is in the backend or in the reference.
+pub trait Backend: Send + Sync {
+    // --- Required --------------------------------------------------------------
+
+    /// What the backend can do. It must not change while the backend is
+    /// open.
+    fn capabilities(&self) -> Capabilities;
+
+    /// How the backend is. It answers by `deadline`.
+    fn health(&self, deadline: Instant) -> Health;
+
+    /// What is really behind a reference.
+    ///
+    /// The answer is the same [`KeyFacts`] the creation gave, unless
+    /// something changed since. A key that is not there, or was destroyed,
+    /// is [`KeyNotFound`](ErrorKind::KeyNotFound).
+    fn describe_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<KeyFacts, BackendError>;
+
+    /// Destroys a key.
+    ///
+    /// Repeating it is not an error: if the key is gone already, the answer
+    /// is [`Destroyed::Now`]. Once this call succeeds the key is gone for
+    /// the contract, even in a backend that erases it later
+    /// ([`Destroyed::Scheduled`]): every other call about it answers
+    /// [`KeyNotFound`](ErrorKind::KeyNotFound).
+    ///
+    /// A backend that keeps the material inside the reference
+    /// ([`Storage::InReference`](crate::Storage::InReference)) has nothing
+    /// to erase, and answers [`Destroyed::Now`].
+    fn destroy_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Destroyed, BackendError>;
+
+    // --- Optional: each answers `NotSupported` until a plugin writes it --------
+
+    /// Creates a key in the backend. Declared with
+    /// [`Call::CreateKey`](crate::Call::CreateKey).
+    ///
+    /// The answer says what was really created. If the request says
+    /// `extractable: false`, the key must never leave the backend.
+    ///
+    /// A backend with labels writes [`CreateKey::id`] as the label of the
+    /// key. There, a repeat with the same identifier creates nothing and
+    /// answers [`AlreadyExists`](ErrorKind::AlreadyExists).
+    fn create_key(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        let _ = (ctx, req);
+        not_supported("create_key")
+    }
+
+    /// Keeps a key made elsewhere. Declared with
+    /// [`Call::ImportKey`](crate::Call::ImportKey).
+    ///
+    /// The rules of [`create_key`](Backend::create_key) hold. The material
+    /// comes in the one format of its class ([`Material`]).
+    fn import_key(&self, ctx: &Context<'_>, req: &ImportKey) -> Result<Created, BackendError> {
+        let _ = (ctx, req);
+        not_supported("import_key")
+    }
+
+    /// Gives the material of a key, in the one format of its class.
+    /// Declared with [`Call::ExportKey`](crate::Call::ExportKey).
+    ///
+    /// A key that must not leave answers
+    /// [`NotExtractable`](ErrorKind::NotExtractable).
+    fn export_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Material, BackendError> {
+        let _ = (ctx, id, key);
+        not_supported("export_key")
+    }
+
+    /// Takes a change of state to a backend that has states of its own.
+    /// Declared with [`Tag::State`](kmipkit::spec::Tag::State) in
+    /// [`Capabilities::keeps`].
+    ///
+    /// The server calls it before it changes the state in its catalogue. If
+    /// the backend refuses, the request of the client fails and the
+    /// catalogue does not change. A step the state of the key does not allow
+    /// is [`WrongState`](ErrorKind::WrongState). Afterwards,
+    /// [`describe_key`](Backend::describe_key) shows the new state in
+    /// [`KeyFacts::kept`].
+    fn set_state(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        change: &StateChange,
+    ) -> Result<(), BackendError> {
+        let _ = (ctx, id, key, change);
+        not_supported("set_state")
+    }
+
+    /// Takes a change of attributes to a backend that keeps and applies
+    /// them. Declared with the tags of those attributes in
+    /// [`Capabilities::keeps`]; the change only has attributes that are
+    /// there.
+    ///
+    /// The server calls it before it changes its catalogue, as with
+    /// [`set_state`](Backend::set_state).
+    fn set_attributes(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        change: &AttributeChange,
+    ) -> Result<(), BackendError> {
+        let _ = (ctx, id, key, change);
+        not_supported("set_attributes")
+    }
+
+    /// Encrypts or decrypts with a key. Declared with
+    /// [`Call::Crypt`](crate::Call::Crypt).
+    ///
+    /// Parameters the backend does not have are
+    /// [`UnsupportedParameters`](ErrorKind::UnsupportedParameters);
+    /// parameters that cannot be are
+    /// [`BadParameters`](ErrorKind::BadParameters); a tag that does not
+    /// verify is [`CryptoFailure`](ErrorKind::CryptoFailure).
+    fn crypt(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Crypt<'_>,
+    ) -> Result<Crypted, BackendError> {
+        let _ = (ctx, id, key, req);
+        not_supported("crypt")
+    }
+
+    /// Gives random bytes from the backend: exactly `bytes` of them.
+    /// Declared with [`Call::Random`](crate::Call::Random).
+    fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
+        let _ = (ctx, bytes);
+        not_supported("random")
+    }
+
+    /// Lists what is in the backend, a page at a time. Declared with
+    /// [`Call::ListKeys`](crate::Call::ListKeys) and
+    /// [`Capabilities::listing`].
+    ///
+    /// `after` is the [`KeyPage::next`] of the page before, or `None` to
+    /// start. A page has at most `limit` keys, and `limit` is at least 1.
+    fn list_keys(
+        &self,
+        ctx: &Context<'_>,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<KeyPage, BackendError> {
+        let _ = (ctx, after, limit);
+        not_supported("list_keys")
+    }
+
+    /// Finds the key that has this label. Declared with
+    /// [`Call::FindKey`](crate::Call::FindKey), by a backend with labels.
+    ///
+    /// The server uses it after a creation whose outcome it does not know:
+    /// if the key is there, it destroys it. `None`: the backend has no key
+    /// with this label.
+    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Option<Found>, BackendError> {
+        let _ = (ctx, id);
+        not_supported("find_key")
+    }
+
+    /// Gives the newer reference of a key, if there is one. Declared with
+    /// [`Call::RefreshRef`](crate::Call::RefreshRef).
+    ///
+    /// `None`: the reference is the current one. With an answer, the server
+    /// replaces the reference in its catalogue; the old one stays good.
+    fn refresh_ref(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Option<KeyRef>, BackendError> {
+        let _ = (ctx, id, key);
+        not_supported("refresh_ref")
+    }
+}

@@ -1,3 +1,1055 @@
-//! A backend in memory that exercises the whole contract, for tests.
+//! A backend in memory that exercises the whole plugin contract, for tests.
 //!
-//! Empty for now: it arrives with the contract.
+//! [`FakePlugin`] is a plugin of KMIPKit-Server whose backend does
+//! everything the contract (`kmipkit-plugin`, version 0.1, a draft) lets a
+//! backend do: it has states of its own, labels and a listing, it applies
+//! the usage mask of a key, it changes the format of its references, and it
+//! encrypts long data in pieces. It passes the checker
+//! (`kmipkit-plugin-check`), and it is the double the tests of the server
+//! use in place of a real backend.
+//!
+//! **It protects nothing.** Its keys live in the memory of the process and
+//! are gone when the plugin is dropped. Its cipher is not a cipher: it
+//! answers to the name of AES-GCM and is a few lines of arithmetic. Its
+//! random numbers are not for cryptography. Never put a real key in it.
+//!
+//! The keys belong to the [`FakePlugin`], not to the backend it opens: a
+//! backend opened again finds the keys of the one before, as a real backend
+//! does after a restart.
+//!
+//! ```
+//! use std::time::{Duration, Instant};
+//!
+//! use kmipkit_plugin::kmipkit::spec::{CryptographicAlgorithm, CryptographicUsageMask};
+//! use kmipkit_plugin::{
+//!     Config, Context, CreateKey, ErrorKind, KeyClass, KeySpec, ObjectId, Plugin, RequestId,
+//! };
+//! use kmipkit_plugin_fake::FakePlugin;
+//!
+//! let plugin = FakePlugin::new();
+//! let backend = plugin.open(&Config::new("{}"))?;
+//! let ctx = Context::new(RequestId([0; 16]), Instant::now() + Duration::from_secs(10));
+//!
+//! let id = ObjectId("a key".to_owned());
+//! let aes = KeySpec::new(KeyClass::Symmetric, Some(CryptographicAlgorithm::Aes.into()), 256);
+//! let request = CreateKey::new(id.clone(), aes, CryptographicUsageMask::ENCRYPT, false);
+//! let created = backend.create_key(&ctx, &request)?;
+//!
+//! // It has labels: a repeat creates nothing.
+//! let repeat = backend.create_key(&ctx, &request).unwrap_err();
+//! assert_eq!(repeat.kind, ErrorKind::AlreadyExists);
+//!
+//! // Another backend of the same plugin finds the key.
+//! drop(backend);
+//! let again = plugin.open(&Config::new("{}"))?;
+//! assert_eq!(again.describe_key(&ctx, &id, &created.key)?, created.facts);
+//! # Ok::<(), kmipkit_plugin::BackendError>(())
+//! ```
+
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kmipkit_plugin::kmipkit::Secret;
+use kmipkit_plugin::kmipkit::protocol::Enumerated;
+use kmipkit_plugin::kmipkit::protocol::attributes::Attribute;
+use kmipkit_plugin::kmipkit::spec::{
+    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, Mask, ProtectionStorageMask,
+    RevocationReasonCode, State, Tag,
+};
+use kmipkit_plugin::{
+    AttributeChange, Backend, BackendError, Call, Capabilities, Config, Context, CreateKey,
+    Created, Crypt, Crypted, Cursor, Destroyed, Direction, ErrorKind, Found, Health, ImportKey,
+    KeyClass, KeyFacts, KeyPage, KeyRef, KeySpec, Listing, Material, MaterialForm, ObjectId,
+    Plugin, PluginInfo, StateChange, Step, Storage, StreamRef, Support, checked,
+};
+
+/// The IV of the pretend AES-GCM, in bytes.
+const IV_BYTES: usize = 12;
+/// Long data that nobody finishes is forgotten after this long.
+const STREAM_LIFE: Duration = Duration::from_secs(60);
+
+/// A way of being wrong on purpose, to prove that a test notices.
+///
+/// Each one breaks one rule of the contract, the one a check of
+/// `kmipkit-plugin-check` looks at; the number of that check is in
+/// parentheses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Fault {
+    /// `random` gives one byte less than asked (1).
+    ShortRandom,
+    /// `describe_key` states another size than the creation did (2).
+    FactsDiffer,
+    /// The keys are lost when the backend is closed (3).
+    ForgetsOnClose,
+    /// A repeated creation creates a second key (4).
+    DuplicatesOnRepeat,
+    /// Destroying a key that is gone is an error (5).
+    SecondDestroyFails,
+    /// Decrypting gives something else than what was encrypted (6).
+    DecryptsWrong,
+    /// `open` gives the backend without `checked` around it, so nothing
+    /// refuses a feature the backend does not understand (7).
+    Unwrapped,
+    /// A call that arrives after its deadline is done all the same (8).
+    IgnoresDeadline,
+    /// Any change of state is accepted, whatever the state (9).
+    AnyStateChange,
+    /// `list_keys` says its first page is the last (10).
+    ListStopsEarly,
+    /// `describe_key` takes one caller at a time and refuses the others
+    /// (11).
+    OneCallAtATime,
+}
+
+/// The fake plugin. It holds the keys; the backends it opens share them.
+pub struct FakePlugin {
+    store: Arc<Mutex<Store>>,
+    capabilities: Capabilities,
+    fault: Option<Fault>,
+}
+
+impl FakePlugin {
+    /// A correct fake that declares everything
+    /// ([`full_capabilities`](FakePlugin::full_capabilities)), with no key.
+    pub fn new() -> FakePlugin {
+        FakePlugin {
+            store: Arc::default(),
+            capabilities: FakePlugin::full_capabilities(),
+            fault: None,
+        }
+    }
+
+    /// The same fake, wrong in one way.
+    pub fn with_fault(mut self, fault: Fault) -> FakePlugin {
+        self.fault = Some(fault);
+        self
+    }
+
+    /// The same fake, declaring these capabilities instead: a backend that
+    /// can do less. What is not declared is refused, and the fake stops
+    /// doing what goes with it: without `labels` a repeat creates another
+    /// key, and without an attribute in `keeps` it is not among the facts
+    /// of a key.
+    pub fn with_capabilities(mut self, capabilities: Capabilities) -> FakePlugin {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// What the fake declares unless told otherwise: every optional call,
+    /// labels, a full listing, and the state and the usage mask kept by the
+    /// backend. Keys: AES of 128, 192 and 256 bits, secret data and opaque
+    /// objects.
+    pub fn full_capabilities() -> Capabilities {
+        let aes = Some(CryptographicAlgorithm::Aes.into());
+        let sizes = [128, 192, 256];
+        let mut capabilities = Capabilities::new(
+            Storage::Resident,
+            ProtectionStorageMask::SOFTWARE,
+            8,
+            1 << 20,
+        );
+        capabilities.labels = true;
+        capabilities.listing = Listing::Full;
+        capabilities.keeps = vec![Tag::State, Tag::CryptographicUsageMask];
+        for call in [Call::CreateKey, Call::ImportKey] {
+            capabilities.supports.extend([
+                Support::keys(call, KeyClass::Symmetric, aes, &sizes),
+                Support::keys(call, KeyClass::SecretData, None, &[]),
+                Support::keys(call, KeyClass::Opaque, None, &[]),
+            ]);
+        }
+        capabilities.supports.extend([
+            Support::new(Call::ExportKey),
+            Support::keys(Call::Crypt, KeyClass::Symmetric, aes, &sizes),
+            Support::new(Call::Random),
+            Support::new(Call::ListKeys),
+            Support::new(Call::FindKey),
+            Support::new(Call::RefreshRef),
+        ]);
+        capabilities
+    }
+}
+
+impl Default for FakePlugin {
+    fn default() -> FakePlugin {
+        FakePlugin::new()
+    }
+}
+
+impl Plugin for FakePlugin {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new("fake", "KMIPKit", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Opens a backend on the keys of the plugin. The settings are not
+    /// read. A server that speaks another version of the contract is
+    /// refused.
+    fn open(&self, config: &Config) -> Result<Box<dyn Backend>, BackendError> {
+        if !self.info().contract.contains(&config.core) {
+            return Err(error(
+                ErrorKind::NotSupported,
+                format!("the fake does not speak contract {}", config.core),
+            ));
+        }
+        let backend = Box::new(FakeBackend {
+            store: Arc::clone(&self.store),
+            capabilities: self.capabilities.clone(),
+            fault: self.fault,
+            busy: Mutex::new(()),
+        });
+        Ok(match self.fault {
+            Some(Fault::Unwrapped) => backend,
+            _ => checked(backend),
+        })
+    }
+}
+
+fn error(kind: ErrorKind, detail: impl Into<String>) -> BackendError {
+    BackendError::new(kind, detail)
+}
+
+fn not_found() -> BackendError {
+    error(
+        ErrorKind::KeyNotFound,
+        "the fake has no key for this reference",
+    )
+}
+
+// --- What the fake stores -----------------------------------------------------
+
+#[derive(Default)]
+struct Store {
+    /// The number of the last key made. Numbers are not used again.
+    last_key: u64,
+    keys: BTreeMap<u64, Key>,
+    last_stream: u64,
+    streams: HashMap<u64, Stream>,
+}
+
+struct Key {
+    /// The label.
+    id: ObjectId,
+    spec: KeySpec,
+    usage: CryptographicUsageMask,
+    extractable: bool,
+    state: State,
+    material: Secret<Vec<u8>>,
+}
+
+/// Long data half way.
+struct Stream {
+    key: u64,
+    direction: Direction,
+    pad: Pad,
+    started: Instant,
+}
+
+/// A reference: the version of its format, then the number of the key.
+/// Format 1 writes the number with the high byte first, format 2 with the
+/// low byte first. New keys get format 1; `refresh_ref` gives format 2;
+/// both are good for ever.
+fn reference(format: u8, number: u64) -> KeyRef {
+    let number = match format {
+        1 => number.to_be_bytes(),
+        _ => number.to_le_bytes(),
+    };
+    let mut bytes = vec![format];
+    bytes.extend_from_slice(&number);
+    KeyRef(bytes)
+}
+
+fn number_of(key: &KeyRef) -> Result<u64, BackendError> {
+    let (format, number) = key.0.split_first().ok_or_else(not_found)?;
+    let number = <[u8; 8]>::try_from(number).map_err(|_| not_found())?;
+    match format {
+        1 => Ok(u64::from_be_bytes(number)),
+        2 => Ok(u64::from_le_bytes(number)),
+        _ => Err(not_found()),
+    }
+}
+
+/// The key behind a reference, if it is the key of this object.
+fn key_of<'a>(
+    store: &'a mut Store,
+    id: &ObjectId,
+    key: &KeyRef,
+) -> Result<(u64, &'a mut Key), BackendError> {
+    let number = number_of(key)?;
+    let found = store.keys.get_mut(&number).ok_or_else(not_found)?;
+    if found.id != *id {
+        return Err(error(
+            ErrorKind::Denied,
+            "the reference belongs to another object",
+        ));
+    }
+    Ok((number, found))
+}
+
+/// What the fake can keep.
+fn supported(spec: &KeySpec) -> Result<(), BackendError> {
+    let aes = Some(Enumerated::Known(CryptographicAlgorithm::Aes));
+    let supported = match spec.class {
+        KeyClass::Symmetric => spec.algorithm == aes && [128, 192, 256].contains(&spec.length_bits),
+        KeyClass::SecretData | KeyClass::Opaque => {
+            spec.algorithm.is_none()
+                && spec.length_bits.is_multiple_of(8)
+                && (8..=8192).contains(&spec.length_bits)
+        }
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(error(
+            ErrorKind::UnsupportedParameters,
+            format!("the fake has no keys like {spec:?}"),
+        ))
+    }
+}
+
+/// Bytes nobody can guess easily. Not for cryptography: they come from the
+/// seeds the standard library gives its hash maps.
+fn random_bytes(count: usize) -> Secret<Vec<u8>> {
+    // Reserved at once: a buffer that grows leaves copies behind.
+    let mut bytes = Vec::with_capacity(count);
+    while bytes.len() < count {
+        let word = RandomState::new().build_hasher().finish().to_le_bytes();
+        let wanted = word.len().min(count - bytes.len());
+        bytes.extend_from_slice(&word[..wanted]);
+    }
+    Secret::new(bytes)
+}
+
+// --- The cipher that is not one -----------------------------------------------
+
+/// FNV-1a, a hash for tables. Here it makes a pad out of a key.
+fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+/// What stands in for AES-GCM: the data XOR a pad made from the key and the
+/// IV, and a 16-byte tag over the additional data and the ciphertext. It
+/// has the shape of the real thing (an IV, a tag that fails when a byte
+/// changes, pieces) and none of its strength.
+struct Pad {
+    seed: u64,
+    position: u64,
+    tag: u64,
+}
+
+impl Pad {
+    fn new(key: &[u8], iv: &[u8], aad: &[u8]) -> Pad {
+        let seed = fnv(fnv(0xCBF2_9CE4_8422_2325, key), iv);
+        Pad {
+            seed,
+            position: 0,
+            tag: fnv(seed, aad),
+        }
+    }
+
+    /// The next piece of data, encrypted or decrypted.
+    fn apply(&mut self, direction: Direction, data: &[u8]) -> Vec<u8> {
+        let mut output = Vec::with_capacity(data.len());
+        for &input in data {
+            let block = fnv(self.seed, &(self.position / 8).to_le_bytes());
+            let pad = block.to_le_bytes()[(self.position % 8) as usize];
+            self.position += 1;
+            let ciphertext = match direction {
+                Direction::Encrypt => input ^ pad,
+                Direction::Decrypt => input,
+            };
+            self.tag = fnv(self.tag, &[ciphertext]);
+            output.push(input ^ pad);
+        }
+        output
+    }
+
+    fn tag(&self) -> Vec<u8> {
+        let mut tag = self.tag.to_le_bytes().to_vec();
+        tag.extend_from_slice(&fnv(self.tag, b"tag").to_le_bytes());
+        tag
+    }
+}
+
+// --- The backend --------------------------------------------------------------
+
+struct FakeBackend {
+    store: Arc<Mutex<Store>>,
+    capabilities: Capabilities,
+    fault: Option<Fault>,
+    /// Held by the one caller `Fault::OneCallAtATime` lets in.
+    busy: Mutex<()>,
+}
+
+impl FakeBackend {
+    fn has(&self, fault: Fault) -> bool {
+        self.fault == Some(fault)
+    }
+
+    /// A panic in a test must not take the keys with it.
+    fn store(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every call starts here: after its deadline, a call does nothing.
+    fn enter(&self, ctx: &Context<'_>) -> Result<(), BackendError> {
+        if ctx.remaining().is_zero() && !self.has(Fault::IgnoresDeadline) {
+            return Err(error(ErrorKind::Unavailable, "the deadline had passed"));
+        }
+        Ok(())
+    }
+
+    fn facts(&self, number: u64, key: &Key) -> KeyFacts {
+        let mut facts = KeyFacts::new(key.spec.clone(), key.extractable);
+        facts.backend_id = Some(format!("fake-{number}"));
+        if self.capabilities.keeps.contains(&Tag::State) {
+            facts.kept.push(Attribute::State(key.state.into()));
+        }
+        if self
+            .capabilities
+            .keeps
+            .contains(&Tag::CryptographicUsageMask)
+        {
+            facts
+                .kept
+                .push(Attribute::CryptographicUsageMask(key.usage));
+        }
+        facts
+    }
+
+    fn found(&self, number: u64, key: &Key) -> Found {
+        let label = self.capabilities.labels.then(|| key.id.clone());
+        Found::new(reference(1, number), label, self.facts(number, key))
+    }
+
+    /// What `create_key` and `import_key` share.
+    fn keep(
+        &self,
+        id: &ObjectId,
+        spec: &KeySpec,
+        usage: CryptographicUsageMask,
+        extractable: bool,
+        material: Secret<Vec<u8>>,
+    ) -> Result<Created, BackendError> {
+        let mut store = self.store();
+        let repeat = self.capabilities.labels && store.keys.values().any(|key| key.id == *id);
+        if repeat && !self.has(Fault::DuplicatesOnRepeat) {
+            return Err(error(
+                ErrorKind::AlreadyExists,
+                format!("the fake already has a key with the label {:?}", id.0),
+            ));
+        }
+        store.last_key += 1;
+        let number = store.last_key;
+        let key = Key {
+            id: id.clone(),
+            spec: spec.clone(),
+            usage,
+            extractable,
+            state: State::PreActive,
+            material,
+        };
+        let created = Created::new(reference(1, number), self.facts(number, &key));
+        store.keys.insert(number, key);
+        Ok(created)
+    }
+}
+
+impl Drop for FakeBackend {
+    fn drop(&mut self) {
+        if self.has(Fault::ForgetsOnClose) {
+            self.store().keys.clear();
+        }
+    }
+}
+
+impl Backend for FakeBackend {
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+
+    fn health(&self, _deadline: Instant) -> Health {
+        Health::Ok
+    }
+
+    fn describe_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<KeyFacts, BackendError> {
+        self.enter(ctx)?;
+        let _busy = if self.has(Fault::OneCallAtATime) {
+            let busy = self
+                .busy
+                .try_lock()
+                .map_err(|_| error(ErrorKind::Unavailable, "the fake is busy"))?;
+            // Long enough for the callers that arrived together to collide.
+            thread::sleep(Duration::from_millis(50));
+            Some(busy)
+        } else {
+            None
+        };
+        let mut store = self.store();
+        let (number, found) = key_of(&mut store, id, key)?;
+        let mut facts = self.facts(number, found);
+        if self.has(Fault::FactsDiffer) {
+            facts.spec.length_bits += 8;
+        }
+        Ok(facts)
+    }
+
+    fn destroy_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Destroyed, BackendError> {
+        self.enter(ctx)?;
+        let mut store = self.store();
+        let number = number_of(key)?;
+        if !store.keys.contains_key(&number) {
+            return if self.has(Fault::SecondDestroyFails) {
+                Err(not_found())
+            } else {
+                Ok(Destroyed::Now)
+            };
+        }
+        let (number, found) = key_of(&mut store, id, key)?;
+        if found.state == State::Active {
+            return Err(error(
+                ErrorKind::WrongState,
+                "an active key is not destroyed",
+            ));
+        }
+        store.keys.remove(&number);
+        store.streams.retain(|_, stream| stream.key != number);
+        Ok(Destroyed::Now)
+    }
+
+    fn create_key(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        self.enter(ctx)?;
+        supported(&req.spec)?;
+        let material = random_bytes(req.spec.length_bits as usize / 8);
+        self.keep(&req.id, &req.spec, req.usage, req.extractable, material)
+    }
+
+    fn import_key(&self, ctx: &Context<'_>, req: &ImportKey) -> Result<Created, BackendError> {
+        self.enter(ctx)?;
+        supported(&req.spec)?;
+        if !matches!(req.material.form, MaterialForm::Clear) {
+            return Err(error(
+                ErrorKind::UnsupportedParameters,
+                "the fake takes material in the clear",
+            ));
+        }
+        let bits = req.material.bytes.len() * 8;
+        if req.material.class != req.spec.class || bits != req.spec.length_bits as usize {
+            return Err(error(
+                ErrorKind::BadParameters,
+                "the material is not what the request says",
+            ));
+        }
+        let material = req.material.bytes.clone();
+        self.keep(&req.id, &req.spec, req.usage, req.extractable, material)
+    }
+
+    fn export_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Material, BackendError> {
+        self.enter(ctx)?;
+        let mut store = self.store();
+        let (_, found) = key_of(&mut store, id, key)?;
+        if !found.extractable {
+            return Err(error(ErrorKind::NotExtractable, "the key was made to stay"));
+        }
+        Ok(Material::clear(found.spec.class, found.material.clone()))
+    }
+
+    fn set_state(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        change: &StateChange,
+    ) -> Result<(), BackendError> {
+        self.enter(ctx)?;
+        let mut store = self.store();
+        let (_, found) = key_of(&mut store, id, key)?;
+        let compromise = |reason: &Enumerated<RevocationReasonCode>| {
+            *reason == Enumerated::Known(RevocationReasonCode::KeyCompromise)
+                || *reason == Enumerated::Known(RevocationReasonCode::CaCompromise)
+        };
+        let target = match change {
+            StateChange::Activate => State::Active,
+            StateChange::Deactivate => State::Deactivated,
+            StateChange::Revoke { reason, .. } if compromise(reason) => State::Compromised,
+            StateChange::Revoke { .. } => State::Deactivated,
+            _ => {
+                return Err(error(
+                    ErrorKind::NotSupported,
+                    "the fake does not know this change",
+                ));
+            }
+        };
+        // The steps of KMIP: a key is activated once, deactivated while
+        // active, and compromised at any time before it is destroyed.
+        let allowed = matches!(
+            (found.state, target),
+            (State::PreActive, State::Active)
+                | (State::Active, State::Deactivated)
+                | (
+                    State::PreActive | State::Active | State::Deactivated,
+                    State::Compromised
+                )
+        );
+        if !allowed && !self.has(Fault::AnyStateChange) {
+            return Err(error(
+                ErrorKind::WrongState,
+                format!("a key that is {:?} does not become {target:?}", found.state),
+            ));
+        }
+        found.state = target;
+        Ok(())
+    }
+
+    fn set_attributes(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        change: &AttributeChange,
+    ) -> Result<(), BackendError> {
+        self.enter(ctx)?;
+        let mut store = self.store();
+        let (_, found) = key_of(&mut store, id, key)?;
+        if !change.delete.is_empty() {
+            return Err(error(
+                ErrorKind::Denied,
+                "a key of the fake always has a usage mask",
+            ));
+        }
+        let mut usage = found.usage;
+        for attribute in &change.set {
+            match attribute {
+                Attribute::CryptographicUsageMask(mask) => usage = *mask,
+                other => {
+                    return Err(error(
+                        ErrorKind::NotSupported,
+                        format!("the fake does not keep {:?}", other.tag()),
+                    ));
+                }
+            }
+        }
+        found.usage = usage;
+        Ok(())
+    }
+
+    fn crypt(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Crypt<'_>,
+    ) -> Result<Crypted, BackendError> {
+        self.enter(ctx)?;
+        let mut store = self.store();
+        let (number, found) = key_of(&mut store, id, key)?;
+
+        let needed = match req.direction {
+            Direction::Encrypt => CryptographicUsageMask::ENCRYPT,
+            Direction::Decrypt => CryptographicUsageMask::DECRYPT,
+        };
+        if !found.usage.contains(needed) {
+            return Err(error(
+                ErrorKind::Denied,
+                "the usage mask of the key does not allow it",
+            ));
+        }
+        let aes = Enumerated::Known(CryptographicAlgorithm::Aes);
+        let parameters = req.parameters;
+        if found.spec.class != KeyClass::Symmetric
+            || parameters
+                .cryptographic_algorithm
+                .is_some_and(|algorithm| algorithm != aes)
+            || parameters.block_cipher_mode != Some(Enumerated::Known(BlockCipherMode::Gcm))
+            || parameters.tag_length.is_some_and(|length| length != 16)
+        {
+            return Err(error(
+                ErrorKind::UnsupportedParameters,
+                "the fake does AES in GCM mode with a tag of 16 bytes, and nothing else",
+            ));
+        }
+
+        // The IV the fake chose, to give back; and the pad to go on with.
+        let mut chosen = None;
+        let mut pad = match &req.step {
+            Step::Whole | Step::Begin => {
+                let iv = match (req.iv, req.direction) {
+                    (Some(iv), _) if iv.len() == IV_BYTES => iv,
+                    (None, Direction::Encrypt) => &**chosen.insert(random_bytes(IV_BYTES).to_vec()),
+                    _ => {
+                        return Err(error(
+                            ErrorKind::BadParameters,
+                            format!("the IV has {IV_BYTES} bytes"),
+                        ));
+                    }
+                };
+                Pad::new(&found.material, iv, req.aad.unwrap_or_default())
+            }
+            Step::Continue(stream) | Step::Finish(stream) => {
+                let stream = <[u8; 8]>::try_from(stream.0.as_slice())
+                    .ok()
+                    .and_then(|stream| store.streams.remove(&u64::from_be_bytes(stream)))
+                    .filter(|stream| stream.key == number && stream.direction == req.direction)
+                    .filter(|stream| stream.started.elapsed() < STREAM_LIFE);
+                match stream {
+                    Some(stream) => stream.pad,
+                    None => {
+                        return Err(error(
+                            ErrorKind::BadParameters,
+                            "the fake has no long data with this reference",
+                        ));
+                    }
+                }
+            }
+        };
+
+        let mut data = pad.apply(req.direction, req.data);
+        if self.has(Fault::DecryptsWrong) && req.direction == Direction::Decrypt {
+            data.iter_mut().for_each(|byte| *byte = !*byte);
+        }
+        // A secret from here on: erased if the tag does not verify.
+        let mut crypted = Crypted::new(data);
+        crypted.iv = chosen;
+
+        match &req.step {
+            Step::Begin | Step::Continue(_) => {
+                store
+                    .streams
+                    .retain(|_, stream| stream.started.elapsed() < STREAM_LIFE);
+                store.last_stream += 1;
+                let stream = store.last_stream;
+                store.streams.insert(
+                    stream,
+                    Stream {
+                        key: number,
+                        direction: req.direction,
+                        pad,
+                        started: Instant::now(),
+                    },
+                );
+                crypted.stream = Some(StreamRef(stream.to_be_bytes().to_vec()));
+            }
+            Step::Whole | Step::Finish(_) => match req.direction {
+                Direction::Encrypt => crypted.tag = Some(pad.tag()),
+                Direction::Decrypt => {
+                    if req.tag != Some(pad.tag().as_slice()) {
+                        return Err(error(ErrorKind::CryptoFailure, "the tag does not verify"));
+                    }
+                }
+            },
+        }
+        Ok(crypted)
+    }
+
+    fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
+        self.enter(ctx)?;
+        let short = usize::from(self.has(Fault::ShortRandom));
+        Ok(random_bytes((bytes as usize).saturating_sub(short)))
+    }
+
+    fn list_keys(
+        &self,
+        ctx: &Context<'_>,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<KeyPage, BackendError> {
+        self.enter(ctx)?;
+        // The cursor is the number of the last key of the page before.
+        let first = match after {
+            None => 0,
+            Some(cursor) => <[u8; 8]>::try_from(cursor.0.as_slice())
+                .map(|number| u64::from_be_bytes(number).saturating_add(1))
+                .map_err(|_| error(ErrorKind::BadParameters, "not a cursor of the fake"))?,
+        };
+        if limit == 0 {
+            return Err(error(
+                ErrorKind::BadParameters,
+                "a page has at least one key",
+            ));
+        }
+        let store = self.store();
+        let mut rest = store.keys.range(first..);
+        let page: Vec<(u64, &Key)> = rest
+            .by_ref()
+            .take(limit as usize)
+            .map(|(number, key)| (*number, key))
+            .collect();
+        let more = rest.next().is_some() && !self.has(Fault::ListStopsEarly);
+        let next = page
+            .last()
+            .filter(|_| more)
+            .map(|(number, _)| Cursor(number.to_be_bytes().to_vec()));
+        let keys = page
+            .into_iter()
+            .map(|(number, key)| self.found(number, key))
+            .collect();
+        Ok(KeyPage::new(keys, next))
+    }
+
+    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Option<Found>, BackendError> {
+        self.enter(ctx)?;
+        let store = self.store();
+        let found = store.keys.iter().find(|(_, key)| key.id == *id);
+        Ok(found.map(|(number, key)| self.found(*number, key)))
+    }
+
+    fn refresh_ref(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Option<KeyRef>, BackendError> {
+        self.enter(ctx)?;
+        let mut store = self.store();
+        let (number, _) = key_of(&mut store, id, key)?;
+        Ok((key.0.first() == Some(&1)).then(|| reference(2, number)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kmipkit_plugin::RequestId;
+    use kmipkit_plugin::kmipkit::protocol::attributes::CryptographicParameters;
+
+    use super::*;
+
+    struct Fixture {
+        backend: Box<dyn Backend>,
+        ids: u32,
+    }
+
+    fn ctx() -> Context<'static> {
+        Context::new(RequestId([1; 16]), Instant::now() + Duration::from_secs(10))
+    }
+
+    fn gcm() -> CryptographicParameters {
+        CryptographicParameters::new().block_cipher_mode(BlockCipherMode::Gcm)
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            Fixture {
+                backend: FakePlugin::new().open(&Config::new("{}")).unwrap(),
+                ids: 0,
+            }
+        }
+
+        /// An AES key that encrypts and decrypts.
+        fn key(&mut self) -> (ObjectId, KeyRef) {
+            self.ids += 1;
+            let id = ObjectId(format!("key {}", self.ids));
+            let aes = Some(CryptographicAlgorithm::Aes.into());
+            let usage = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
+            let spec = KeySpec::new(KeyClass::Symmetric, aes, 256);
+            let request = CreateKey::new(id.clone(), spec, usage, true);
+            let created = self.backend.create_key(&ctx(), &request).unwrap();
+            (id, created.key)
+        }
+
+        fn crypt(
+            &self,
+            (id, key): &(ObjectId, KeyRef),
+            request: &Crypt<'_>,
+        ) -> Result<Crypted, BackendError> {
+            self.backend.crypt(&ctx(), id, key, request)
+        }
+    }
+
+    #[test]
+    fn a_reference_is_of_no_use_with_another_object() {
+        let mut fake = Fixture::new();
+        let (first, second) = (fake.key(), fake.key());
+        let error = fake
+            .backend
+            .describe_key(&ctx(), &first.0, &second.1)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Denied);
+        let error = fake
+            .backend
+            .destroy_key(&ctx(), &first.0, &second.1)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Denied);
+        assert!(
+            fake.backend
+                .describe_key(&ctx(), &second.0, &second.1)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn both_formats_of_a_reference_stay_good() {
+        let mut fake = Fixture::new();
+        let (id, old) = fake.key();
+        let new = fake
+            .backend
+            .refresh_ref(&ctx(), &id, &old)
+            .unwrap()
+            .unwrap();
+        assert_ne!(new, old);
+        assert_eq!(fake.backend.refresh_ref(&ctx(), &id, &new).unwrap(), None);
+        let facts = fake.backend.describe_key(&ctx(), &id, &old).unwrap();
+        assert_eq!(fake.backend.describe_key(&ctx(), &id, &new).unwrap(), facts);
+        // And something that is not a reference of the fake is no key.
+        for bytes in [vec![], vec![1], vec![3, 0, 0, 0, 0, 0, 0, 0, 1]] {
+            let error = fake
+                .backend
+                .describe_key(&ctx(), &id, &KeyRef(bytes))
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::KeyNotFound);
+        }
+    }
+
+    #[test]
+    fn long_data_in_pieces_is_the_same_as_whole() {
+        let mut fake = Fixture::new();
+        let key = fake.key();
+        let parameters = gcm();
+        let plaintext: Vec<u8> = (0..50).collect();
+        let iv = [9; IV_BYTES];
+
+        let mut whole = Crypt::new(Direction::Encrypt, &parameters, &plaintext);
+        whole.iv = Some(&iv);
+        whole.aad = Some(b"header");
+        let whole = fake.crypt(&key, &whole).unwrap();
+        assert_eq!(whole.iv, None, "the IV was given, not chosen");
+
+        // Decrypted in three pieces.
+        let mut piece = Crypt::new(Direction::Decrypt, &parameters, &whole.data[..7]);
+        piece.step = Step::Begin;
+        piece.iv = Some(&iv);
+        piece.aad = Some(b"header");
+        let first = fake.crypt(&key, &piece).unwrap();
+        let mut piece = Crypt::new(Direction::Decrypt, &parameters, &whole.data[7..30]);
+        piece.step = Step::Continue(first.stream.clone().unwrap());
+        let second = fake.crypt(&key, &piece).unwrap();
+        let mut piece = Crypt::new(Direction::Decrypt, &parameters, &whole.data[30..]);
+        piece.step = Step::Finish(second.stream.clone().unwrap());
+        piece.tag = whole.tag.as_deref();
+        let third = fake.crypt(&key, &piece).unwrap();
+        assert_eq!(third.stream, None);
+        let pieces = [&first.data[..], &second.data[..], &third.data[..]].concat();
+        assert_eq!(pieces, plaintext);
+
+        // Finished long data is forgotten.
+        let mut piece = Crypt::new(Direction::Decrypt, &parameters, b"");
+        piece.step = Step::Finish(second.stream.unwrap());
+        assert_eq!(
+            fake.crypt(&key, &piece).unwrap_err().kind,
+            ErrorKind::BadParameters
+        );
+    }
+
+    #[test]
+    fn a_changed_byte_fails_the_tag() {
+        let mut fake = Fixture::new();
+        let key = fake.key();
+        let parameters = gcm();
+        let encrypted = fake
+            .crypt(
+                &key,
+                &Crypt::new(Direction::Encrypt, &parameters, b"some data"),
+            )
+            .unwrap();
+        let iv = encrypted.iv.clone().expect("the fake chose the IV");
+        let mut changed = encrypted.data.to_vec();
+        changed[0] ^= 1;
+        for (data, aad) in [(&changed[..], None), (&encrypted.data[..], Some(&b"x"[..]))] {
+            let mut request = Crypt::new(Direction::Decrypt, &parameters, data);
+            request.iv = Some(&iv);
+            request.aad = aad;
+            request.tag = encrypted.tag.as_deref();
+            assert_eq!(
+                fake.crypt(&key, &request).unwrap_err().kind,
+                ErrorKind::CryptoFailure
+            );
+        }
+    }
+
+    #[test]
+    fn the_usage_mask_is_applied() {
+        let mut fake = Fixture::new();
+        let key = fake.key();
+        let only_decrypt = AttributeChange::new(
+            vec![Attribute::CryptographicUsageMask(
+                CryptographicUsageMask::DECRYPT,
+            )],
+            Vec::new(),
+        );
+        fake.backend
+            .set_attributes(&ctx(), &key.0, &key.1, &only_decrypt)
+            .unwrap();
+        let parameters = gcm();
+        let error = fake
+            .crypt(&key, &Crypt::new(Direction::Encrypt, &parameters, b"data"))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Denied);
+    }
+
+    #[test]
+    fn the_states_follow_kmip() {
+        let mut fake = Fixture::new();
+        let key = fake.key();
+        let step = |change: StateChange| {
+            fake.backend
+                .set_state(&ctx(), &key.0, &key.1, &change)
+                .err()
+                .map(|error| error.kind)
+        };
+        let revoke = |reason: RevocationReasonCode| StateChange::Revoke {
+            reason: reason.into(),
+            compromised_at: None,
+            message: None,
+        };
+        let wrong = Some(ErrorKind::WrongState);
+
+        assert_eq!(step(StateChange::Deactivate), wrong);
+        assert_eq!(step(revoke(RevocationReasonCode::Superseded)), wrong);
+        assert_eq!(step(StateChange::Activate), None);
+        assert_eq!(step(StateChange::Activate), wrong);
+        // An active key is not destroyed.
+        let error = fake
+            .backend
+            .destroy_key(&ctx(), &key.0, &key.1)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::WrongState);
+        assert_eq!(step(revoke(RevocationReasonCode::Superseded)), None);
+        assert_eq!(step(StateChange::Deactivate), wrong);
+        assert_eq!(step(revoke(RevocationReasonCode::KeyCompromise)), None);
+        assert_eq!(step(revoke(RevocationReasonCode::KeyCompromise)), wrong);
+        assert_eq!(
+            fake.backend.destroy_key(&ctx(), &key.0, &key.1).unwrap(),
+            Destroyed::Now
+        );
+    }
+
+    #[test]
+    fn a_server_of_another_contract_is_refused() {
+        let mut config = Config::new("{}");
+        config.core.minor += 1;
+        let error = FakePlugin::new().open(&config).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::NotSupported);
+    }
+}
