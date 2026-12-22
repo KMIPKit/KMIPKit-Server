@@ -132,21 +132,10 @@ lower-case letters, digits and `_`.
 
 ## Settings
 
-They are the fields of `PostgresConfig`. The configuration file of the
-server arrives with the executable; these will be its part about the
-catalogue.
-
-| Setting | Default | What it is |
-|---|---|---|
-| `host` | none | The name or address of PostgreSQL, or the folder of its Unix socket |
-| `port` | 5432 | Its port |
-| `database` | none | The database |
-| `user` | none | The role the server connects as. It must be able to create the schema, or own it |
-| `password` | none | Its password. It is never written to a log or an error |
-| `schema` | `kmipkit` | The schema of the catalogue, made if it is not there. One catalogue per schema |
-| `ca_file` | none | The authorities that may have signed the certificate of PostgreSQL, in PEM. Added to those of the system. Giving it asks for TLS with a local server too |
-| `connect_timeout` | 10 seconds | How long connecting may take |
-| `idle_connections` | 4 | How many connections stay open when nobody uses them |
+The operator writes them in the block `catalogue` of the configuration
+file: [`configuration.md`](configuration.md) has each with its default.
+In the code they are the fields of `PostgresConfig`. The password is in a
+file of its own, and is never written to a log or an error.
 
 **TLS.** The connection is over TLS 1.2 or later, with the certificate of
 the server and the name in it checked, unless the server is local. Local

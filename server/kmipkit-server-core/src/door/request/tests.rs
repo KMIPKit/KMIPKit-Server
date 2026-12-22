@@ -181,7 +181,6 @@ fn discover_versions_answers_what_both_speak_the_newest_first() {
                     minor: *minor,
                 })
                 .collect(),
-            ..DiscoverVersionsRequest::default()
         };
         let payload = request_payload.encode(version).unwrap();
         let item = RequestBatchItem::new(Operation::DiscoverVersions, payload);
@@ -201,7 +200,7 @@ fn discover_versions_answers_what_both_speak_the_newest_first() {
             discover(version, &[(1, 4), (2, 0), (2, 1)]),
             [(2, 1), (2, 0)]
         );
-        // KMIP 2.1, section 6.1.15: none in common is an empty list.
+        // KMIP 2.1, section 6.1.16: none in common is an empty list.
         assert_eq!(discover(version, &[(1, 4), (1, 2)]), []);
     }
 }
@@ -366,8 +365,8 @@ fn what_is_not_a_request_is_refused_and_never_a_panic() {
 
 #[test]
 fn what_kmip_3_0_dropped_is_refused_in_3_0() {
-    // KMIP 3.0, section 7.x: no *Batch Count*, *Batch Order Option* or
-    // *Unique Batch Item ID*.
+    // KMIP 3.0, sections 8.1.2 and 8.1.3: no *Batch Count*, *Batch Order
+    // Option* or *Unique Batch Item ID*.
     let door = door();
     let good = request(Version::V3_0, vec![item(Operation::DiscoverVersions)]);
     for (field, value) in [
@@ -406,7 +405,8 @@ fn what_kmip_3_0_dropped_is_refused_in_3_0() {
             .is_none()
     );
     // KMIP 2.x has them: the count in the header, and an identifier per
-    // item of a batch, or the request is not valid (section 7.x).
+    // item of a batch, or the request is not valid (KMIP 2.1, sections 9.5
+    // and 9.21).
     for version in [Version::V2_0, Version::V2_1] {
         let mut several = request(
             version,
@@ -565,17 +565,20 @@ fn what_a_header_asks_for_and_the_server_does_not_do_is_refused() {
             criticality_indicator: critical,
             vendor_extension: Vec::new(),
         };
-        let mut extended = request(version, vec![item(Operation::Query)]);
-        extended.batch_items[0].message_extensions = vec![extension(false)];
-        assert_eq!(reasons(&send(&door, &extended)), [None]);
-        extended.batch_items[0].message_extensions = vec![extension(true)];
-        let response = send(&door, &extended);
-        assert_eq!(
-            reasons(&response),
-            [Some(ResultReason::UnknownMessageExtension)]
+        // KMIP 2.1, section 9.13: a critical extension that is not
+        // understood rejects the entire message, wherever it is.
+        let mut extended = request(
+            version,
+            vec![item(Operation::Create), item(Operation::Query)],
         );
+        extended.batch_items[1].message_extensions = vec![extension(false)];
+        assert_eq!(reasons(&send(&door, &extended)), [None, None]);
+        extended.batch_items[1].message_extensions = vec![extension(true)];
+        let unknown = Some(ResultReason::UnknownMessageExtension);
+        assert_eq!(reasons(&send(&door, &extended)), [unknown, unknown]);
     }
-    assert_eq!(stub.made.load(Ordering::Relaxed), 0);
+    // The one batch that was not refused, in each version.
+    assert_eq!(stub.made.load(Ordering::Relaxed), 3);
 }
 
 #[test]

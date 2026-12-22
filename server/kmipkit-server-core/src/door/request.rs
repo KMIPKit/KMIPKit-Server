@@ -133,7 +133,7 @@ impl Responder {
     fn read(&self, request: &[u8]) -> Result<RequestMessage, (Version, Refusal)> {
         let tree = ttlv::decode_with(request, &self.limits).map_err(|e| (OLDEST, unread(&e)))?;
         let request = RequestMessage::decode(&tree).map_err(|error| match error {
-            // KMIP 2.1, section 11.x, *Result Reason*: "The operation
+            // KMIP 2.1, section 11.46, *Result Reason*: "The operation
             // cannot be performed with the provided protocol version".
             Unreadable::UnsupportedVersion { major, minor } => (
                 nearest(major, minor),
@@ -185,7 +185,7 @@ impl Responder {
         }
         // In the order of the request, always. *Batch Order Option* false
         // lets a server choose the order, and this is one (KMIP 2.1,
-        // section 7.x); KMIP 3.0 has no other.
+        // section 9.8); KMIP 3.0 has no other.
         let mut placeholder = None;
         for item in &request.batch_items {
             let mut call = Call {
@@ -203,11 +203,12 @@ impl Responder {
                 Err(refusal) => failure(item, refusal),
             };
             response.batch_items.push(answered.clone());
-            // *Maximum Response Size* (section 7.x): the item that makes
-            // the response larger fails with *Response Too Large*, as the
-            // test cases MSGENC expect, and the batch goes on or stops as
-            // for any failure. If not even the failure fits, it is sent,
-            // being the least there is to say, and the batch ends.
+            // *Maximum Response Size* (KMIP 2.1, section 9.12): the item
+            // that makes the response larger fails with *Response Too
+            // Large*, as the test cases MSGENC expect, and the batch goes
+            // on or stops as for any failure. If not even the failure
+            // fits, it is sent, being the least there is to say, and the
+            // batch ends.
             // shortcut: writes the response once per item when the client
             // gives a size; count each item apart if batches grow large.
             let most = header.maximum_response_size;
@@ -226,8 +227,8 @@ impl Responder {
                 }
             }
             // *Stop* unless told: what follows a failure is not performed,
-            // and has no response (section 7.x, *Batch Error Continuation
-            // Option*).
+            // and has no response (KMIP 2.1, section 9.6: "If not
+            // specified, then Stop is assumed").
             if !answered.is_success() && on_error != Some(BatchErrorContinuationOption::Continue) {
                 break;
             }
@@ -243,15 +244,6 @@ impl Responder {
         if !operation.is_some_and(|operation| self.permissions.may(call.client, operation)) {
             let why = format!("this client may not ask for {}", item.operation);
             return Err(Refusal::new(ResultReason::PermissionDenied, why));
-        }
-        if let Some(critical) = item
-            .message_extensions
-            .iter()
-            .find(|extension| extension.criticality_indicator)
-        {
-            let vendor = &critical.vendor_identification;
-            let why = format!("a critical Message Extension of {vendor:?} is not understood");
-            return Err(Refusal::new(ResultReason::UnknownMessageExtension, why));
         }
         let (fields, version) = (item.payload.as_slice(), call.version);
         let invalid =
@@ -402,6 +394,18 @@ fn unsupported(request: &RequestMessage) -> Option<Refusal> {
     if header.asynchronous_indicator == Some(AsynchronousIndicator::Mandatory.into()) {
         let why = "this server answers no request asynchronously";
         return Some(Refusal::new(ResultReason::FeatureNotSupported, why));
+    }
+    // KMIP 2.1, section 9.13: a receiver that does not understand a
+    // critical extension "SHALL reject the entire message". This server
+    // understands none.
+    let mut extensions = request
+        .batch_items
+        .iter()
+        .flat_map(|item| &item.message_extensions);
+    if let Some(critical) = extensions.find(|extension| extension.criticality_indicator) {
+        let vendor = &critical.vendor_identification;
+        let why = format!("a critical Message Extension of {vendor:?} is not understood");
+        return Some(Refusal::new(ResultReason::UnknownMessageExtension, why));
     }
     None
 }

@@ -211,7 +211,7 @@ escaped: a client cannot write a line of its own in the log.
 | *Batch Error Continuation Option* *Undo* | *Feature Not Supported*, and nothing is performed. *Query* says so: *Batch Undo Capability* is false |
 | *Asynchronous Indicator* *Mandatory* | *Feature Not Supported* |
 | Credentials in the header | *Authentication Not Successful*: a client is its certificate, and a password nobody checks is not accepted |
-| A critical *Message Extension* | *Unknown Message Extension* |
+| A critical *Message Extension* | *Unknown Message Extension*, for every item of the request |
 | A response larger than *Maximum Response Size* | The item that makes it larger fails with *Response Too Large* |
 
 The reasons are in

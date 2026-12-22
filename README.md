@@ -7,14 +7,15 @@ the keys and does the cryptography.
 
 > **Not for production.** Do not put production keys behind it. It is a
 > laboratory server, with no external audit and one maintainer. Today it is
-> not even that: the repository has the contract of the plugins, and no
-> server yet.
+> not even that: it starts, knows its clients and answers *Discover
+> Versions*, *Query*, *Interop* and *Log*, and it holds no keys yet.
 
 Read this first:
 
-- **It will speak KMIP 2.0, 2.1 and 3.0, and never KMIP 1.x.** KMIP 3.0 is
+- **It speaks KMIP 2.0, 2.1 and 3.0, and never KMIP 1.x.** KMIP 3.0 is
   still an OASIS draft, and the server follows the drafts. A client that
-  speaks only KMIP 1.x cannot connect: VMware vSphere, for one, asks for 1.1.
+  speaks only KMIP 1.x is answered an error: VMware vSphere, for one, asks
+  for 1.1.
 - **One server, one plugin.** A server serves one backend (an HSM, another
   key manager, an encrypted file). Two backends are two servers.
 - **Code from outside cannot be merged yet.** Bug reports and ideas are
@@ -72,6 +73,9 @@ A vulnerability is reported in private, never in an issue:
 The decisions behind the design, each with its reasons, are in
 [`docs/decisions/`](docs/decisions/README.md). What changes is in
 [`CHANGELOG.md`](CHANGELOG.md).
+
+How to run the server, and every setting of its configuration file, is in
+[`docs/configuration.md`](docs/configuration.md).
 
 The contract a plugin is written against is the package `kmipkit-plugin`.
 [`docs/contract.md`](docs/contract.md) describes it for a vendor, and its

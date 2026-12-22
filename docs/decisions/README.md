@@ -18,3 +18,6 @@ record supersedes the old one and both stay.
 | [0010](0010-postgresql-18-and-the-postgres-crate.md) | PostgreSQL 18, spoken to with the crate `postgres` | Accepted |
 | [0011](0011-how-the-schema-changes.md) | How the schema of the catalogue changes | Accepted |
 | [0012](0012-serializable-transactions-and-a-version-per-object.md) | Serializable transactions, and a version on each object | Accepted |
+| [0013](0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md) | What the door answers when it cannot do what it is asked | Accepted |
+| [0014](0014-a-client-is-an-enrolled-certificate.md) | A client is an enrolled certificate | Accepted |
+| [0015](0015-the-dependencies-of-the-door.md) | The dependencies of the door | Accepted |
