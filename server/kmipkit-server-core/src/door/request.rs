@@ -283,7 +283,7 @@ impl Responder {
                     unique_batch_item_id: item.unique_batch_item_id.clone(),
                     ..ResponseBatchItem::success(item.operation, payload)
                 },
-                Err(refusal) => failure(item, refusal),
+                Err(refusal) => failure(item, spoken(version, refusal)),
             };
             response.batch_items.push(answered.clone());
             // *Maximum Response Size* (KMIP 2.1, section 9.12): the item
@@ -545,6 +545,23 @@ fn refused(version: Version, correlation: &str, refusal: Refusal) -> ResponseMes
         header: response_header(version, correlation),
         batch_items: vec![failed(None, None, refusal)],
     }
+}
+
+/// A refusal as the version of the request says it.
+///
+/// The state of an object does not allow what is asked: KMIP 2.1 and 3.0
+/// answer *Wrong Key Lifecycle State*, and KMIP 2.0 *Permission Denied*.
+/// The three specifications have both reasons among the errors of the
+/// operation (*Destroy*: section 6.1.15.1) and do not say which. Their
+/// test cases do: every one of the 2.0 profile that meets such a state
+/// expects *Permission Denied* (SKLC-M-2-20, a *Destroy* of an active
+/// key), and none expects the other; those of 2.1 and 3.0, the reverse.
+/// The audit trail has the reason the server found, in any version.
+fn spoken(version: Version, mut refusal: Refusal) -> Refusal {
+    if version == Version::V2_0 && refusal.reason == ResultReason::WrongKeyLifecycleState {
+        refusal.reason = ResultReason::PermissionDenied;
+    }
+    refusal
 }
 
 fn failure(item: &RequestBatchItem, refusal: Refusal) -> ResponseBatchItem {

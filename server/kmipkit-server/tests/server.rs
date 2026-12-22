@@ -113,7 +113,7 @@ impl Folder {
 clients:
   - name: lab
     certificate_sha256: {}
-    operations: [DiscoverVersions, Query, Log, Create, Destroy, GetAttributes]
+    operations: [DiscoverVersions, Query, Log, Create, Destroy, GetAttributes, Activate, Revoke]
 catalogue:
   host: 127.0.0.1
   port: 1
@@ -401,8 +401,8 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, the two of the plugin and the one of the catalogue.
-    assert_eq!(answer.operations.len(), 7);
+    // Its own four, the two of the plugin and the three of the catalogue.
+    assert_eq!(answer.operations.len(), 9);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -516,13 +516,17 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
 /// The OASIS cases the server passes, of the profiles of KMIP 2.0, 2.1 and
 /// 3.0, played by `kmipkit-oasis-player` against the server with the
 /// software plugin: SKFF-M-1 to 4, which create a symmetric key and
-/// destroy it, and SKLC-M-1, which reads its attributes in between.
+/// destroy it; SKLC-M-1, which reads its attributes in between; and
+/// SKLC-M-2, which activates it, fails to destroy it, and revokes it as
+/// compromised before it destroys it.
 ///
 /// The player and the cases are of the repository of KMIPKit, and neither
 /// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
 /// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
 /// of the continuous integration sets both (`CONTRIBUTING.md`).
-const CASES: [&str; 5] = ["SKFF-M-1", "SKFF-M-2", "SKFF-M-3", "SKFF-M-4", "SKLC-M-1"];
+const CASES: [&str; 6] = [
+    "SKFF-M-1", "SKFF-M-2", "SKFF-M-3", "SKFF-M-4", "SKLC-M-1", "SKLC-M-2",
+];
 
 #[test]
 #[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
@@ -569,8 +573,11 @@ fn the_oasis_cases_of_a_symmetric_key_pass() {
     // Each case made one key in each version, and none is left.
     let mut sql = catalogue.client();
     let mut count = |query: &str| -> i64 { sql.query_one(query, &[]).unwrap().get(0) };
+    // The key of SKLC-M-2 is Destroyed Compromised, the others Destroyed.
     let destroyed = "SELECT count(*) FROM objects WHERE state = 5";
-    assert_eq!(count(destroyed), 3 * CASES.len() as i64);
+    assert_eq!(count(destroyed), 3 * (CASES.len() as i64 - 1));
+    let compromised = "SELECT count(*) FROM objects WHERE state = 6";
+    assert_eq!(count(compromised), 3);
     assert_eq!(
         count("SELECT count(*) FROM objects WHERE key_ref IS NOT NULL"),
         0

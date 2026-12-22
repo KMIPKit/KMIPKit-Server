@@ -24,3 +24,4 @@ record supersedes the old one and both stay.
 | [0016](0016-the-reference-and-the-master-key-of-the-software-plugin.md) | The reference and the master key of the software plugin | Accepted |
 | [0017](0017-the-journal-and-the-gate.md) | The journal and the gate | Accepted |
 | [0018](0018-attributes-in-one-form-and-a-state-that-is-counted.md) | Attributes in one form, and a state that is counted | Accepted |
+| [0019](0019-a-change-of-state-and-the-backend.md) | A change of state, and the backend | Accepted |

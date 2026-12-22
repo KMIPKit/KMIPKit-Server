@@ -1,6 +1,8 @@
 //! *Create* of a symmetric key, *Get Attributes* and *Destroy*: what a
 //! client asks, said to the catalogue and to the journal.
 
+use std::time::Instant;
+
 use kmipkit::Version;
 use kmipkit::protocol::attributes::Attribute as Given;
 use kmipkit::protocol::operations::{CreateRequest, DestroyRequest, GetAttributesRequest, Payload};
@@ -16,7 +18,7 @@ use kmipkit_plugin::{CreateKey, Created, KeyClass, KeySpec, ObjectId};
 use super::journal;
 use super::{Core, TENANT, attributes, catalogue_refusal, outcome};
 use crate::door::{Call, seen};
-use crate::store::{Attribute, AuditLine, JournalKind, Object, Stored};
+use crate::store::{Attribute, AuditLine, JournalKind, Object, StoreError, Stored};
 
 pub(super) fn refusal(reason: ResultReason, why: impl Into<String>) -> Refusal {
     Refusal::new(reason, why)
@@ -149,7 +151,7 @@ fn new_id() -> Result<ObjectId, Refusal> {
 }
 
 /// The *Unique Identifier* of a response.
-fn identifier(id: &ObjectId, version: Version) -> Result<Ttlv, Refusal> {
+pub(super) fn identifier(id: &ObjectId, version: Version) -> Result<Ttlv, Refusal> {
     Identifier::Id(id.0.clone())
         .encode(Tag::UniqueIdentifier, version)
         .map_err(|_| catalogue_refusal("the server failed"))
@@ -300,6 +302,66 @@ impl Core {
             outcome: Some(outcome(found.as_ref().err())),
         })?;
         found
+    }
+
+    /// Changes an object in the catalogue alone: one transaction, with its
+    /// line of the audit trail, and nothing for the backend.
+    ///
+    /// `change` is given what the catalogue has under `id`, which may be
+    /// nothing, and answers the object as it is to be, or why the client
+    /// is refused. While an operation of the journal has the object, the
+    /// request waits, until its deadline: that operation looked at the
+    /// object when it began, and ends with what it saw.
+    pub(super) fn alter(
+        &self,
+        call: &Call<'_>,
+        id: &ObjectId,
+        change: impl Fn(Option<&Stored>) -> Result<Object, Refusal>,
+    ) -> Result<(), Refusal> {
+        let deadline = Instant::now() + self.settings.call_timeout;
+        let line = |refused: Option<&Refusal>| AuditLine {
+            request: call.request,
+            client: Some(call.client.to_owned()),
+            operation: call.item.operation.to_string(),
+            object: Some(id.clone()),
+            outcome: Some(outcome(refused)),
+        };
+        loop {
+            let done = self.transact(|tx| {
+                let stored = tx.object(TENANT, id)?;
+                let changed = change(stored.as_ref());
+                let (Ok(object), Some(stored)) = (&changed, &stored) else {
+                    let refused = changed
+                        .err()
+                        .unwrap_or_else(|| catalogue_refusal("the object is not in the catalogue"));
+                    tx.audit(TENANT, &[line(Some(&refused))])?;
+                    return Ok(Err(refused));
+                };
+                if tx.journal_open_on(TENANT, id)?.is_some() {
+                    return Err(StoreError::Busy);
+                }
+                tx.replace_object(TENANT, stored.version, object)?;
+                tx.audit(TENANT, &[line(None)])?;
+                Ok(Ok(()))
+            });
+            match done {
+                Ok(answer) => return answer,
+                Err(StoreError::Busy) if Instant::now() < deadline => {
+                    std::thread::sleep(journal::BUSY_EVERY);
+                }
+                Err(StoreError::Busy) => {
+                    let why = "another operation on this object is not finished";
+                    return Err(catalogue_refusal(why));
+                }
+                Err(error) => {
+                    // The change and its line are saved together or not at
+                    // all, and a commit that is cut does not say which.
+                    log::error!("request {}: the catalogue: {error}", call.correlation);
+                    let why = "the catalogue failed: read the object to see whether it changed";
+                    return Err(catalogue_refusal(why));
+                }
+            }
+        }
     }
 
     /// *Get Attributes* (KMIP 2.1, section 6.1.20; 3.0, section 6.1.26):

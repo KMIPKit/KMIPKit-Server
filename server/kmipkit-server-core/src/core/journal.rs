@@ -14,6 +14,9 @@
 //! 3. One transaction: what changes in the catalogue, the audit line of
 //!    the result and the end of the row.
 //!
+//! A change of state has its own two orders, and its own rule: the module
+//! `state`.
+//!
 //! The request repairs at most once, with what it has in hand. Whatever is
 //! still open afterwards is the task's ([`Core::settle`]), which knows
 //! nothing but the row and reads everything else again.
@@ -28,12 +31,16 @@ use kmipkit_plugin::{
     Storage,
 };
 
-use super::{Core, Saved, TENANT, attributes, backend_refusal, catalogue_refusal, outcome, told};
+use super::{
+    Core, Saved, TENANT, Working, attributes, backend_refusal, catalogue_refusal, outcome, told,
+};
 use crate::door::Call;
 use crate::store::{
     AuditLine, JournalEnd, JournalEntry, JournalId, JournalKind, Object, ObjectId, RequestId,
     StoreError, Stored, Transaction,
 };
+
+mod state;
 
 /// How many rows the task takes in one pass. The rest are taken in the
 /// next: every row it takes is ended or set to be looked at later.
@@ -41,7 +48,12 @@ const PAGE: u32 = 100;
 
 /// How often a request looks again at an object that another operation
 /// has open.
-const BUSY_EVERY: Duration = Duration::from_millis(20);
+pub(super) const BUSY_EVERY: Duration = Duration::from_millis(20);
+
+/// What the first transaction of an operation answers
+/// ([`Core::journal_begin`]): what the operation needs and the outcome of
+/// its line, or why the client is refused; or that the catalogue failed.
+type First<T> = Result<Result<(T, Option<String>), Refusal>, StoreError>;
 
 /// Who asks for a change: what the audit trail and the plugin are told.
 pub(super) struct Asked<'a> {
@@ -318,31 +330,10 @@ impl Core {
         let deadline = self.deadline();
 
         // 1. The intention, or the line of a refusal.
-        let (_working, row, key) = loop {
-            // While another operation has the object, in this process or
-            // in the catalogue, it is looked at again, with what that
-            // operation leaves.
-            let opened = self
-                .work_on(id)
-                .map(|working| (working, self.open(asked, id, &allowed)));
-            match opened {
-                Some((working, Saved::Yes(Ok((row, key))))) => break (working, row, key),
-                Some((_, Saved::Yes(Err(refusal)))) => return Err(refusal),
-                Some((_, Saved::No(StoreError::Busy))) | None => {
-                    if Instant::now() >= deadline {
-                        let why = "another operation on this object is not finished";
-                        return Err(catalogue_refusal(why));
-                    }
-                    std::thread::sleep(BUSY_EVERY);
-                }
-                Some((_, Saved::No(error) | Saved::Unknown(error))) => {
-                    // If the row was saved after all, the task finishes
-                    // the destruction: the client asked for it.
-                    log::error!("request {}: the journal: {error}", asked.correlation);
-                    return Err(catalogue_refusal("the catalogue is not available"));
-                }
-            }
+        let first = |_: &mut dyn Transaction, stored: Option<Stored>| {
+            Ok(allowed(stored.as_ref()).map(|key| (key, None)))
         };
+        let (_working, row, key) = self.journal_begin(asked, id, JournalKind::Destroy, first)?;
 
         // 2. The backend. Destroyed now or later, the key is gone for the
         // contract once the call succeeds.
@@ -386,30 +377,77 @@ impl Core {
         }
     }
 
+    /// The first step of an operation on an object that exists: its row,
+    /// once no other operation has the object.
+    ///
+    /// `first` is given what the catalogue has under `id`, which may be
+    /// nothing, inside the transaction that opens the row, so that what it
+    /// saw is what the operation works on. It answers what the operation
+    /// needs, and the outcome of the line that is written with the row:
+    /// none for an intention, the line before the backend is called. Or
+    /// why the client is refused, which is written instead of the row.
+    /// What it writes itself is saved with the row, or not at all.
+    ///
+    /// While another operation has the object, in this process or in the
+    /// catalogue, the request waits and looks again, with what that
+    /// operation leaves, until its deadline.
+    fn journal_begin<T>(
+        &self,
+        asked: &Asked<'_>,
+        id: &ObjectId,
+        kind: JournalKind,
+        first: impl Fn(&mut dyn Transaction, Option<Stored>) -> First<T>,
+    ) -> Result<(Working<'_>, JournalId, T), Refusal> {
+        let deadline = self.deadline();
+        loop {
+            let opened = self
+                .work_on(id)
+                .map(|working| (working, self.open(asked, id, kind, &first)));
+            match opened {
+                Some((working, Saved::Yes(Ok((row, begun))))) => return Ok((working, row, begun)),
+                Some((_, Saved::Yes(Err(refusal)))) => return Err(refusal),
+                Some((_, Saved::No(StoreError::Busy))) | None => {
+                    if Instant::now() >= deadline {
+                        let why = "another operation on this object is not finished";
+                        return Err(catalogue_refusal(why));
+                    }
+                    std::thread::sleep(BUSY_EVERY);
+                }
+                Some((_, Saved::No(error) | Saved::Unknown(error))) => {
+                    // If the row was saved after all, the task settles it:
+                    // it finishes a destruction, and reads a change of
+                    // state from the backend or tells it of a compromise.
+                    log::error!("request {}: the journal: {error}", asked.correlation);
+                    return Err(catalogue_refusal("the catalogue is not available"));
+                }
+            }
+        }
+    }
+
     /// A write on a row of the journal, for [`save`](Core::save) to wait
     /// with: never saved.
     fn hold(&self, tx: &mut dyn Transaction, row: JournalId) -> Result<(), StoreError> {
         tx.journal_retry(TENANT, row, "waiting", self.owned())
     }
 
-    /// The first transaction of a destruction: what `allowed` says of the
-    /// object, and then the row and the line of the intention, or the line
-    /// of the refusal.
-    fn open(
+    /// The transaction of [`journal_begin`](Core::journal_begin): what
+    /// `first` says of the object, and then the row and its line, or the
+    /// line of the refusal.
+    fn open<T>(
         &self,
         asked: &Asked<'_>,
         id: &ObjectId,
-        allowed: &impl Fn(Option<&Stored>) -> Result<KeyRef, Refusal>,
-    ) -> Saved<Result<(JournalId, KeyRef), Refusal>> {
+        kind: JournalKind,
+        first: &impl Fn(&mut dyn Transaction, Option<Stored>) -> First<T>,
+    ) -> Saved<Result<(JournalId, T), Refusal>> {
         self.save(
             |tx| {
                 let stored = tx.object(TENANT, id)?;
-                Ok(match allowed(stored.as_ref()) {
-                    Ok(key) => {
-                        let row =
-                            tx.journal_open(TENANT, id, JournalKind::Destroy, self.owned())?;
-                        tx.audit(TENANT, &[asked.line(id, None)])?;
-                        Ok((row, key))
+                Ok(match first(tx, stored)? {
+                    Ok((begun, said)) => {
+                        let row = tx.journal_open(TENANT, id, kind, self.owned())?;
+                        tx.audit(TENANT, &[asked.line(id, said)])?;
+                        Ok((row, begun))
                     }
                     Err(refusal) => {
                         tx.audit(TENANT, &[asked.line(id, Some(outcome(Some(&refusal))))])?;
@@ -418,10 +456,7 @@ impl Core {
                 })
             },
             |tx, opened| match opened {
-                Ok(_) => {
-                    let opened = tx.journal_open(TENANT, id, JournalKind::Destroy, self.owned());
-                    opened.map(drop)
-                }
+                Ok(_) => tx.journal_open(TENANT, id, kind, self.owned()).map(drop),
                 Err(_) => Ok(()),
             },
             // A refusal whose line may not be there is not answered: what
@@ -458,6 +493,7 @@ impl Core {
             match entry.kind {
                 JournalKind::Create | JournalKind::Import => self.settle_creation(&entry),
                 JournalKind::Destroy => self.settle_destruction(&entry),
+                JournalKind::State => self.settle_state(&entry),
                 // No operation opens one yet.
                 _ => self.later(&entry, "this server cannot settle this kind of operation"),
             }

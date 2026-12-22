@@ -14,8 +14,8 @@ kmipkit-server run server.yaml               # serves until SIGTERM or SIGINT
 
 What works today: the server listens, knows its clients, opens its
 catalogue and its plugin, and answers *Discover Versions*, *Query*,
-*Interop*, *Log*, *Create* of a symmetric key, *Get Attributes* and
-*Destroy* in KMIP 2.0, 2.1 and 3.0. Any other operation is answered
+*Interop*, *Log*, *Create* of a symmetric key, *Get Attributes*,
+*Activate*, *Revoke* and *Destroy* in KMIP 2.0, 2.1 and 3.0. Any other operation is answered
 *Operation Not Supported*. [`objects.md`](objects.md) has the attributes
 and the states of an object.
 

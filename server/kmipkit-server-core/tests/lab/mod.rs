@@ -12,19 +12,20 @@ pub use std::time::{Duration, Instant};
 pub use kmipkit::Version;
 pub use kmipkit::protocol::Identifier;
 pub use kmipkit::protocol::attributes::Attribute;
+pub use kmipkit::protocol::attributes::RevocationReason;
 pub use kmipkit::protocol::message::{RequestBatchItem, RequestMessage, ResponseMessage};
 pub use kmipkit::protocol::operations::{
-    CreateRequest, CreateResponse, DestroyRequest, GetAttributesRequest, GetAttributesResponse,
-    Payload, QueryRequest,
+    ActivateRequest, CreateRequest, CreateResponse, DestroyRequest, GetAttributesRequest,
+    GetAttributesResponse, Payload, QueryRequest, RevokeRequest,
 };
 pub use kmipkit::spec::{
     CryptographicAlgorithm, CryptographicUsageMask, Enumeration, ObjectType, Operation,
-    QueryFunction, ResultReason, ResultStatus, State, Tag,
+    QueryFunction, ResultReason, ResultStatus, RevocationReasonCode, State, Tag,
 };
 pub use kmipkit::ttlv;
 pub use kmipkit_plugin::{
     Call, Capabilities, Client, Config, Context, ErrorKind, KeyClass, KeyRef, ObjectId, Plugin,
-    RequestId, Storage,
+    RequestId, StateChange, Storage,
 };
 pub use kmipkit_plugin_fake::FakePlugin;
 pub use kmipkit_server_core::core::{Core, Settings};
@@ -175,6 +176,70 @@ impl Lab {
 
     pub fn state(&self, id: &str) -> State {
         self.state_in(Version::V2_1, id)
+    }
+
+    pub fn activate(&self, id: &str) -> Answer<()> {
+        let version = Version::V2_1;
+        self.one("lab", version, activate_item(version, Some(id)))
+            .map(drop)
+    }
+
+    /// *Revoke*, with this reason and a message, and this *Compromise
+    /// Occurrence Date*.
+    pub fn revoke(
+        &self,
+        version: Version,
+        id: &str,
+        code: Option<RevocationReasonCode>,
+        occurred: Option<i64>,
+    ) -> Answer<()> {
+        let request = RevokeRequest {
+            unique_identifier: Some(Identifier::Id(id.to_owned())),
+            revocation_reason: code.map(|code| RevocationReason {
+                code: code.into(),
+                message: Some("said by a test".to_owned()),
+            }),
+            compromise_occurrence_date: occurred,
+        };
+        let item = RequestBatchItem::new(Operation::Revoke, request.encode(version).unwrap());
+        self.one("lab", version, item).map(drop)
+    }
+
+    /// The key of an object in the backend, and the backend, with nothing
+    /// of the server in between.
+    fn in_the_backend(&self, id: &str) -> (Box<dyn kmipkit_plugin::Backend>, KeyRef) {
+        let backend = self.plugin.open(&Config::new("{}")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let context = Context::new(RequestId([0; 16]), deadline);
+        let page = backend.list_keys(&context, None, 1000).unwrap();
+        let of_the_object =
+            |key: &kmipkit_plugin::Found| key.id.as_ref().is_some_and(|label| label.0 == id);
+        let key = page.keys.into_iter().find(of_the_object).unwrap().key;
+        (backend, key)
+    }
+
+    /// The state the backend has for the key of an object.
+    pub fn backend_state(&self, id: &str) -> State {
+        let (backend, key) = self.in_the_backend(id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let context = Context::new(RequestId([0; 16]), deadline);
+        let facts = backend.describe_key(&context, &ObjectId(id.to_owned()), &key);
+        let state = facts.unwrap().kept.into_iter().find_map(|kept| match kept {
+            Attribute::State(state) => state.known(),
+            _ => None,
+        });
+        state.unwrap()
+    }
+
+    /// Something changes the state of a key in the backend, and the
+    /// server is not told.
+    pub fn backend_tell(&self, id: &str, change: &StateChange) {
+        let (backend, key) = self.in_the_backend(id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let context = Context::new(RequestId([0; 16]), deadline);
+        backend
+            .set_state(&context, &ObjectId(id.to_owned()), &key, change)
+            .unwrap();
     }
 
     // --- What is left ----------------------------------------------------------
@@ -350,6 +415,13 @@ pub fn get_attributes_item(
         attribute_references: references.iter().map(|tag| (*tag).into()).collect(),
     };
     RequestBatchItem::new(Operation::GetAttributes, request.encode(version).unwrap())
+}
+
+pub fn activate_item(version: Version, id: Option<&str>) -> RequestBatchItem {
+    let request = ActivateRequest {
+        unique_identifier: id.map(|id| Identifier::Id(id.to_owned())),
+    };
+    RequestBatchItem::new(Operation::Activate, request.encode(version).unwrap())
 }
 
 /// Seconds since 1970-01-01 UTC, as KMIP counts a date.
