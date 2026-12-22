@@ -8,5 +8,11 @@ repository.workspace = true
 license = "Apache-2.0"
 publish = false
 
+[dependencies]
+kmipkit-plugin = { path = "../kmipkit-plugin" }
+
+[dev-dependencies]
+kmipkit-plugin-fake = { path = "../kmipkit-plugin-fake" }
+
 [lints]
 workspace = true

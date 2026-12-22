@@ -213,7 +213,10 @@ fn error(kind: ErrorKind, detail: impl Into<String>) -> BackendError {
 }
 
 fn not_found() -> BackendError {
-    error(ErrorKind::KeyNotFound, "the fake has no key for this reference")
+    error(
+        ErrorKind::KeyNotFound,
+        "the fake has no key for this reference",
+    )
 }
 
 // --- What the fake stores -----------------------------------------------------
@@ -290,9 +293,7 @@ fn key_of<'a>(
 fn supported(spec: &KeySpec) -> Result<(), BackendError> {
     let aes = Some(Enumerated::Known(CryptographicAlgorithm::Aes));
     let supported = match spec.class {
-        KeyClass::Symmetric => {
-            spec.algorithm == aes && [128, 192, 256].contains(&spec.length_bits)
-        }
+        KeyClass::Symmetric => spec.algorithm == aes && [128, 192, 256].contains(&spec.length_bits),
         KeyClass::SecretData | KeyClass::Opaque => {
             spec.algorithm.is_none()
                 && spec.length_bits.is_multiple_of(8)
@@ -412,8 +413,14 @@ impl FakeBackend {
         if self.capabilities.keeps.contains(&Tag::State) {
             facts.kept.push(Attribute::State(key.state.into()));
         }
-        if self.capabilities.keeps.contains(&Tag::CryptographicUsageMask) {
-            facts.kept.push(Attribute::CryptographicUsageMask(key.usage));
+        if self
+            .capabilities
+            .keeps
+            .contains(&Tag::CryptographicUsageMask)
+        {
+            facts
+                .kept
+                .push(Attribute::CryptographicUsageMask(key.usage));
         }
         facts
     }
@@ -565,10 +572,7 @@ impl Backend for FakeBackend {
         let mut store = self.store();
         let (_, found) = key_of(&mut store, id, key)?;
         if !found.extractable {
-            return Err(error(
-                ErrorKind::NotExtractable,
-                "the key was made to stay",
-            ));
+            return Err(error(ErrorKind::NotExtractable, "the key was made to stay"));
         }
         Ok(Material::clear(found.spec.class, found.material.clone()))
     }
@@ -676,7 +680,9 @@ impl Backend for FakeBackend {
         let aes = Enumerated::Known(CryptographicAlgorithm::Aes);
         let parameters = req.parameters;
         if found.spec.class != KeyClass::Symmetric
-            || parameters.cryptographic_algorithm.is_some_and(|algorithm| algorithm != aes)
+            || parameters
+                .cryptographic_algorithm
+                .is_some_and(|algorithm| algorithm != aes)
             || parameters.block_cipher_mode != Some(Enumerated::Known(BlockCipherMode::Gcm))
             || parameters.tag_length.is_some_and(|length| length != 16)
         {
@@ -730,7 +736,9 @@ impl Backend for FakeBackend {
 
         match &req.step {
             Step::Begin | Step::Continue(_) => {
-                store.streams.retain(|_, stream| stream.started.elapsed() < STREAM_LIFE);
+                store
+                    .streams
+                    .retain(|_, stream| stream.started.elapsed() < STREAM_LIFE);
                 store.last_stream += 1;
                 let stream = store.last_stream;
                 store.streams.insert(
@@ -748,10 +756,7 @@ impl Backend for FakeBackend {
                 Direction::Encrypt => crypted.tag = Some(pad.tag()),
                 Direction::Decrypt => {
                     if req.tag != Some(pad.tag().as_slice()) {
-                        return Err(error(
-                            ErrorKind::CryptoFailure,
-                            "the tag does not verify",
-                        ));
+                        return Err(error(ErrorKind::CryptoFailure, "the tag does not verify"));
                     }
                 }
             },
@@ -780,7 +785,10 @@ impl Backend for FakeBackend {
                 .map_err(|_| error(ErrorKind::BadParameters, "not a cursor of the fake"))?,
         };
         if limit == 0 {
-            return Err(error(ErrorKind::BadParameters, "a page has at least one key"));
+            return Err(error(
+                ErrorKind::BadParameters,
+                "a page has at least one key",
+            ));
         }
         let store = self.store();
         let mut rest = store.keys.range(first..);
@@ -884,14 +892,22 @@ mod tests {
             .destroy_key(&ctx(), &first.0, &second.1)
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Denied);
-        assert!(fake.backend.describe_key(&ctx(), &second.0, &second.1).is_ok());
+        assert!(
+            fake.backend
+                .describe_key(&ctx(), &second.0, &second.1)
+                .is_ok()
+        );
     }
 
     #[test]
     fn both_formats_of_a_reference_stay_good() {
         let mut fake = Fixture::new();
         let (id, old) = fake.key();
-        let new = fake.backend.refresh_ref(&ctx(), &id, &old).unwrap().unwrap();
+        let new = fake
+            .backend
+            .refresh_ref(&ctx(), &id, &old)
+            .unwrap()
+            .unwrap();
         assert_ne!(new, old);
         assert_eq!(fake.backend.refresh_ref(&ctx(), &id, &new).unwrap(), None);
         let facts = fake.backend.describe_key(&ctx(), &id, &old).unwrap();
@@ -952,7 +968,10 @@ mod tests {
         let key = fake.key();
         let parameters = gcm();
         let encrypted = fake
-            .crypt(&key, &Crypt::new(Direction::Encrypt, &parameters, b"some data"))
+            .crypt(
+                &key,
+                &Crypt::new(Direction::Encrypt, &parameters, b"some data"),
+            )
             .unwrap();
         let iv = encrypted.iv.clone().expect("the fake chose the IV");
         let mut changed = encrypted.data.to_vec();
@@ -974,7 +993,9 @@ mod tests {
         let mut fake = Fixture::new();
         let key = fake.key();
         let only_decrypt = AttributeChange::new(
-            vec![Attribute::CryptographicUsageMask(CryptographicUsageMask::DECRYPT)],
+            vec![Attribute::CryptographicUsageMask(
+                CryptographicUsageMask::DECRYPT,
+            )],
             Vec::new(),
         );
         fake.backend
@@ -1009,7 +1030,10 @@ mod tests {
         assert_eq!(step(StateChange::Activate), None);
         assert_eq!(step(StateChange::Activate), wrong);
         // An active key is not destroyed.
-        let error = fake.backend.destroy_key(&ctx(), &key.0, &key.1).unwrap_err();
+        let error = fake
+            .backend
+            .destroy_key(&ctx(), &key.0, &key.1)
+            .unwrap_err();
         assert_eq!(error.kind, ErrorKind::WrongState);
         assert_eq!(step(revoke(RevocationReasonCode::Superseded)), None);
         assert_eq!(step(StateChange::Deactivate), wrong);
