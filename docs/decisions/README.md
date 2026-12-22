@@ -13,3 +13,4 @@ record supersedes the old one and both stay.
 | [0005](0005-always-postgresql-behind-store.md) | Always PostgreSQL, behind `Store` | Accepted |
 | [0006](0006-how-the-server-depends-on-kmipkit.md) | How the server depends on `kmipkit` | Accepted |
 | [0007](0007-one-server-one-plugin.md) | One server, one plugin | Accepted |
+| [0008](0008-cryptoki-for-pkcs11.md) | `cryptoki` to speak PKCS#11 | Accepted |

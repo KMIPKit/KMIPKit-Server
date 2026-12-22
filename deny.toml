@@ -20,6 +20,12 @@ confidence-threshold = 0.93
 # `cargo xtask check`.
 private = { ignore = true }
 
+# Loads the PKCS#11 library, for cryptoki. The ISC licence is as permissive
+# as MIT (docs/decisions/0008-cryptoki-for-pkcs11.md).
+[[licenses.exceptions]]
+allow = ["ISC"]
+crate = "libloading"
+
 [bans]
 # Two versions of one crate are not an error, but they are worth seeing.
 multiple-versions = "warn"
