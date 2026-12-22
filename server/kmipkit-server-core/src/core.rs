@@ -25,6 +25,7 @@ use crate::store::{AuditLine, ObjectId, Store, StoreError, Transaction};
 mod attributes;
 mod journal;
 mod operations;
+mod states;
 
 /// The one tenant, while the server has one.
 const TENANT: &str = Context::DEFAULT_TENANT;
@@ -100,7 +101,11 @@ impl Core {
             ),
         }
         // What only the catalogue answers is offered whatever the backend.
-        operations.push(Operation::GetAttributes);
+        operations.extend([
+            Operation::GetAttributes,
+            Operation::Activate,
+            Operation::Revoke,
+        ]);
         Core {
             store,
             gate,
@@ -308,6 +313,8 @@ impl Operations for Core {
             Some(Operation::Create) => self.create(call),
             Some(Operation::Destroy) => self.destroy(call),
             Some(Operation::GetAttributes) => self.get_attributes(call),
+            Some(Operation::Activate) => self.activate(call),
+            Some(Operation::Revoke) => self.revoke(call),
             // The door asks for nothing that is not in the list.
             _ => {
                 let why = format!("this server does not perform {}", call.item.operation);

@@ -18,7 +18,10 @@ The one exception is written below, under "The three kinds of plugin".
 The code is `kmipkit_server_core::core` (the journal) and
 `kmipkit_server_core::gate` (the calls to the plugin). The reasons are in
 [decision 0017](decisions/0017-the-journal-and-the-gate.md). Today the
-journal carries *Create* of a symmetric key and *Destroy*.
+journal carries *Create* of a symmetric key and *Destroy*, and the
+changes of state of a key whose backend has states of its own:
+*Activate* and *Revoke*
+([decision 0019](decisions/0019-a-change-of-state-and-the-backend.md)).
 
 ## The steps
 
@@ -83,6 +86,64 @@ the keys of the backend are exactly those of the objects of the catalogue.
 A client that was told a destruction failed may find the object destroyed
 a moment later. That is the rule: it asked to destroy it.
 
+### A change of state: *Activate* and *Revoke*
+
+The journal carries a change of state only when the backend keeps the
+state of its keys (`keeps` has *State*) and the object has a key in it.
+Otherwise the change is one transaction of the catalogue, with its audit
+line, and nothing can be cut in between; it waits for an operation of the
+journal that has the object, until its deadline
+(`a_change_of_the_catalogue_waits_for_the_operation_that_has_the_object`).
+
+The tests of this section are in
+`server/kmipkit-server-core/tests/states.rs`. There are two orders, and
+each has its rule.
+
+**The backend first**: *Activate*, and the *Revoke* of KMIP 2.x that
+deactivates. The steps are the three above, with `set_state` as the call.
+If the backend refuses, the catalogue does not change. What is left open
+is settled by what the backend says:
+
+> **The catalogue follows the backend.**
+
+| Where it is cut | The client is told | What is left | Who repairs it | Test |
+|---|---|---|---|---|
+| Step 1 is not saved | *General Failure* | Nothing changed. The backend was not called | Nobody | `activate_when_the_intention_is_not_saved_the_backend_is_not_called` |
+| The backend says no (`WrongState`, `Denied`, `Unavailable`...) | Its reason: *Wrong Key Lifecycle State*, *Permission Denied*... | Nothing changed: no state, no date, no reason | The request ends the row "failed" | `set_state_that_the_backend_refuses_leaves_the_catalogue_as_it_was` |
+| Nobody knows what the backend did, and it did it | *General Failure* | The backend has the new state and the catalogue the old one. An open row | The task asks the backend (`describe_key`) and writes its state in the catalogue, with the date of that moment: "done" | `activate_when_nobody_knows_what_the_backend_did_and_it_did` |
+| The same, and it did not | *General Failure* | Nothing changed. An open row | The task looks again for `look_for_seconds`, as for a creation, and then ends the row "failed". The client asks again | `activate_when_nobody_knows_what_the_backend_did_and_it_did_not` |
+| The same, and it does it later | *General Failure* | The same as the first of the three | The task, at the pass that finds it | `a_change_that_arrives_after_the_plugin_gave_up_is_found_later` |
+| The backend changed and step 3 is not saved | *General Failure* | The backend has the new state and the catalogue the old one. An open row | The task, as above | `activate_when_the_catalogue_does_not_save_it_is_finished_by_the_task` |
+| The commit of step 3 is cut half way, and it was saved | Success | The new state in both | Nobody: the request finds it | `activate_when_the_commit_is_cut_half_way` |
+| The task finds the backend in a state no change of the server explains | — | The two differ | Nobody. The task ends the row "failed" with the note `THE STATES DIFFER`, and an error in the log | `states_that_differ_with_no_change_to_explain_it_are_reported_and_left` |
+
+A *Revoke* that deactivated, and that the task finishes, **loses its
+reason**: only the request had it, and the client was told it failed
+(`a_deactivation_whose_answer_is_lost_is_finished_without_its_reason`).
+The object is Deactivated, with its date, and has no *Revocation Reason*.
+
+**The catalogue first**: a compromise, which is a *Revoke* with the
+reason *Key Compromise* or *CA Compromise* and, in KMIP 3.0, every
+*Revoke*. One transaction writes the state *Compromised*, its dates, its
+reason, the audit line "success" and the row of the journal. The client
+is answered. Only then is the backend told. **The use of the key is cut
+at that moment, whatever the backend does.** What is left open is the
+backend not told yet:
+
+> **The backend follows the catalogue.**
+
+| Where it is cut | The client is told | What is left | Who repairs it | Test |
+|---|---|---|---|---|
+| The first transaction is not saved | *General Failure* | Nothing changed. The backend was not called | Nobody | `a_compromise_that_is_not_saved_changes_nothing_and_the_backend_is_not_called` |
+| The backend is not told: it is away, it does not answer, the plugin falls | Success | The object is *Compromised*. The backend has the old state. An open row | The task tells it, at each pass, until it has heard: "done" | `a_compromise_cuts_the_use_at_once_and_the_backend_is_told_when_it_is_back` |
+| The backend heard, and its answer was lost | Success | The object is *Compromised* in both. An open row | The task asks the backend first, finds it compromised, and tells it nothing: "done" | `a_compromise_the_backend_heard_and_whose_answer_was_lost_is_not_told_twice` |
+| The backend heard, and the end of the row is not saved | Success | The same | The same | `a_compromise_whose_row_is_not_ended_is_ended_by_the_task` |
+| The backend refuses for good (`Denied`, `NotSupported`...) | Success | The object is *Compromised*; the backend refuses to say so | The task ends the row "failed" with the note `THE BACKEND WAS NOT TOLD`, and an error in the log. The catalogue is the stricter of the two, and the one the server obeys | `a_compromise_the_backend_refuses_for_good_stays_in_the_catalogue_and_is_reported` |
+
+While the row is open no other operation of the journal takes the object:
+a *Destroy* waits, and then fails, until the backend has been told
+(`while_a_compromise_is_being_told_the_object_is_not_destroyed`).
+
 ### A commit that is cut half way
 
 When the connection to the catalogue is lost while `COMMIT` is on its
@@ -135,10 +196,11 @@ few seconds. Each pass:
 1. It asks the backend how it is (`health`). If it says it is down,
    requests are answered *Unavailable* without calling it, and the pass
    ends.
-2. It takes the rows that are due, and for each: a creation is undone and
-   a destruction finished, as the tables say; or it notes why not and
-   when to look again, after the interval of the task, doubled with each
-   attempt up to 64 times.
+2. It takes the rows that are due, and for each: a creation is undone, a
+   destruction finished, and a change of state settled by what the
+   backend says or told to the backend, as the tables say; or it notes
+   why not and when to look again, after the interval of the task,
+   doubled with each attempt up to 64 times.
 3. Only then do requests reach a backend that had been down: what it left
    half done is settled before it is used again.
 
@@ -165,9 +227,11 @@ Every call to the plugin goes through `Gate`:
 
 ## The audit trail
 
-- An operation that changes something writes two lines: the intention,
-  with no outcome, in the transaction of step 1; and the result, in the
-  transaction of step 3.
+- An operation that changes something in the backend writes two lines:
+  the intention, with no outcome, in the transaction of step 1; and the
+  result, in the transaction of step 3. A compromise writes one, its
+  result, in its first transaction. A change of the catalogue alone
+  writes one, in its only transaction.
 - Every other item of a batch writes one line: the four operations the
   door answers itself, and every refusal. **What cannot be audited is
   refused**, with *General Failure*.
@@ -191,8 +255,14 @@ the configuration file ([`configuration.md`](configuration.md)).
 
 ## What it does not do yet
 
-- *Register*, *Create Key Pair*, the changes of state and of attributes:
-  the journal has their kinds, and they arrive with their operations.
+- *Register*, *Create Key Pair* and the changes of attributes: the
+  journal has their kinds, and they arrive with their operations.
+- A change of state by a date is not taken to a backend that keeps
+  *State*: such a backend gets no date
+  ([`objects.md`](objects.md)).
+- Nothing compares the state of a key in the backend with the catalogue
+  unless a row is open on it. A state changed behind the server is seen
+  only then.
 - A backend that erases a key some days after it is asked
   (`DestroyKind::Scheduled`): the contract leaves it to a setting that
   does not exist yet, so *Destroy* is not offered with such a backend.

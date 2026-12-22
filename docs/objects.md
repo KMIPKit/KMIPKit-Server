@@ -15,6 +15,8 @@ attributes; where they differ, this page says so.
 |---|---|---|
 | *Create* | A new symmetric key in the backend, with the attributes the client gives | 2.0, 2.1, 3.0 |
 | *Get Attributes* | The attributes a client names, or all of them when it names none | 2.0, 2.1, 3.0 |
+| *Activate* | A Pre-Active object becomes Active | 2.0, 2.1, 3.0 |
+| *Revoke* | The object becomes Compromised, or Deactivated: see "The state" | 2.0, 2.1, 3.0 |
 | *Destroy* | The key is gone from the backend; the object stays, Destroyed | 2.0, 2.1, 3.0 |
 
 - In KMIP 2.x a request that names no object means the *ID Placeholder*:
@@ -38,6 +40,8 @@ refused.
 | Alternative Name | 4.2 | Client | Many | |
 | Always Sensitive | 4.3 | Server | One | The first value of *Sensitive* |
 | Comment | 4.9 | Client | One | |
+| Compromise Date | 4.10 | Server | One | When a *Revoke* compromised it |
+| Compromise Occurrence Date | 4.11 | Server | One | The one of the *Revoke*, or else the *Initial Date* |
 | Contact Information | 4.12 | Client | One | |
 | Cryptographic Algorithm | 4.13 | Client | One | Needed by *Create*. Kept as the backend says it made the key |
 | Cryptographic Length | 4.15 | Client | One | The same |
@@ -65,6 +69,7 @@ refused.
 | Protection Level | 4.42 | Client | One | |
 | Protection Period | 4.43 | Client | One | |
 | Quantum Safe | 4.45 | Client | One | |
+| Revocation Reason | 4.47 | Server | One | The reason of the *Revoke*, with its message |
 | Sensitive | 4.55 | Client | One | False unless the client says so |
 | Short Unique Identifier | 4.56 | Server | One | The SHA-256 of the *Unique Identifier* |
 | State | 4.57 | Server | One | See "The state" |
@@ -112,20 +117,40 @@ it asks (section 4.57; KMIP 2.0, section 4.50; KMIP 3.0, section 4.67).
 
 | From | To | When |
 |---|---|---|
+| Pre-Active | Active | *Activate*: the *Activation Date* becomes the moment it is asked |
 | Pre-Active | Active | The *Activation Date* has come. One that had already come when the object was made makes it Active at once, and stays as the client gave it |
 | Active | Deactivated | The *Deactivation Date* has come |
+| Active | Deactivated | In KMIP 2.x only: *Revoke* with a reason that is no compromise. The *Deactivation Date* becomes that moment |
 | Active | Deactivated | In KMIP 3.0 only: the *Protect Stop Date* has come |
+| Pre-Active, Active, Deactivated | Compromised | *Revoke* for a compromise: in KMIP 2.x, the reason *Key Compromise* or *CA Compromise*; in KMIP 3.0, any *Revoke* |
 | Pre-Active, Deactivated | Destroyed | *Destroy* |
 | Compromised | Destroyed Compromised | *Destroy* |
+| Destroyed | Destroyed Compromised | *Revoke* for a compromise |
 
-- "Only the transitions described above are permitted": a *Deactivation
-  Date* does not move an object that was never Active.
+- "Only the transitions described above are permitted". Any other step
+  is answered *Wrong Key Lifecycle State*: *Activate* of an object that
+  is not Pre-Active, *Destroy* of an Active one (section 6.1.15), a
+  *Revoke* that would deactivate an object that is not Active, a second
+  compromise. *Destroy* of a destroyed object is answered *Object
+  Destroyed* (section 11.46).
+- **A client of KMIP 2.0 is told *Permission Denied*** where one of 2.1
+  or 3.0 is told *Wrong Key Lifecycle State*: it is what the test cases
+  of each version expect
+  ([decision 0019](decisions/0019-a-change-of-state-and-the-backend.md)).
+  The audit trail says *Wrong Key Lifecycle State* for all.
+- A *Deactivation Date* does not move an object that was never Active.
 - A key past its *Protect Stop Date* is Active for a client of KMIP 2.x
   and Deactivated for one of 3.0, and each is answered as its own
   specification says.
-- *Destroy* of an Active object is answered *Wrong Key Lifecycle State*
-  (section 6.1.15), and of a destroyed one, *Object Destroyed* (section
-  11.46).
+- **KMIP 3.0 does not deactivate with *Revoke***: every *Revoke* of 3.0
+  compromises (section 6.1.51 of KMIP 3.0), and with no reason the reason
+  is *Unspecified*. To deactivate, 3.0 has the operation *Deactivate*,
+  which this server does not have yet.
+- A compromise sets the *Compromise Date* and the *Compromise Occurrence
+  Date*, which is the one of the request or else the *Initial Date*. In
+  KMIP 2.x a request that gives that date with another reason is answered
+  *Invalid Field* (section 6.1.44).
+- Every change sets the *Last Change Date*.
 - The column `state` of the catalogue is the state the last operation
   left, not always the one a client is told.
 
@@ -135,10 +160,17 @@ has come. With such a plugin a request that gives an *Activation Date*, a
 *Deactivation Date* or a *Protect Stop Date* is answered *Feature Not
 Supported*. The software plugin keeps no state, and takes them.
 
+Such a plugin is told of *Activate* and of *Revoke* through the journal:
+[`journal.md`](journal.md), "A change of state", has what happens when
+that is cut, and
+[decision 0019](decisions/0019-a-change-of-state-and-the-backend.md) the
+reasons. A compromise is written in the catalogue first, and the client
+is answered, whatever the backend does.
+
 ## What it does not do yet
 
-- No *Register*, *Get*, *Activate* or *Revoke*, and no change of an
-  attribute once the object is made.
+- No *Register* or *Get*, and no change of an attribute once the object
+  is made.
 - A *Name* is not checked to be unique in the server.
 - The 3.0 transitions to Deactivated by a *Usage Limit* and by the
   operation *Deactivate*.

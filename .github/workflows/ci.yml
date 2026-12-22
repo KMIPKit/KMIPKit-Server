@@ -54,12 +54,11 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
       # The OASIS test cases, played against the program with the software
-      # plugin: SKFF-M-1 to 4 and SKLC-M-1 of KMIP 2.0, 2.1 and 3.0 (the
-      # test `the_oasis_cases_of_a_symmetric_key_pass` has the list). The
-      # player and the
-      # cases are of KMIPKit and are not copied here (decision 0017): they
-      # are taken at this commit, after every step that looks at the whole
-      # folder.
+      # plugin: SKFF-M-1 to 4, SKLC-M-1 and SKLC-M-2 of KMIP 2.0, 2.1 and
+      # 3.0 (the test `the_oasis_cases_of_a_symmetric_key_pass` has the
+      # list). The player and the cases are of KMIPKit and are not copied
+      # here (decision 0017): they are taken at this commit, after every
+      # step that looks at the whole folder.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: garaguv/KMIPKit

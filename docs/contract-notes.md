@@ -543,8 +543,47 @@ do it well, or left it to choose.
 - **`extractable`** is true in every creation: the client cannot say
   otherwise yet, and KMIP's default is true.
 
+### `set_state`, when the core came to call it
+
+Written with *Activate* and *Revoke*
+([decision 0019](decisions/0019-a-change-of-state-and-the-backend.md)).
+The contract is closed, so none of this changed it.
+
+- **`StateChange::Revoke` names the state by the reason**, which is the
+  rule of KMIP 2.x: "to Compromised if the reason is a compromise, to
+  Deactivated otherwise". KMIP 3.0 revokes to Compromised whatever the
+  reason (section 6.1.51). The core has no way to say "Compromised, and
+  the reason is *Superseded*". It tells the backend *Key Compromise*, so
+  that the key goes where the catalogue is, and keeps the reason of the
+  client in the catalogue. **For contract 0.2:** the change names the
+  state it wants, and carries the reason apart.
+- **`set_state` has no answer for "it is already so".** A second
+  compromise of a key is `WrongState` in the fake backend, as it would be
+  in a KMIP server. The task that tells a backend of a compromise asks
+  `describe_key` first, and does not tell it twice. A plugin whose
+  `describe_key` did not show its state in `kept` would be told again,
+  refuse, and leave a row "failed" with a note that is not true. The
+  contract already asks for it: "afterwards, `describe_key` shows the new
+  state in `KeyFacts::kept`". The checker does not hold a plugin to it.
+- **Nothing tells the backend that a date has come.** The contract has
+  `Activate` and `Deactivate`, which is enough; what is missing is in the
+  server, a task that finds the dates that are due. Until it exists a
+  server whose plugin keeps *State* refuses the dates
+  ([`objects.md`](objects.md)).
+- **`describe_key` is how a change whose outcome nobody knows is
+  settled**: the catalogue follows the backend. So it is called by the
+  task with `client` empty, as the other calls of the task are.
+- **`keeps` with *Cryptographic Usage Mask*** has no consequence yet: the
+  mask reaches the backend in `create_key`, and nothing changes it later.
+
 ### Different from the design
 
+- **A change of state by a date is not taken to the backend** (section
+  3.6 says every change is). See above.
+- **"The more restrictive state wins and is in the report"** (section
+  3.6) is not written: the server obeys its catalogue, and says in the
+  log and in the row when it finds the backend elsewhere while it settles
+  a row. Nothing looks otherwise.
 - **The fake backend has no wrapper that fails on purpose**: the design
   and the plan spoke of two. The catalogue had one (`FailingStore`), and
   the one of the backend is written here

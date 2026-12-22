@@ -117,3 +117,17 @@ released yet.
   `operations` to read them. [`docs/objects.md`](docs/objects.md) has
   the list, and decision 0018 the reasons. The case SKLC-M-1 of KMIP
   2.0, 2.1 and 3.0 passes, in continuous integration.
+- *Activate* and *Revoke*, with the whole table of states and its dates.
+  A *Revoke* for a compromise leaves the object Compromised; in KMIP 2.0
+  and 2.1 any other reason deactivates an Active object, and in KMIP 3.0
+  every *Revoke* compromises, as each specification says. A step the
+  table does not have is answered *Wrong Key Lifecycle State*, and
+  *Permission Denied* to a client of KMIP 2.0, as the test cases of each
+  version expect. A plugin
+  that keeps the state of its keys is told of each change through the
+  journal: it goes first and may refuse, but a compromise is written in
+  the catalogue at once and the plugin is told afterwards, until it has
+  heard (decision 0019, and "A change of state" in
+  [`docs/journal.md`](docs/journal.md)). A client needs `Activate` and
+  `Revoke` among its `operations`. The case SKLC-M-2 of KMIP 2.0, 2.1 and
+  3.0 passes, in continuous integration.

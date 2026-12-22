@@ -932,7 +932,11 @@ fn what_the_door_answers_itself_has_its_line_too() {
 #[test]
 fn query_offers_what_the_backend_declares() {
     // What only the catalogue answers is offered whatever the backend.
-    let of_the_catalogue = [Operation::GetAttributes];
+    let of_the_catalogue = [
+        Operation::GetAttributes,
+        Operation::Activate,
+        Operation::Revoke,
+    ];
     let offered = |lab: &Lab| {
         let offered = lab.core.list();
         let (of_the_backend, rest) = offered.split_at(offered.len() - of_the_catalogue.len());
