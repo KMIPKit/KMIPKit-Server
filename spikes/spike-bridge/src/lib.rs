@@ -18,7 +18,7 @@
 //! | `describe_key` | *Get Attributes*. A key whose state is Destroyed is `KeyNotFound` |
 //! | `destroy_key` | *Destroy* |
 //! | `set_state` | *Activate*; *Revoke* with the reason given; to deactivate, *Revoke* with the reason *Unspecified* |
-//! | `crypt` | *Encrypt* and *Decrypt*, whole data only |
+//! | `crypt` | *Encrypt* and *Decrypt*, whole data only. With no IV, it asks for a *Random IV* |
 //! | `list_keys` | *Locate* of symmetric keys, with *Maximum Items* and *Offset Items*, and a *Get Attributes* of each |
 //! | `find_key` | *Locate* by the label, and a *Get Attributes* of each to see that it has it |
 //! | The label | The *Name* of the key, or a vendor attribute `kmipkit`/`object-id` |

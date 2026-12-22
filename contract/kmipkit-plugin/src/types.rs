@@ -383,6 +383,11 @@ pub struct KeyFacts {
     /// The KMIP attributes the backend stores for this key, with their
     /// values: at least those of [`Capabilities::keeps`]. If somebody
     /// changed one behind the server's back, the server sees it here.
+    ///
+    /// A backend may give more than it keeps, and some of it moves with
+    /// every change of the key: a KMIP server changes its *Last Change
+    /// Date*. Two answers are equal only if nothing was done to the key
+    /// between them.
     pub kept: Vec<Attribute>,
 }
 
@@ -471,7 +476,9 @@ pub struct Crypt<'a> {
     pub parameters: &'a CryptographicParameters,
     /// The data: the plaintext to encrypt, or the ciphertext to decrypt.
     pub data: &'a [u8],
-    /// The IV, counter or nonce. With long data, in the first piece.
+    /// The IV, counter or nonce. With long data, in the first piece. With
+    /// none, a backend that encrypts chooses it and gives it in
+    /// [`Crypted::iv`].
     pub iv: Option<&'a [u8]>,
     /// The additional authenticated data. With long data, in the first
     /// piece.

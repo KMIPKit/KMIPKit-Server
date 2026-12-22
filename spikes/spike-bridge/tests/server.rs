@@ -12,7 +12,12 @@
 //! ```
 //!
 //! The tests print what they find, in lines that start with `bridge:`. They
-//! destroy the keys they make; a key they could not destroy is named.
+//! destroy the keys they make; a key they could not destroy is named. After
+//! a run that was cut, `the_keys_of_the_tests_are_destroyed` destroys what
+//! is left: the keys whose label starts as the labels of the tests do.
+//!
+//! A server may answer on its port before it is ready for TLS: wait a few
+//! seconds after it starts.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -248,6 +253,11 @@ fn pump(mut from: TcpStream, mut to: TcpStream, plan: Arc<Plan>, from_client: bo
 /// "Nothing changed" is what the journal of the server leans on: every kind
 /// of error but `OutcomeUnknown` promises it. The connection is cut at each
 /// moment, and the answer is compared with what really happened.
+///
+/// The test counts the requests of a call to cut at the right one. It
+/// counts well when *Locate* by the label answers only the keys that have
+/// it. Cosmian KMS 5.30.0 ignores a vendor attribute in *Locate*, so with
+/// `"label": "vendor"` against it the count is wrong and the test fails.
 #[test]
 #[ignore = "needs a KMIP server: its settings in KMIPKIT_BRIDGE_SETTINGS"]
 fn a_cut_connection_is_unavailable_only_if_nothing_can_have_changed() {
