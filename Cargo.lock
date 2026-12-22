@@ -321,6 +321,13 @@ dependencies = [
 [[package]]
 name = "kmipkit-plugin-software"
 version = "0.1.0"
+dependencies = [
+ "kmipkit-plugin",
+ "kmipkit-plugin-check",
+ "openssl",
+ "serde_json",
+ "zeroize",
+]
 
 [[package]]
 name = "kmipkit-server"

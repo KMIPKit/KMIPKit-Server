@@ -8,5 +8,20 @@ repository.workspace = true
 license = "AGPL-3.0-only"
 publish = false
 
+# docs/decisions/0016-the-reference-and-the-master-key-of-the-software-plugin.md:
+# the three are in the build already, through kmipkit and xtask.
+[dependencies]
+kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+# All the cryptography: the seal of a reference, the ciphers, the random
+# numbers.
+openssl = "0.10"
+# Reads the settings, which the contract gives as JSON text.
+serde_json = "1"
+# Erases the working copies of key material, on every way out.
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+kmipkit-plugin-check = { path = "../../contract/kmipkit-plugin-check" }
+
 [lints]
 workspace = true
