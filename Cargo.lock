@@ -67,6 +67,9 @@ dependencies = [
 [[package]]
 name = "kmipkit-plugin"
 version = "0.1.0"
+dependencies = [
+ "kmipkit",
+]
 
 [[package]]
 name = "kmipkit-plugin-check"

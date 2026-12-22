@@ -1,3 +1,310 @@
-//! The contract between KMIPKit-Server and a plugin: the trait and its types.
+//! The contract between KMIPKit-Server and a plugin.
 //!
-//! Empty for now: the contract arrives with its own pull request.
+//! KMIPKit-Server is a KMIP server that a vendor adapts to its product with
+//! a plugin. The server carries the protocol, the clients, the permissions,
+//! the catalogue of objects, their states and the audit trail. The plugin
+//! keeps the keys and does the cryptography with them, in its *backend*: an
+//! HSM, another key manager, an encrypted file.
+//!
+//! **This is contract 0.1, a draft.** It may still change, and a change may
+//! break a plugin written for it. It stops being a draft when two plugins
+//! written against real backends have met it.
+//!
+//! # What a plugin writes
+//!
+//! Two traits, and nothing else: the server knows no other definition.
+//!
+//! - [`Plugin`] says who the plugin is and opens the backend.
+//! - [`Backend`] is the open backend. Four of its calls are required. The
+//!   others answer [`ErrorKind::NotSupported`] until the plugin writes
+//!   them, and the plugin declares the ones it wrote in [`Capabilities`].
+//!
+//! The contract is synchronous. It knows nothing of KMIP versions: the
+//! server speaks KMIP 2.0, 2.1 or 3.0 with its client, and always the same
+//! with the plugin. What is KMIP in it (algorithms, masks, attributes) is a
+//! type of [`kmipkit`], which this package re-exports.
+//!
+//! # The rules, in short
+//!
+//! - **The server decides first.** A backend may refuse
+//!   ([`ErrorKind::Denied`]); nothing lets it allow what the server refused.
+//! - **A reference is for ever.** The backend gives the server a
+//!   [`KeyRef`] for each key, and the server gives it back in every call
+//!   about that key, together with the [`ObjectId`] of the object.
+//! - **An error says whether something changed.** Every [`ErrorKind`] but
+//!   [`ErrorKind::OutcomeUnknown`] promises that the backend did nothing.
+//! - **The deadline is the backend's to keep** ([`Context::deadline`]).
+//! - **[`checked`] enforces what does not depend on the plugin**, and
+//!   [`Plugin::open`] returns the backend wrapped in it.
+//! - **A secret is a [`kmipkit::Secret`]**: erased from memory when dropped,
+//!   and never shown by `Debug`.
+//!
+//! The package `kmipkit-plugin-check` has the checker a plugin must pass,
+//! and `kmipkit-plugin-fake` a backend in memory that passes it.
+//!
+//! # Example
+//!
+//! A plugin whose backend keeps imported secrets in memory. A real backend
+//! keeps them where they survive a restart: a reference is for ever.
+//!
+//! ```
+//! use std::collections::HashMap;
+//! use std::sync::Mutex;
+//! use std::time::{Duration, Instant};
+//!
+//! use kmipkit_plugin::kmipkit::Secret;
+//! use kmipkit_plugin::kmipkit::spec::{CryptographicUsageMask, ProtectionStorageMask};
+//! use kmipkit_plugin::{
+//!     checked, Backend, BackendError, Call, Capabilities, Config, Context, Created, Destroyed,
+//!     ErrorKind, Health, ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Material, ObjectId,
+//!     Plugin, PluginInfo, RequestId, Storage, Support,
+//! };
+//!
+//! struct Vault;
+//!
+//! impl Plugin for Vault {
+//!     fn info(&self) -> PluginInfo {
+//!         PluginInfo::new("vault", "Example Corp", "0.1.0")
+//!     }
+//!
+//!     fn open(&self, _config: &Config) -> Result<Box<dyn Backend>, BackendError> {
+//!         // Wrapped: what the backend does not declare never reaches it.
+//!         Ok(checked(Box::new(OpenVault { keys: Mutex::new(HashMap::new()) })))
+//!     }
+//! }
+//!
+//! struct OpenVault {
+//!     keys: Mutex<HashMap<Vec<u8>, (KeySpec, Secret<Vec<u8>>)>>,
+//! }
+//!
+//! impl OpenVault {
+//!     /// A call that arrives after its deadline does nothing.
+//!     fn in_time(ctx: &Context<'_>) -> Result<(), BackendError> {
+//!         if ctx.remaining().is_zero() {
+//!             return Err(BackendError::new(ErrorKind::Unavailable, "the deadline had passed"));
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//!
+//! impl Backend for OpenVault {
+//!     fn capabilities(&self) -> Capabilities {
+//!         let mut capabilities =
+//!             Capabilities::new(Storage::Resident, ProtectionStorageMask::SOFTWARE, 4, 1 << 20);
+//!         capabilities.supports = vec![Support::new(Call::ImportKey)];
+//!         capabilities
+//!     }
+//!
+//!     fn health(&self, _deadline: Instant) -> Health {
+//!         Health::Ok
+//!     }
+//!
+//!     fn import_key(&self, ctx: &Context<'_>, req: &ImportKey) -> Result<Created, BackendError> {
+//!         Self::in_time(ctx)?;
+//!         // The first byte of a reference is the version of its format.
+//!         let mut reference = vec![1];
+//!         reference.extend_from_slice(req.id.0.as_bytes());
+//!         let mut keys = self.keys.lock().unwrap();
+//!         keys.insert(reference.clone(), (req.spec.clone(), req.material.bytes.clone()));
+//!         Ok(Created::new(KeyRef(reference), KeyFacts::new(req.spec.clone(), false)))
+//!     }
+//!
+//!     fn describe_key(
+//!         &self,
+//!         ctx: &Context<'_>,
+//!         _id: &ObjectId,
+//!         key: &KeyRef,
+//!     ) -> Result<KeyFacts, BackendError> {
+//!         Self::in_time(ctx)?;
+//!         match self.keys.lock().unwrap().get(&key.0) {
+//!             Some((spec, _)) => Ok(KeyFacts::new(spec.clone(), false)),
+//!             None => Err(BackendError::new(ErrorKind::KeyNotFound, "no such key")),
+//!         }
+//!     }
+//!
+//!     fn destroy_key(
+//!         &self,
+//!         ctx: &Context<'_>,
+//!         _id: &ObjectId,
+//!         key: &KeyRef,
+//!     ) -> Result<Destroyed, BackendError> {
+//!         Self::in_time(ctx)?;
+//!         // Destroying a key that is gone already is not an error.
+//!         self.keys.lock().unwrap().remove(&key.0);
+//!         Ok(Destroyed::Now)
+//!     }
+//! }
+//!
+//! // What the server does with it.
+//! let backend = Vault.open(&Config::new("{}"))?;
+//! let ctx = Context::new(RequestId([0; 16]), Instant::now() + Duration::from_secs(10));
+//! let id = ObjectId("3f6c".to_owned());
+//! let request = ImportKey::new(
+//!     id.clone(),
+//!     KeySpec::new(KeyClass::SecretData, None, 64),
+//!     CryptographicUsageMask::default(),
+//!     false,
+//!     Material::clear(KeyClass::SecretData, b"password"),
+//! );
+//!
+//! let created = backend.import_key(&ctx, &request)?;
+//! assert_eq!(backend.describe_key(&ctx, &id, &created.key)?, created.facts);
+//! // Not written, so not declared, so refused before the backend sees it.
+//! assert_eq!(backend.random(&ctx, 16).unwrap_err().kind, ErrorKind::NotSupported);
+//! // A secret does not show in a debug text.
+//! assert!(!format!("{request:?}").contains("112"));
+//!
+//! assert_eq!(backend.destroy_key(&ctx, &id, &created.key)?, Destroyed::Now);
+//! assert_eq!(backend.destroy_key(&ctx, &id, &created.key)?, Destroyed::Now);
+//! let gone = backend.describe_key(&ctx, &id, &created.key).unwrap_err();
+//! assert_eq!(gone.kind, ErrorKind::KeyNotFound);
+//! # Ok::<(), BackendError>(())
+//! ```
+
+mod backend;
+mod checked;
+mod error;
+mod types;
+
+pub use kmipkit;
+
+pub use backend::{Backend, Plugin};
+pub use checked::checked;
+pub use error::{BackendError, ErrorKind};
+pub use types::*;
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use kmipkit::protocol::attributes::CryptographicParameters;
+    use kmipkit::spec::{CryptographicUsageMask, ProtectionStorageMask};
+
+    use super::*;
+
+    /// A backend with the four required calls and nothing else.
+    struct Bare;
+
+    impl Backend for Bare {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::new(Storage::Resident, ProtectionStorageMask::SOFTWARE, 1, 1024)
+        }
+        fn health(&self, _: Instant) -> Health {
+            Health::Ok
+        }
+        fn describe_key(
+            &self,
+            _: &Context<'_>,
+            _: &ObjectId,
+            _: &KeyRef,
+        ) -> Result<KeyFacts, BackendError> {
+            Err(BackendError::new(ErrorKind::KeyNotFound, "no keys"))
+        }
+        fn destroy_key(
+            &self,
+            _: &Context<'_>,
+            _: &ObjectId,
+            _: &KeyRef,
+        ) -> Result<Destroyed, BackendError> {
+            Ok(Destroyed::Now)
+        }
+    }
+
+    fn secret_key() -> Material {
+        Material::clear(KeyClass::Symmetric, vec![0xA5; 32])
+    }
+
+    /// 0xA5 is 165: neither form may appear in a debug text.
+    fn shows_the_secret(text: &str) -> bool {
+        text.contains("165") || text.to_lowercase().contains("a5")
+    }
+
+    #[test]
+    fn the_calls_a_plugin_did_not_write_are_not_supported() {
+        let ctx = Context::new(RequestId([0; 16]), Instant::now() + Duration::from_secs(5));
+        let (id, key) = (ObjectId("id".to_owned()), KeyRef(vec![1]));
+        let spec = KeySpec::new(KeyClass::Symmetric, None, 256);
+        let usage = CryptographicUsageMask::default();
+        let create = CreateKey::new(id.clone(), spec.clone(), usage, false);
+        let import = ImportKey::new(id.clone(), spec, usage, false, secret_key());
+        let parameters = CryptographicParameters::new();
+        let crypt = Crypt::new(Direction::Encrypt, &parameters, b"data");
+        let attributes = AttributeChange::new(Vec::new(), Vec::new());
+        fn kind<T>(result: Result<T, BackendError>) -> Option<ErrorKind> {
+            result.err().map(|error| error.kind)
+        }
+        let kinds = [
+            kind(Bare.create_key(&ctx, &create)),
+            kind(Bare.import_key(&ctx, &import)),
+            kind(Bare.export_key(&ctx, &id, &key)),
+            kind(Bare.set_state(&ctx, &id, &key, &StateChange::Activate)),
+            kind(Bare.set_attributes(&ctx, &id, &key, &attributes)),
+            kind(Bare.crypt(&ctx, &id, &key, &crypt)),
+            kind(Bare.random(&ctx, 8)),
+            kind(Bare.list_keys(&ctx, None, 10)),
+            kind(Bare.find_key(&ctx, &id)),
+            kind(Bare.refresh_ref(&ctx, &id, &key)),
+        ];
+        assert_eq!(kinds, [Some(ErrorKind::NotSupported); 10]);
+    }
+
+    #[test]
+    fn debug_shows_no_secret() {
+        let spec = KeySpec::new(KeyClass::Symmetric, None, 256);
+        let usage = CryptographicUsageMask::default();
+        let import = ImportKey::new(ObjectId("id".to_owned()), spec, usage, true, secret_key());
+        assert!(!shows_the_secret(&format!("{import:?}")));
+        assert!(format!("{import:?}").contains("<redacted>"));
+
+        let crypted = Crypted::new(vec![0xA5; 32]);
+        assert!(!shows_the_secret(&format!("{crypted:?}")));
+
+        let parameters = CryptographicParameters::new();
+        let data = [0xA5; 32];
+        let mut crypt = Crypt::new(Direction::Encrypt, &parameters, &data);
+        crypt.aad = Some(&data);
+        let text = format!("{crypt:?}");
+        assert!(!shows_the_secret(&text), "{text}");
+        assert!(text.contains("<32 bytes>"));
+
+        // The settings of a plugin may hold a password.
+        let config = Config::new(r#"{"pin": "a5a5"}"#);
+        assert!(!shows_the_secret(&format!("{config:?}")));
+        assert_eq!(config.settings.as_str(), r#"{"pin": "a5a5"}"#);
+
+        // What only the plugin understands shows its length: a reference
+        // may be a wrapped key.
+        assert_eq!(
+            format!("{:?}", KeyRef(vec![0xA5; 40])),
+            "KeyRef(<40 bytes>)"
+        );
+        assert_eq!(
+            format!("{:?}", StreamRef(vec![0xA5; 8])),
+            "StreamRef(<8 bytes>)"
+        );
+        assert_eq!(format!("{:?}", Cursor(vec![0xA5; 2])), "Cursor(<2 bytes>)");
+    }
+
+    #[test]
+    fn a_context_starts_as_the_server_itself_and_counts_down() {
+        let ctx = Context::new(
+            RequestId([0xAB; 16]),
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert_eq!(ctx.tenant, "default");
+        assert_eq!(ctx.client, None);
+        assert!(ctx.must.is_empty());
+        assert!(ctx.remaining() > Duration::from_secs(50));
+        assert_eq!(ctx.request.to_string(), "ab".repeat(16));
+
+        let late = Context::new(RequestId([0; 16]), Instant::now());
+        assert_eq!(late.remaining(), Duration::ZERO);
+    }
+
+    #[test]
+    fn this_package_is_contract_0_1() {
+        assert_eq!(CONTRACT.to_string(), "0.1");
+        assert_eq!(PluginInfo::new("p", "v", "1").contract, [CONTRACT]);
+        assert_eq!(Config::new("{}").core, CONTRACT);
+    }
+}
