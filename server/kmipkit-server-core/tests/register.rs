@@ -220,8 +220,13 @@ fn register_refuses_what_it_would_not_keep_and_makes_nothing() {
     // What the server sets from the object may be said, if it is the same.
     let same = vec![usage(), Attribute::CryptographicLength(256)];
     lab.register(V21, &key(), same).unwrap();
-    // A private key: not yet.
-    let private = ManagedObject::PrivateKey(KeyBlock::new(KeyFormatType::Pkcs8, KEY.to_vec()));
+    // A private key in a format of another kind of key (`formats.rs` has
+    // the keys this server reads).
+    let private = ManagedObject::PrivateKey(KeyBlock::raw(
+        KEY.to_vec(),
+        CryptographicAlgorithm::Rsa,
+        2048,
+    ));
     assert_eq!(
         reason(&private, vec![usage()]),
         ResultReason::FeatureNotSupported

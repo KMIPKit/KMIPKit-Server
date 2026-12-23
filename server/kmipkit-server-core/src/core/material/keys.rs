@@ -21,9 +21,9 @@
 //!
 //! - Bytes longer than [`MOST_DER`] and a number longer than
 //!   [`MOST_NUMBER`] are not given to OpenSSL at all.
-//! - An RSA private key passes `RSA_check_key`: its primes are primes,
-//!   their product is the modulus, and the exponents and the three values
-//!   of the Chinese remainder theorem are those of the primes.
+//! - An RSA private key has two primes and passes `RSA_check_key`: its
+//!   primes are primes, their product is the modulus, and the exponents
+//!   and the three values of the Chinese remainder theorem are theirs.
 //! - A DSA key has the parameters of FIPS 186-4, section 4.1: `p` and `q`
 //!   prime, `q` a divisor of `p - 1`, `g` of order `q`; its private number
 //!   is between 0 and `q`, and its public one is of order `q` too.
@@ -54,26 +54,30 @@ use openssl::rsa::{Rsa, RsaPrivateKeyBuilder};
 use crate::core::catalogue_refusal;
 use crate::core::operations::refusal;
 
-/// The sizes of the keys this server reads, in bits: those OpenSSL itself
-/// uses a key of (`OPENSSL_RSA_MAX_MODULUS_BITS` and
-/// `OPENSSL_DSA_MAX_MODULUS_BITS`), and no smaller than it makes one.
+/// The sizes of the keys this server reads, in bits.
 ///
-/// The largest is also what a key costs to check: about ten seconds of
-/// the thread of its connection for an RSA key of 16384 bits, and a fifth
-/// of a second for one of 4096.
-const RSA_BITS: RangeInclusive<i32> = 512..=16384;
-const DSA_BITS: RangeInclusive<i32> = 512..=10000;
+/// The least is the least OpenSSL makes a key of. The most is what a key
+/// costs to check, which is the test of its primes (`BN_check_prime`, 64
+/// rounds of Miller-Rabin and 128 above 2048 bits) and grows with the cube
+/// of their size: a prime of 2048 bits took 0.1 seconds on the machine
+/// this was written on, one of 3072 took 0.65 and one of 4096 took 1.5.
+/// So an RSA key of 8192 bits takes some three seconds of the thread of
+/// its connection, and a DSA key of 3072 bits, the largest of FIPS 186-4,
+/// less than one. OpenSSL itself uses keys of up to 16384 and 10000 bits,
+/// which would take eight times as long (decision 0025).
+const RSA_BITS: RangeInclusive<i32> = 512..=8192;
+const DSA_BITS: RangeInclusive<i32> = 512..=3072;
 
 /// The most bytes of a number of a key: those of the largest modulus, and
 /// the eight a Big Integer may be padded with (KMIP 2.1, section 10.1.2).
-const MOST_NUMBER: usize = 16384 / 8 + 8;
+const MOST_NUMBER: usize = 8192 / 8 + 8;
 
 /// The most bytes of a key in DER: the *PKCS#8* of the largest RSA key
-/// has some 9400. OpenSSL computes the public number of a DSA key while
+/// has some 4700. OpenSSL computes the public number of a DSA key while
 /// it reads its *PKCS#8*, with numbers of any size, before anything here
-/// can look at them: with 12 KiB of them that takes what the largest RSA
-/// key takes to check, and no more.
-const MOST_DER: usize = 12 * 1024;
+/// can look at them: with 6 KiB of them that took 1.4 seconds, less than
+/// the largest RSA key takes to check.
+const MOST_DER: usize = 6 * 1024;
 
 /// The algorithms whose keys are read, and the formats each half is given
 /// in, its default first.
@@ -318,31 +322,28 @@ fn rsa_of_numbers(material: &KeyMaterial) -> Result<Rsa<Private>, Refusal> {
     built.map_err(|_| not_a_key(what))
 }
 
-/// Whether an RSA private key is one: `RSA_check_key`, and two primes.
+/// Whether an RSA private key is one: two primes whose product is its
+/// modulus, and `RSA_check_key`.
 fn rsa_checked(rsa: &Rsa<Private>, what: &str) -> Result<(), Refusal> {
     in_range(rsa.n().num_bits(), RSA_BITS, "an RSA key")?;
-    // An answer that is not "yes" is a key that is not one, whatever
-    // OpenSSL says of it.
-    if !rsa.check_key().unwrap_or(false) {
-        return Err(not_a_key(what));
-    }
-    // A key of more than two primes (RFC 8017, appendix A.1.2,
-    // `otherPrimeInfos`) passes that check, and a Transparent RSA Private
-    // Key has no place for the others: it would not come back whole.
+    // Before the primes are tested, which is what costs: no prime is
+    // longer than the modulus then. It also refuses a key of more than
+    // two primes (RFC 8017, appendix A.1.2, `otherPrimeInfos`), which
+    // would pass the check of OpenSSL: a Transparent RSA Private Key has
+    // no place for the others, and it would not come back whole.
     let two = (|| {
         let (Some(p), Some(q)) = (rsa.p(), rsa.q()) else {
             return Ok(false);
         };
-        let (mut ctx, mut product) = (BigNumContext::new()?, BigNum::new()?);
+        let (mut ctx, mut product) = (BigNumContext::new()?, Number::new()?);
         product.checked_mul(p, q, &mut ctx)?;
-        Ok::<_, ErrorStack>(product == *rsa.n())
+        Ok::<_, ErrorStack>(**product == *rsa.n())
     })();
-    match two.map_err(failed)? {
+    // An answer that is not "yes" is a key that is not one, whatever
+    // OpenSSL says of it.
+    match two.map_err(failed)? && rsa.check_key().unwrap_or(false) {
         true => Ok(()),
-        false => {
-            let why = "this server registers no RSA key of more than two primes";
-            Err(refusal(ResultReason::FeatureNotSupported, why))
-        }
+        false => Err(not_a_key(what)),
     }
 }
 
@@ -470,15 +471,17 @@ pub(super) fn private_key(
         ) => PKey::from_dsa(dsa_of_numbers(material)?).map_err(failed)?,
         _ => return Err(not_taken(format, "a private key")),
     };
-    let what = "a private key";
     match key.id() {
-        Id::RSA => rsa_checked(&key.rsa().map_err(failed)?, "an RSA private key")?,
+        Id::RSA => {
+            let what = "an RSA private key of two primes";
+            rsa_checked(&key.rsa().map_err(failed)?, what)?;
+        }
         Id::DSA => {
             let dsa = key.dsa().map_err(failed)?;
             dsa_checked(&dsa, Some(dsa.priv_key()), "a DSA private key")?;
         }
         _ => {
-            let why = format!("this server registers {what} of RSA or of DSA");
+            let why = "this server registers a private key of RSA or of DSA";
             return Err(refusal(ResultReason::FeatureNotSupported, why));
         }
     }
@@ -935,8 +938,44 @@ mod tests {
             // An even modulus, one of too few bits, and one too long.
             rsa_public(&even, &numbers[2]),
             rsa_public(&[0x7F; 32], &numbers[2]),
+            rsa_public(&[0x7F; MOST_NUMBER], &numbers[2]),
             rsa_public(&[0x7F; MOST_NUMBER + 1], &numbers[2]),
         ] {
+            assert_eq!(reason(refused), ResultReason::InvalidField);
+        }
+    }
+
+    /// An RSA key of 1024 bits and three primes, made for this test with
+    /// `openssl genrsa -primes 3 -traditional 1024` and used nowhere: its
+    /// PKCS#1, which has its third prime in `otherPrimeInfos`.
+    const THREE_PRIMES: &str = concat!(
+        "3082027d020101028181009baf24fce04016176e73858e51b7af013edd6a613bb2e4c66b8664f230912ceeba",
+        "084c20230ef141886393242b97eb120e8cf64edf7c1cdb4a260297a112c23d394b79e5ff346a72473c80947a",
+        "e6e3a8fce2ed8140097ecc5a6ed3b6212fe6a1f168a6afc598ad1d6cdf680688bceb9f2e11c960323febe16b",
+        "9ffe084c6ef6350203010001028180158648a1e1cb5a8290d5ce00585202133502dde365a29d38c5c3060fea",
+        "21184a4554425a2b1eb4c26fbdfab5b174fbd36b3de93d6c3f4a7b05ea730302a1a2422a0479a50df5fcf97f",
+        "74ac81fd4b070fb36269b1370d82d2527b00572a7a9044bdd9480d160d1b4877c08f943a5fe667f1ede61df2",
+        "06aea99c2192f141c770c1022b301317704cd6ecea2db25abe6823d18b6dde29350fa781e6c451bd56e539bd",
+        "78de7f7eef0315c20169794f022b1a08a3d12a833a43d8f2526178e5fe7e2305580a344f3a263d6113822b60",
+        "953af28fb4d559b3b220b73e4b022b264f105e6cdcd7edc47c5bd35f292bd1efbb191b2f5e4c25984b8a95b4",
+        "144ee8026596c0dfb476e4a92801022b036d67c3bdc910fea5ad21535bcb4bb9e77a68a0cf4a2ee9a1e309e2",
+        "753b7dea08cd0a8d9c05a049d65609022b058da55e58cbb6c97d526b9a8082b62af450b6124f32479a2d5c11",
+        "87025491cee3b6098b67f929feed12ae30818a308187022b1fd8266741887892ad222b2f2d01670fd0266b0d",
+        "ddd83dbf326b65ffd1e3d2d9d87e20fa27feb3ac96fcd1022b016fb26bbddcf5f347b3ded6c5e4e64d244a57",
+        "51cccbd01d2b9d0480c16ad13bda33f630d254feadae31c1022b0f469f0ea08dac4013d4871b7f05e185a4ad",
+        "77d8b830336d7ec8f70efda0994f122f7422337d37a17fd822",
+    );
+
+    #[test]
+    fn a_key_of_three_primes_is_not_registered() {
+        let digit = |at: usize| u8::from_str_radix(&THREE_PRIMES[at..at + 2], 16).unwrap();
+        let pkcs1: Vec<u8> = (0..THREE_PRIMES.len()).step_by(2).map(digit).collect();
+        // OpenSSL reads it, and says it is a key.
+        let rsa = Rsa::private_key_from_der(&pkcs1).unwrap();
+        assert!(rsa.check_key().unwrap());
+        let pkcs8 = PKey::from_rsa(rsa).unwrap().private_key_to_pkcs8().unwrap();
+        for (format, der) in [(KeyFormatType::Pkcs1, pkcs1), (KeyFormatType::Pkcs8, pkcs8)] {
+            let refused = private_key(format.into(), &bytes(der));
             assert_eq!(reason(refused), ResultReason::InvalidField);
         }
     }
@@ -973,7 +1012,8 @@ mod tests {
         wrong[7] = vec![1];
         let refused = private_key(TRANSPARENT.into(), &transparent(&wrong, [true; 8]));
         let message = refused.err().unwrap().message;
-        assert_eq!(message, "the Key Material is not an RSA private key");
+        let expected = "the Key Material is not an RSA private key of two primes";
+        assert_eq!(message, expected);
 
         let material = private_material(&key, TRANSPARENT.into()).unwrap();
         let shown = format!("{material:?}");

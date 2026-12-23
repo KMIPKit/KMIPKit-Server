@@ -698,8 +698,9 @@ impl Core {
             first!(said, CryptographicAlgorithm).or(first!(given, CryptographicAlgorithm));
         let length = first!(said, CryptographicLength).or(first!(given, CryptographicLength));
         let usage = first!(given, CryptographicUsageMask);
-        // Section 6.1.43: a key is registered with the three; the first
-        // two may be in its Key Block.
+        // Section 6.1.43, table 293: a key is registered with the three;
+        // the first two may be in its Key Block. The request says them
+        // even where the server reads them in the key.
         let what = match brought.object_type {
             ObjectType::SymmetricKey => Some("a symmetric key"),
             ObjectType::PublicKey => Some("a public key"),
@@ -707,9 +708,23 @@ impl Core {
             _ => None,
         };
         if let Some(what) = what {
+            let block = request.object.key_block();
+            let lacks = |in_block: bool, tag: Tag| {
+                !in_block && !request.attributes.iter().any(|said| said.tag() == tag)
+            };
+            let in_block = (
+                block.is_some_and(|block| block.cryptographic_algorithm.is_some()),
+                block.is_some_and(|block| block.cryptographic_length.is_some()),
+            );
             let needs = [
-                (algorithm.is_none(), "Cryptographic Algorithm"),
-                (length.is_none(), "Cryptographic Length"),
+                (
+                    lacks(in_block.0, Tag::CryptographicAlgorithm),
+                    "Cryptographic Algorithm",
+                ),
+                (
+                    lacks(in_block.1, Tag::CryptographicLength),
+                    "Cryptographic Length",
+                ),
                 (usage.is_none(), "Cryptographic Usage Mask"),
             ];
             if let Some((_, name)) = needs.iter().find(|(lacks, _)| *lacks) {
