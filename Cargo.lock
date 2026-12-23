@@ -507,6 +507,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmipkit-plugin-example"
+version = "0.1.0"
+dependencies = [
+ "kmipkit-plugin",
+ "kmipkit-plugin-check",
+ "kmipkit-plugin-process",
+ "serde_json",
+]
+
+[[package]]
 name = "kmipkit-plugin-fake"
 version = "0.1.0"
 dependencies = [
@@ -552,6 +562,14 @@ dependencies = [
  "openssl",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "kmipkit-plugin-software-process"
+version = "0.1.0"
+dependencies = [
+ "kmipkit-plugin-process",
+ "kmipkit-plugin-software",
 ]
 
 [[package]]
