@@ -15,7 +15,7 @@ use kmipkit::spec::{KeyFormatType, ObjectType, State};
 use super::{
     Attribute, AuditLine, Condition, FailingStore, JournalEnd, JournalKind, KeyClass, KeyRef,
     Match, Object, ObjectId, RequestId, Search, SearchKey, StateAt, Store, StoreError, Stored,
-    Transaction,
+    Transaction, UNIQUE_NAME,
 };
 
 /// Opens the catalogue of the check with the name of a plugin. Every call
@@ -36,6 +36,7 @@ macro_rules! store_battery {
             a_change_names_the_version_it_read,
             two_changes_at_once_one_wins,
             a_rule_checked_twice_at_once_passes_once,
+            a_name_is_of_one_object,
             a_removed_object_leaves_its_audit,
             tenants_are_apart,
             a_search_matches_every_condition,
@@ -388,14 +389,16 @@ pub fn two_changes_at_once_one_wins(opener: &Opener<'_>) {
 }
 
 /// What a transaction read stays true until it commits: two that check
-/// "nobody has this name" and then take the name cannot both commit.
+/// "nobody has this label" and then take the label cannot both commit.
+/// (A label is an attribute the catalogue knows nothing of: the rule of
+/// a *Name* is its own, [`a_name_is_of_one_object`].)
 pub fn a_rule_checked_twice_at_once_passes_once(opener: &Opener<'_>) {
     let store = open(opener);
-    let by_name = [condition("Name", Match::Text("unique".to_owned()))];
+    let by_name = [condition("Label", Match::Text("unique".to_owned()))];
     let nobody_has_it = search(&by_name);
     let named = |identifier: &str| {
         let mut object = key(identifier);
-        object.attributes = vec![text("Name", "unique")];
+        object.attributes = vec![text("Label", "unique")];
         object
     };
 
@@ -412,6 +415,113 @@ pub fn a_rule_checked_twice_at_once_passes_once(opener: &Opener<'_>) {
         .and_then(|()| second.commit());
     assert_eq!(outcome, Err(StoreError::Conflict));
     assert_eq!(find(store.as_ref(), TENANT, &by_name), [id("first")]);
+}
+
+/// Rule 7: a name is of one object of its tenant that is not destroyed,
+/// whoever owns it, and it is the catalogue that sees to it.
+pub fn a_name_is_of_one_object(opener: &Opener<'_>) {
+    let store = open(opener);
+    let store = store.as_ref();
+    let named = |identifier: &str, owner: &str, names: &[&str]| {
+        let mut object = key(identifier);
+        object.owner = owner.to_owned();
+        object.attributes = names.iter().map(|name| text(UNIQUE_NAME, name)).collect();
+        object
+    };
+    let taken = |tenant: &str, name: &str| change(store, |t| t.name_taken(tenant, name)).unwrap();
+    let replace = |object: &Object| {
+        let version = read(store, TENANT, &object.id).expect("there").version;
+        change(store, |t| t.replace_object(TENANT, version, object))
+    };
+
+    insert(store, TENANT, &named("first", "alice", &["a", "b"]));
+    assert!(taken(TENANT, "a") && taken(TENANT, "b") && !taken(TENANT, "c"));
+    // Of another owner too, and nothing of the transaction is saved.
+    let second = named("second", "mallory", &["c", "b"]);
+    assert_eq!(
+        change(store, |t| t.insert_object(TENANT, &second)),
+        Err(StoreError::NameTaken)
+    );
+    assert_eq!(read(store, TENANT, &second.id), None);
+    assert!(!taken(TENANT, "c"));
+    // Nor twice in one object.
+    let twice = named("twice", "alice", &["d", "d"]);
+    assert_eq!(
+        change(store, |t| t.insert_object(TENANT, &twice)),
+        Err(StoreError::NameTaken)
+    );
+    // Another tenant has its own names, and the same text in another
+    // attribute is no name.
+    insert(store, OTHER_TENANT, &named("theirs", "alice", &["a"]));
+    assert!(!taken(OTHER_TENANT, "b"));
+    let mut other = key("other");
+    other.attributes = vec![text("Comment", "a")];
+    insert(store, TENANT, &other);
+
+    // A change keeps the names of the object, takes one that is free and
+    // not one that is taken.
+    insert(store, TENANT, &named("third", "alice", &["c"]));
+    assert_eq!(replace(&named("third", "alice", &["c", "e"])), Ok(()));
+    assert_eq!(
+        replace(&named("third", "alice", &["c", "a"])),
+        Err(StoreError::NameTaken)
+    );
+    let kept = read(store, TENANT, &id("third")).expect("there").object;
+    assert_eq!(kept, named("third", "alice", &["c", "e"]));
+    assert!(taken(TENANT, "e"));
+    // A name that is left is free.
+    assert_eq!(replace(&named("third", "alice", &["c"])), Ok(()));
+    assert!(!taken(TENANT, "e"));
+
+    // An object that is destroyed keeps its attributes and frees its
+    // names; one that is removed frees them too.
+    let mut destroyed = named("first", "alice", &["a", "b"]);
+    destroyed.state = Enumerated::Known(State::Destroyed);
+    destroyed.key = None;
+    assert_eq!(replace(&destroyed), Ok(()));
+    assert!(!taken(TENANT, "a"));
+    assert_eq!(replace(&named("third", "alice", &["c", "a"])), Ok(()));
+    let by_name = [condition(UNIQUE_NAME, Match::Text("a".to_owned()))];
+    let mut found = find(store, TENANT, &by_name);
+    found.sort();
+    assert_eq!(found, [id("first"), id("third")]);
+    let version = read(store, TENANT, &id("third")).expect("there").version;
+    change(store, |t| t.delete_object(TENANT, version, &id("third"))).expect("removed");
+    assert!(!taken(TENANT, "a") && !taken(TENANT, "c"));
+
+    // Two at once, neither of which looked: one is saved.
+    let barrier = Barrier::new(2);
+    let outcomes: Vec<Result<(), StoreError>> = std::thread::scope(|scope| {
+        let racers: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|identifier| {
+                let object = named(identifier, "alice", &["raced"]);
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut transaction = store.begin()?;
+                    barrier.wait();
+                    transaction.insert_object(TENANT, &object)?;
+                    transaction.commit()
+                })
+            })
+            .collect();
+        let joined = racers
+            .into_iter()
+            .map(|racer| racer.join().expect("joined"));
+        joined.collect()
+    });
+    let saved = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+    assert_eq!(saved, 1, "{outcomes:?}");
+    let lost = outcomes.iter().find(|outcome| outcome.is_err());
+    assert!(
+        matches!(
+            lost,
+            Some(Err(StoreError::NameTaken | StoreError::Conflict))
+        ),
+        "{outcomes:?}"
+    );
+    let by_name = [condition(UNIQUE_NAME, Match::Text("raced".to_owned()))];
+    assert_eq!(find(store, TENANT, &by_name).len(), 1);
 }
 
 /// Removing an object removes its attributes, and leaves its audit lines.
@@ -519,8 +629,8 @@ pub fn a_search_matches_every_condition(opener: &Opener<'_>) {
     let make = |identifier: &str, name: &str, date: i64, mask: i64| {
         let mut object = key(identifier);
         object.attributes = vec![
-            text("Name", name),
-            text("Name", &format!("alias of {identifier}")),
+            text("Label", name),
+            text("Label", &format!("alias of {identifier}")),
             number("Activation Date", date),
             number("Cryptographic Usage Mask", mask),
             Attribute {
@@ -535,19 +645,19 @@ pub fn a_search_matches_every_condition(opener: &Opener<'_>) {
     make("b", "blue", 200, 0b0100);
     make("c", "red", 300, 0b0111);
     let found = |conditions: &[Condition]| found(store.as_ref(), &search(conditions));
-    let red = || condition("Name", Match::Text("red".to_owned()));
+    let red = || condition("Label", Match::Text("red".to_owned()));
 
     assert_eq!(found(&[]), ["c", "b", "a"]);
     assert_eq!(found(&[red()]), ["c", "a"]);
     // Any value of an attribute with several.
     assert_eq!(
-        found(&[condition("Name", Match::Text("alias of b".to_owned()))]),
+        found(&[condition("Label", Match::Text("alias of b".to_owned()))]),
         ["b"]
     );
     // Whole and exact: not a part, not another case, not another attribute.
     for miss in ["re", "Red", "red ", "alias"] {
         assert_eq!(
-            found(&[condition("Name", Match::Text(miss.to_owned()))]),
+            found(&[condition("Label", Match::Text(miss.to_owned()))]),
             [""; 0],
             "{miss:?}"
         );
@@ -637,7 +747,7 @@ pub fn a_search_matches_every_condition(opener: &Opener<'_>) {
     // Together with a condition: every one of them.
     assert_eq!(
         asked(|search| {
-            search.conditions = vec![condition("Name", Match::Text("red".to_owned()))];
+            search.conditions = vec![condition("Label", Match::Text("red".to_owned()))];
             search.left_in = Some(vec![State::PreActive]);
             search.id = Some(id("a"));
         }),
@@ -652,17 +762,17 @@ pub fn a_search_is_of_its_owners_and_in_pages(opener: &Opener<'_>) {
     let store = store.as_ref();
     for number in 0..7 {
         let mut object = key(&format!("a{number}"));
-        object.attributes = vec![text("Name", "shared")];
+        object.attributes = vec![text("Label", "shared")];
         insert(store, TENANT, &object);
         // Between two of alice, one of bob with the same name.
         let mut object = key(&format!("b{number}"));
         object.owner = "bob".to_owned();
-        object.attributes = vec![text("Name", "shared")];
+        object.attributes = vec![text("Label", "shared")];
         insert(store, TENANT, &object);
     }
     let of = |owners: &[&str]| Search {
         owners: owners.iter().map(|owner| (*owner).to_owned()).collect(),
-        ..search(&[condition("Name", Match::Text("shared".to_owned()))])
+        ..search(&[condition("Label", Match::Text("shared".to_owned()))])
     };
     let count = |search: &Search, most| change(store, |t| t.count_objects(TENANT, search, most));
 

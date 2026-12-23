@@ -158,6 +158,10 @@ impl Transaction for FailingTransaction<'_> {
         self.read()?.find_objects(tenant, search)
     }
 
+    fn name_taken(&mut self, tenant: &str, name: &str) -> Result<bool, StoreError> {
+        self.read()?.name_taken(tenant, name)
+    }
+
     fn count_objects(
         &mut self,
         tenant: &str,

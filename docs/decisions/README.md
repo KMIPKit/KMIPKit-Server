@@ -27,3 +27,4 @@ record supersedes the old one and both stay.
 | [0019](0019-a-change-of-state-and-the-backend.md) | A change of state, and the backend | Accepted |
 | [0020](0020-an-object-in-two-parts-and-obliterate.md) | An object in two parts, and Obliterate | Accepted |
 | [0021](0021-locate-a-search-in-the-catalogue.md) | Locate: a search in the catalogue | Accepted |
+| [0022](0022-the-attributes-one-at-a-time.md) | The attributes, one at a time | Accepted |

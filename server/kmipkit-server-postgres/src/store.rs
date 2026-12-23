@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use kmipkit::protocol::Enumerated;
 use kmipkit::spec::{Enumeration, State, Tag};
+use kmipkit_server_core::store::UNIQUE_NAME;
 use kmipkit_server_core::store::{
     Attribute, AuditLine, Audited, JournalEnd, JournalEntry, JournalId, JournalKind, KeyClass,
     KeyRef, Match, Object, ObjectId, RequestId, Search, SearchKey, Store, StoreError, Stored,
@@ -164,7 +165,8 @@ impl Transaction for PgTransaction<'_> {
                 ],
             );
             done.map_err(error)?;
-            insert_attributes(client, tenant, object)
+            insert_attributes(client, tenant, object)?;
+            insert_names(client, tenant, object)
         })
     }
 
@@ -235,7 +237,19 @@ impl Transaction for PgTransaction<'_> {
             client
                 .execute(sql::DELETE_ATTRIBUTES, &[&tenant, &object.id.0])
                 .map_err(error)?;
-            insert_attributes(client, tenant, object)
+            client
+                .execute(sql::DELETE_NAMES, &[&tenant, &object.id.0])
+                .map_err(error)?;
+            insert_attributes(client, tenant, object)?;
+            insert_names(client, tenant, object)
+        })
+    }
+
+    fn name_taken(&mut self, tenant: &str, name: &str) -> Result<bool, StoreError> {
+        self.step(|client| {
+            text("a name", name)?;
+            let found = client.query_opt(sql::NAME_TAKEN, &[&tenant, &name]);
+            Ok(found.map_err(error)?.is_some())
         })
     }
 
@@ -575,6 +589,25 @@ fn insert_attributes(client: &mut Client, tenant: &str, object: &Object) -> Resu
     Ok(())
 }
 
+/// The names of an object that no other object of its tenant may have
+/// (`store`, rule 7): one row for each, whose key refuses a second.
+fn insert_names(client: &mut Client, tenant: &str, object: &Object) -> Result<(), StoreError> {
+    if matches!(
+        object.state.known(),
+        Some(State::Destroyed | State::DestroyedCompromised)
+    ) {
+        return Ok(());
+    }
+    for attribute in &object.attributes {
+        if let (UNIQUE_NAME, SearchKey::Text(name)) = (attribute.name.as_str(), &attribute.key) {
+            client
+                .execute(sql::INSERT_NAME, &[&tenant, name, &object.id.0])
+                .map_err(error)?;
+        }
+    }
+    Ok(())
+}
+
 /// What a search compares with that is not in the search as PostgreSQL
 /// takes it: the numbers of its states and of its type, and its page.
 struct Sought {
@@ -871,6 +904,7 @@ fn error(failure: postgres::Error) -> StoreError {
         match database.constraint() {
             Some("objects_id" | "objects_tenant_id") => return StoreError::AlreadyExists,
             Some("journal_one_open") => return StoreError::Busy,
+            Some("names_unique") => return StoreError::NameTaken,
             _ => {}
         }
     }

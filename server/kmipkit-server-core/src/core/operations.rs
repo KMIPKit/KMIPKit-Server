@@ -14,7 +14,7 @@ use kmipkit::protocol::{Enumerated, Error as Unreadable, Identifier};
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{
     CryptographicAlgorithm, CryptographicUsageMask, Enumeration, KeyFormatType, KeyWrapType,
-    ObjectType, ResultReason, State, Tag, UniqueIdentifier,
+    ObjectType, ProtectionStorageMask, ResultReason, State, Tag, UniqueIdentifier,
 };
 use kmipkit::ttlv::{Ttlv, Value};
 use kmipkit_plugin::{CreateKey, Created, ImportKey, KeyClass, KeyRef, KeySpec, ObjectId};
@@ -54,6 +54,7 @@ macro_rules! first {
         })
     };
 }
+pub(super) use first;
 
 /// Reads the attributes of a *Create* or of a *Register*
 /// ([`attributes::given`]).
@@ -127,7 +128,7 @@ fn key_wanted(
 // operation makes it, and nothing tells it that a date has come. It gets
 // no such date until a task of the server does that: with the first
 // plugin that keeps State.
-fn no_dates() -> Refusal {
+pub(super) fn no_dates() -> Refusal {
     let why = "the backend keeps the state of its keys, and this server does not move it by a \
                date yet";
     refusal(ResultReason::FeatureNotSupported, why)
@@ -140,8 +141,18 @@ fn no_masks() -> Refusal {
 
 /// What the client is told when the object changed between the look that
 /// chose how to do what it asks and the doing.
-fn changed() -> Refusal {
+pub(super) fn changed() -> Refusal {
     catalogue_refusal("the object changed meanwhile: ask again")
+}
+
+/// The answer to a *Name* another object has (KMIP 2.1, section 4.32:
+/// "Names SHALL be unique within a given key management server"), which
+/// is among the errors of every operation that gives one. It tells a
+/// client that some object has the name, its own or not: the rule cannot
+/// be kept without saying so.
+pub(super) fn name_taken() -> Refusal {
+    let why = "an object of this server has that Name";
+    refusal(ResultReason::NonUniqueNameAttribute, why)
 }
 
 /// The object a request names: by its *Unique Identifier* or, in KMIP
@@ -224,11 +235,25 @@ impl Core {
                     let why = "the Original Creation Date of a key this server makes is its own";
                     return Err(refusal(ResultReason::AttributeReadOnly, why));
                 }
+                // Section 4.46: with one in a Create "the server SHALL use
+                // a random number generator that matches", or "fail the
+                // request". Which one the backend uses is not known here,
+                // so only the one that says nothing matches.
+                let generator = first!(wanted.given, RandomNumberGenerator);
+                if generator.is_some_and(|asked| asked != attributes::unknown_generator()) {
+                    let why = "this server does not choose the random number generator of its \
+                               backend";
+                    return Err(refusal(ResultReason::FeatureNotSupported, why));
+                }
                 if wanted.dated && self.keeps_state() {
                     return Err(no_dates());
                 }
                 Ok((wanted, key))
             });
+        let read = read.and_then(|read| {
+            self.names_free(call, &read.0.given)?;
+            Ok(read)
+        });
         let (wanted, (algorithm, bits, usage)) = match read {
             Ok(read) => read,
             Err(refused) => return self.refuse(call, refused),
@@ -252,6 +277,7 @@ impl Core {
         let request = CreateKey::new(id.clone(), spec, usage, wanted.extractable);
         let owner = call.client.to_owned();
         let now = attributes::now();
+        let generator = Tag::RandomNumberGenerator.name();
         let object = |created: &Created| {
             // What the backend made, which is what it was asked for
             // (`checked` sees to it).
@@ -266,6 +292,7 @@ impl Core {
                 // Section 4.38: the server made it, so it is when the
                 // object was first created.
                 Given::OriginalCreationDate(now),
+                Given::RandomNumberGenerator(attributes::unknown_generator()),
             ];
             // Section 4.21: the server has a Digest if the backend gives
             // it one (the contract, `KeyFacts::digests`).
@@ -278,6 +305,8 @@ impl Core {
                 extractable: wanted.extractable && facts.extractable,
                 sensitive: wanted.sensitive,
                 fresh: wanted.fresh,
+                lease: self.settings.lease_time,
+                protection: self.gate.capabilities().protection,
             }));
             // Values of fixed types, and a Digest of the plugin: a row
             // that cannot be written is an attribute less, not a key lost.
@@ -292,7 +321,17 @@ impl Core {
                 format: None,
                 // What a Register of the same key would keep, for Get.
                 public: material::shell_of_a_new_key(algorithm, length),
-                attributes: made.chain(wanted.rows.iter().cloned()).collect(),
+                // The generator is the one written above, which is the
+                // only one a client could ask for.
+                attributes: made
+                    .chain(
+                        wanted
+                            .rows
+                            .iter()
+                            .filter(|row| row.name != generator)
+                            .cloned(),
+                    )
+                    .collect(),
             }
         };
         self.journal_create(
@@ -304,6 +343,41 @@ impl Core {
         )?;
         *call.placeholder = Some(id.0);
         Ok(payload)
+    }
+
+    /// Refuses the names another object has, before anything is made for
+    /// an object that could not be kept. A look and no more: it is the
+    /// catalogue that decides, when the object is written (`store`, rule
+    /// 7), and what was made for an object that loses there is undone.
+    fn names_free(&self, call: &Call<'_>, given: &[Given]) -> Result<(), Refusal> {
+        let mut names = Vec::new();
+        for attribute in given {
+            if let Given::Name(name) = attribute {
+                if names.contains(&name.value.as_str()) {
+                    return Err(name_taken());
+                }
+                names.push(name.value.as_str());
+            }
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        let taken = self.transact(|tx| {
+            for name in &names {
+                if tx.name_taken(TENANT, name)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        });
+        match taken {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(name_taken()),
+            Err(error) => {
+                log::error!("request {}: the catalogue: {error}", call.correlation);
+                Err(catalogue_refusal("the catalogue is not available"))
+            }
+        }
     }
 
     /// The object a client names, for an operation that only reads: as
@@ -381,6 +455,8 @@ impl Core {
             });
             match done {
                 Ok(answer) => return answer,
+                // Nothing of the transaction was saved, its line neither.
+                Err(StoreError::NameTaken) => return self.answer(call, id, Err(name_taken())),
                 Err(StoreError::Busy) if Instant::now() < deadline => {
                     std::thread::sleep(journal::BUSY_EVERY);
                 }
@@ -498,6 +574,10 @@ impl Core {
         let read = RegisterRequest::decode(&call.item.payload, call.version)
             .map_err(invalid)
             .and_then(|request| self.registered(&request));
+        let read = read.and_then(|registered| {
+            self.names_free(call, &registered.wanted.given)?;
+            Ok(registered)
+        });
         let registered = match read {
             Ok(registered) => registered,
             Err(refused) => return self.refuse(call, refused),
@@ -531,6 +611,12 @@ impl Core {
                 extractable,
                 sensitive: wanted.sensitive,
                 fresh: wanted.fresh,
+                lease: self.settings.lease_time,
+                // What the catalogue keeps whole, it keeps in software.
+                protection: match key {
+                    Some(_) => self.gate.capabilities().protection,
+                    None => ProtectionStorageMask::SOFTWARE,
+                },
             }));
             // As in a Create: a row that cannot be written is an
             // attribute less, not an object lost.
@@ -668,12 +754,17 @@ impl Core {
             tx.insert_object(TENANT, object)?;
             tx.audit(TENANT, std::slice::from_ref(&line))
         });
-        kept.map_err(|error| {
-            // The object and its line are saved together or not at all,
-            // and a commit that is cut does not say which.
-            log::error!("request {}: the catalogue: {error}", call.correlation);
-            catalogue_refusal("the catalogue is not available")
-        })
+        match kept {
+            Ok(()) => Ok(()),
+            // Nothing of the transaction was saved, its line neither.
+            Err(StoreError::NameTaken) => self.answer(call, &object.id, Err(name_taken())),
+            Err(error) => {
+                // The object and its line are saved together or not at
+                // all, and a commit that is cut does not say which.
+                log::error!("request {}: the catalogue: {error}", call.correlation);
+                Err(catalogue_refusal("the catalogue is not available"))
+            }
+        }
     }
 
     /// *Get* (KMIP 2.1, section 6.1.19): the object, with its secret if
@@ -851,7 +942,10 @@ struct Registered {
 }
 
 /// The object a client names, if it may see it.
-fn visible<'a>(call: &Call<'_>, stored: Option<&'a Stored>) -> Result<&'a Object, Refusal> {
+pub(super) fn visible<'a>(
+    call: &Call<'_>,
+    stored: Option<&'a Stored>,
+) -> Result<&'a Object, Refusal> {
     let found = stored.map(|stored| (stored.object.owner.as_str(), &stored.object));
     seen(call.permissions, call.client, found)
 }

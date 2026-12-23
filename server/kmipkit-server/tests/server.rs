@@ -191,7 +191,8 @@ impl Drop for Folder {
 /// What the client of the tests may ask for: every operation the server
 /// performs.
 const OPERATIONS: &str = "[DiscoverVersions, Query, Interop, Log, Create, Register, Get, \
-    GetAttributes, Locate, Activate, Revoke, Destroy, Obliterate]";
+    GetAttributes, GetAttributeList, AddAttribute, ModifyAttribute, SetAttribute, \
+    AdjustAttribute, DeleteAttribute, Check, Locate, Activate, Revoke, Destroy, Obliterate]";
 
 /// The example of `docs/configuration.md`, as it is written there.
 fn example() -> String {
@@ -432,8 +433,9 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, the two of the plugin and the seven of the catalogue.
-    assert_eq!(answer.operations.len(), 13);
+    // Its own four, the two of the plugin and the fourteen of the
+    // catalogue.
+    assert_eq!(answer.operations.len(), 20);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -544,18 +546,46 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
 
 /// The OASIS cases the server passes, of the profiles of KMIP 2.0, 2.1 and
 /// 3.0, played by `kmipkit-oasis-player` against the server with the
-/// software plugin: SKFF-M-1 to 4, which create a symmetric key and
-/// destroy it; SKLC-M-1, which reads its attributes in between; and
-/// SKLC-M-2, which activates it, fails to destroy it, and revokes it as
-/// compromised before it destroys it.
+/// software plugin: the Baseline Server but what registers a private key
+/// (BL-M-7, 9, 11 and 13) and what undoes a batch (BL-M-2); the twelve
+/// formats of a symmetric key, SKFF-M; and its life, SKLC-M.
+///
+/// A name that ends in `{}` is played in each version, and another in its
+/// own. **SKFF-M-9-30 is not here**: it expects the answer of *Get
+/// Attribute List* in one order and SKFF-M-10-30, 11 and 12 in another,
+/// the player compares in order, and the server answers the order of the
+/// three (decision 0022).
 ///
 /// The player and the cases are of the repository of KMIPKit, and neither
 /// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
 /// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
 /// of the continuous integration sets both (`CONTRIBUTING.md`).
-const CASES: [&str; 12] = [
-    "BL-M-1", "BL-M-4", "SKFF-M-1", "SKFF-M-2", "SKFF-M-3", "SKFF-M-4", "SKFF-M-5", "SKFF-M-6",
-    "SKFF-M-7", "SKFF-M-8", "SKLC-M-1", "SKLC-M-2",
+const CASES: [&str; 25] = [
+    "BL-M-1-{}",
+    "BL-M-3-{}",
+    "BL-M-4-{}",
+    "BL-M-5-{}",
+    "BL-M-6-{}",
+    "BL-M-8-{}",
+    "BL-M-10-{}",
+    "BL-M-12-{}",
+    "BL-M-14-30",
+    "SKFF-M-1-{}",
+    "SKFF-M-2-{}",
+    "SKFF-M-3-{}",
+    "SKFF-M-4-{}",
+    "SKFF-M-5-{}",
+    "SKFF-M-6-{}",
+    "SKFF-M-7-{}",
+    "SKFF-M-8-{}",
+    "SKFF-M-9-20",
+    "SKFF-M-9-21",
+    "SKFF-M-10-{}",
+    "SKFF-M-11-{}",
+    "SKFF-M-12-{}",
+    "SKLC-M-1-{}",
+    "SKLC-M-2-{}",
+    "SKLC-M-3-{}",
 ];
 
 /// Plays the mandatory cases of each version whose names have one of
@@ -625,31 +655,21 @@ fn played(only: &[String]) -> (Vec<String>, TestCatalogue, String) {
 #[test]
 #[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
 fn the_oasis_cases_of_a_symmetric_key_pass() {
-    let only: Vec<String> = CASES.iter().map(|case| format!("{case}-{{}}")).collect();
-    let (reports, catalogue, log) = played(&only);
-    for report in reports {
+    let (reports, catalogue, log) = played(&CASES.map(str::to_owned));
+    for (report, version) in reports.iter().zip(["20", "21", "30"]) {
         println!("{report}");
-        let all = format!("{0} cases: {0} passed, 0 failed", CASES.len());
+        let of_it = |case: &&&str| case.ends_with("{}") || case.ends_with(version);
+        let cases = CASES.iter().filter(of_it).count();
+        let all = format!("{cases} cases: {cases} passed, 0 failed");
         assert!(report.contains(&all), "{report}");
     }
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
 
-    // Each case made one object in each version, and destroyed it; but
-    // BL-M-4 of KMIP 2.0 and of 2.1, which registers a secret and ends
-    // there.
+    // Nothing is left half done. (Several cases of the Baseline Server
+    // end with their object alive, or compromised: what is left of each
+    // is not counted.)
     let mut sql = catalogue.client();
     let mut count = |query: &str| -> i64 { sql.query_one(query, &[]).unwrap().get(0) };
-    // The key of SKLC-M-2 is Destroyed Compromised, the others Destroyed.
-    let destroyed = "SELECT count(*) FROM objects WHERE state = 5";
-    assert_eq!(count(destroyed), 3 * (CASES.len() as i64 - 1) - 2);
-    let compromised = "SELECT count(*) FROM objects WHERE state = 6";
-    assert_eq!(count(compromised), 3);
-    let kept = "SELECT count(*) FROM objects WHERE key_ref IS NOT NULL AND state = 1";
-    assert_eq!(count(kept), 2);
-    assert_eq!(
-        count("SELECT count(*) FROM objects"),
-        3 * CASES.len() as i64
-    );
     assert_eq!(
         count("SELECT count(*) FROM journal WHERE phase <> 'done'"),
         0
@@ -793,6 +813,13 @@ fn the_plugin_and_the_journal_are_settings_like_any_other() {
     folder.refused(
         &format!("{valid}journal:\n  colour: blue\n"),
         "journal.colour: is not a setting",
+    );
+    // A *Lease Time* is an Interval of KMIP: thirty-two bits.
+    let leased = |value: &str| format!("{valid}objects:\n  lease_time_seconds: {value}\n");
+    assert_eq!(folder.validate(&leased("60")), None);
+    folder.refused(
+        &leased("4294967296"),
+        "objects.lease_time_seconds: must be a whole number",
     );
 }
 

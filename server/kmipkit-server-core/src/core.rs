@@ -24,6 +24,7 @@ use crate::store::{AuditLine, ObjectId, Store, StoreError, Transaction};
 
 // For the battery of the store, which holds a search to `state_at`.
 pub(crate) mod attributes;
+mod change;
 mod journal;
 mod locate;
 mod material;
@@ -63,6 +64,9 @@ pub struct Settings {
     /// Up to how many objects a *Locate* counts to say its *Located
     /// Items*. A search that finds more does not say how many. 10000.
     pub locate_count_most: u32,
+    /// The *Lease Time* of every object: the longest lease the server
+    /// gives, in seconds. 3600.
+    pub lease_time: u32,
 }
 
 impl Default for Settings {
@@ -73,6 +77,7 @@ impl Default for Settings {
             journal_look_for: Duration::from_secs(300),
             locate_most: 1000,
             locate_count_most: 10_000,
+            lease_time: 3600,
         }
     }
 }
@@ -116,6 +121,13 @@ impl Core {
             Operation::Register,
             Operation::Get,
             Operation::GetAttributes,
+            Operation::GetAttributeList,
+            Operation::AddAttribute,
+            Operation::ModifyAttribute,
+            Operation::SetAttribute,
+            Operation::AdjustAttribute,
+            Operation::DeleteAttribute,
+            Operation::Check,
             Operation::Locate,
             Operation::Activate,
             Operation::Revoke,
@@ -331,6 +343,13 @@ impl Operations for Core {
             Some(Operation::Get) => self.get(call),
             Some(Operation::Obliterate) => self.obliterate(call),
             Some(Operation::GetAttributes) => self.get_attributes(call),
+            Some(Operation::GetAttributeList) => self.get_attribute_list(call),
+            Some(Operation::AddAttribute) => self.add_attribute(call),
+            Some(Operation::ModifyAttribute) => self.modify_attribute(call),
+            Some(Operation::SetAttribute) => self.set_attribute(call),
+            Some(Operation::AdjustAttribute) => self.adjust_attribute(call),
+            Some(Operation::DeleteAttribute) => self.delete_attribute(call),
+            Some(Operation::Check) => self.check(call),
             Some(Operation::Locate) => self.locate(call),
             Some(Operation::Activate) => self.activate(call),
             Some(Operation::Revoke) => self.revoke(call),

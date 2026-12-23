@@ -157,3 +157,25 @@ released yet.
   search" in [`docs/objects.md`](docs/objects.md)). The cases BL-M-1,
   BL-M-4 and SKFF-M-5 to SKFF-M-8 of KMIP 2.0, 2.1 and 3.0 pass, in
   continuous integration.
+- The attributes of an object that exists: *Add Attribute*, *Modify
+  Attribute*, *Set Attribute*, *Adjust Attribute*, *Delete Attribute*,
+  *Get Attribute List* and *Check*, with the rules the specification
+  gives each attribute (who may set it, change it and delete it, and
+  whether it has one value) and the error each operation has for each
+  fault. *Extractable* only becomes false and *Sensitive* only becomes
+  true. Every object now has a *Lease Time* (the new setting
+  `objects.lease_time_seconds`, 3600 unless told), a *Protection Storage
+  Mask*, and in KMIP 3.0 an *Object Class*; a key the server makes has a
+  *Random Number Generator*, *Unspecified*. **A *Name* is now of one
+  object of the server that is not destroyed**: a second object with it
+  is answered *Non Unique Name Attribute*, and it is the database that
+  decides. The catalogue has its third schema change, which the server
+  applies when it starts; where a catalogue already had two objects with
+  one name, the older holds it. A client needs each operation among its
+  `operations` (decision 0022, and "A change of an attribute" in
+  [`docs/objects.md`](docs/objects.md)). An attribute the backend keeps
+  is not changed yet. The cases BL-M-3, 5, 6, 8, 10 and 12, SKFF-M-9 to
+  12 and SKLC-M-3 of the three versions and BL-M-14 of KMIP 3.0 pass, in
+  continuous integration, but SKFF-M-9 of KMIP 3.0: its answer of *Get
+  Attribute List* is in another order than that of the three cases after
+  it, and the player compares in order.

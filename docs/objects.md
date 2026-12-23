@@ -3,8 +3,9 @@
 What the server keeps of an object, what a client may give and read, and
 what state an object is in. The reasons are in decisions
 [0018](decisions/0018-attributes-in-one-form-and-a-state-that-is-counted.md),
-[0019](decisions/0019-a-change-of-state-and-the-backend.md) and
-[0020](decisions/0020-an-object-in-two-parts-and-obliterate.md).
+[0019](decisions/0019-a-change-of-state-and-the-backend.md),
+[0020](decisions/0020-an-object-in-two-parts-and-obliterate.md) and
+[0022](decisions/0022-the-attributes-one-at-a-time.md).
 Where the attributes are kept is in [`catalogue.md`](catalogue.md).
 
 Section numbers are those of the KMIP 2.1 specification unless another
@@ -19,6 +20,13 @@ attributes; where they differ, this page says so.
 | *Register* | An object made elsewhere: a symmetric key, a secret datum, an opaque object, a public key, a certificate | 2.0, 2.1, 3.0 |
 | *Get* | The object, with its secret if it has one and it may leave | 2.0, 2.1, 3.0 |
 | *Get Attributes* | The attributes a client names, or all of them when it names none | 2.0, 2.1, 3.0 |
+| *Get Attribute List* | The names of the attributes the object has, each once | 2.0, 2.1, 3.0 |
+| *Add Attribute* | One more attribute, or one more value of an attribute that may have several | 2.0, 2.1, 3.0 |
+| *Modify Attribute* | Another value in the place of one the object has | 2.0, 2.1, 3.0 |
+| *Set Attribute* | The value of an attribute that has one value, whether the object had it or not | 2.0, 2.1, 3.0 |
+| *Adjust Attribute* | A number, a date or an interval made larger or smaller; a truth value or a number negated | 2.0, 2.1, 3.0 |
+| *Delete Attribute* | One value of an attribute, or all of them | 2.0, 2.1, 3.0 |
+| *Check* | Whether the object may be used as the request says: see "A change of an attribute" | 2.0, 2.1, 3.0 |
 | *Locate* | The objects of the client that have the attributes it names: see "A search" | 2.0, 2.1, 3.0 |
 | *Activate* | A Pre-Active object becomes Active | 2.0, 2.1, 3.0 |
 | *Revoke* | The object becomes Compromised, or Deactivated: see "The state" | 2.0, 2.1, 3.0 |
@@ -114,7 +122,8 @@ it, whatever names that identifier is answered *Object Not Found*.
 
 "Client" means a client may give it in the request that makes the object.
 "Server" means only the server sets it: a client that gives one is
-refused.
+refused. What a client may do to it afterwards is in "A change of an
+attribute".
 
 | Attribute | Section | Set by | Values | Notes |
 |---|---|---|---|---|
@@ -142,11 +151,13 @@ refused.
 | Initial Date | 4.25 | Server | One | When the object was made |
 | Key Format Type | 4.26 | Server | One | *Raw* for a key the server made. The format an object was registered in; *X.509* for a certificate and *Opaque* for an opaque object |
 | Key Value Location | 4.27 | Client | Many | |
+| Lease Time | 4.30 | Server | One | The setting `objects.lease_time_seconds`, 3600 unless told. No lease is granted yet |
 | Last Change Date | 4.29 | Server | One | When it was made, and each time an operation changes it |
 | Link | 4.31 | Client | Many | In KMIP 3.0, one attribute for each kind of link. The object it names is not looked for |
-| Name | 4.32 | Client | Many | A structure in KMIP 2.x, a text in 3.0 |
+| Name | 4.32 | Client | Many | A structure in KMIP 2.x, a text in 3.0. Of one object of the server: see "A name" |
 | Never Extractable | 4.33 | Server | One | True if *Extractable* was false from the start |
 | NIST Key Type | 4.34 | Client | Many | |
+| Object Class | 3.0, 4.40 | Server | One | *User*. KMIP 3.0 only |
 | Object Group | 4.35 | Client | Many | KMIP 2.0 and 2.1 only |
 | Object Type | 4.36 | Server | One | |
 | Opaque Data Type | 4.37 | Server | One | The one of the opaque object |
@@ -155,7 +166,9 @@ refused.
 | Protect Stop Date | 4.41 | Client | One | Kept. In KMIP 3.0 it moves the state. Refused when the backend keeps *State* |
 | Protection Level | 4.42 | Client | One | |
 | Protection Period | 4.43 | Client | One | |
+| Protection Storage Mask | 4.44 | Server | One | What the plugin says of itself for a key it keeps; *Software* for an object the catalogue keeps whole |
 | Quantum Safe | 4.45 | Client | One | |
+| Random Number Generator | 4.46 | Server in *Create*; client in *Register* | One | *Unspecified* for a key the server made: the backend cannot say what made it. A *Create* that asks for another is refused. For a registered object, what the client says, then or once with *Add Attribute* |
 | Revocation Reason | 4.47 | Server | One | The reason of the *Revoke*, with its message |
 | Sensitive | 4.55 | Client | One | False unless the client says so |
 | Short Unique Identifier | 4.56 | Server | One | The SHA-256 of the *Unique Identifier* |
@@ -165,11 +178,65 @@ refused.
 | Vendor Attribute | 4.60 | Client | Many | Any *Vendor Identification* of letters, digits, `_` and `.`, but `y`, which is the server's |
 
 Any other attribute of the specification is answered *Unsupported
-Attribute*, the rest of the Baseline Server among them: *Lease Time*,
-*Protection Storage Mask*, *Random Number Generator*, *Key Value
+Attribute*, the rest of the Baseline Server among them: *Key Value
 Present*, the three *X.509 Certificate* structures, the counters and the
 rotation attributes of KMIP 3.0. They arrive with the operations that
 give them a meaning.
+
+## A change of an attribute
+
+Each attribute has the rules of its section of the specification: who
+gives it, whether it has one value or many, and what a client may do to
+it once the object exists.
+
+| What a client may do | Attributes |
+|---|---|
+| Add, change and delete, at any time | Alternative Name, Comment, Contact Information, Cryptographic Parameters, Description, Key Value Location, Link, Name, Object Group, Protection Level, Protection Period, Quantum Safe, Usage Limits, a vendor attribute |
+| Add if the object has none, and change while the state allows | Activation Date (while Pre-Active), Deactivation Date (while Pre-Active or Active), Process Start Date and Protect Stop Date (until the date arrives) |
+| Add if the object has none, and change one way | Extractable (to false), Sensitive (to true) |
+| Add if the object has none, and nothing after | Cryptographic Usage Mask, Fresh, NIST Key Type, Original Creation Date, Random Number Generator |
+| Nothing | Cryptographic Algorithm and Cryptographic Length, which are of the request that makes the object, and every attribute the server sets |
+
+- **Each operation names a fault as its own section does.** What a
+  client may not touch is *Read Only Attribute* to an *Add*, a *Set* or
+  an *Adjust*, and *Attribute Read Only* to a *Modify* or a *Delete*. A
+  second value of an attribute that has one is *Attribute Single Valued*.
+  A value the object does not have is *Attribute Instance Not Found*,
+  and an attribute it does not have, *Attribute Not Found*. The whole
+  table is in decision 0022.
+- **A date out of its time** is *Wrong Key Lifecycle State*, and
+  *Permission Denied* to a client of KMIP 2.0.
+- **A change is of any state otherwise**, of a destroyed object too.
+- **Every change sets the *Last Change Date*** and writes its line in the
+  audit trail. The line never has a value.
+- ***Modify Attribute* without a *Current Attribute*** changes the only
+  value, and is refused if there are several. ***Delete Attribute*** by
+  a reference deletes every value.
+- ***Get Attribute List*** names the attributes in the order of the test
+  cases, which the specification leaves free.
+- ***Check*** (section 6.1.7) answers for a *Cryptographic Usage Mask*,
+  a *Usage Limits Count* and a *Lease Time*: *Incompatible Cryptographic
+  Usage Mask* (*Illegal Object Type* if the object has no mask), *Usage
+  Limit Exceeded* and *Permission Denied*. A check that fails has no
+  payload. It does not look at the state.
+- **An attribute the backend keeps** (`keeps` of its capabilities) is
+  not changed yet: *Feature Not Supported*. With the software plugin
+  there is none.
+
+### A name
+
+"Names SHALL be unique within a given key management server" (section
+4.32). A name is of one object of the server that is not destroyed,
+whoever owns it, and *Create*, *Register*, *Add Attribute*, *Modify
+Attribute* and *Set Attribute* answer *Non Unique Name Attribute* to a
+name that is taken, the object's own too. The catalogue decides: of two
+requests at once, one gets the name.
+
+- A destroyed object keeps its names as attributes, and they are free
+  for another object. A search by a name may then find both, if the
+  search asks for destroyed objects.
+- A client that is refused learns that some object has the name, also
+  one it may not see. It learns nothing else.
 
 ### The Digest
 
@@ -315,7 +382,10 @@ the request names, the most recently created first
 
 ## What it does not do yet
 
-- No change of an attribute once the object is made.
+- No change of an attribute the backend keeps.
+- *Delete Attribute* of a link of KMIP 3.0 by a reference to its kind:
+  it is deleted by its value.
+- No lease: *Obtain Lease* is not there, and *Lease Time* is only read.
 - No private key is registered, no key pair is made, and no key is given
   in a format it is not kept in.
 - No key is wrapped, to register it or to give it. So an object whose
@@ -324,7 +394,6 @@ the request names, the most recently created first
 - A certificate is not checked: its dates, its chain and its signature
   are not looked at. Nor is a public key matched with its algorithm and
   its length.
-- A *Name* is not checked to be unique in the server.
 - A search by a part of a structure, such as a *Link* without its type,
   and a search by *Usage Limits*.
 - The 3.0 transitions to Deactivated by a *Usage Limit* and by the

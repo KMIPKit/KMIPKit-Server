@@ -1,0 +1,530 @@
+//! The attributes of an object, one at a time, through the door: *Add
+//! Attribute*, *Modify Attribute*, *Set Attribute*, *Adjust Attribute*,
+//! *Delete Attribute*, *Get Attribute List* and *Check* (decision 0022).
+//!
+//! What each does to the attributes, rule by rule, is tested where it is
+//! decided (`core/attributes/change.rs`). Here: that a client is answered
+//! as each version says, that the catalogue and the audit trail have it,
+//! and what the server gives every object.
+
+mod lab;
+
+use kmipkit::protocol::attributes::{Name, RngParameters, UsageLimits, VendorAttribute};
+use kmipkit::protocol::objects::Certificate;
+use kmipkit::spec::{
+    BatchErrorContinuationOption, CertificateType, ObjectClass, ProtectionStorageMask,
+    RngAlgorithm, UsageLimitsUnit,
+};
+use lab::*;
+
+/// A backend that keeps no state: the dates of an object may move it.
+fn lab() -> Lab {
+    Lab::declaring(|capabilities| capabilities.keeps.clear())
+}
+
+fn vendor(name: &str, value: &str) -> Attribute {
+    Attribute::Vendor(VendorAttribute {
+        vendor_identification: "x".to_owned(),
+        attribute_name: name.to_owned(),
+        attribute_value: Some(ttlv::Value::TextString(value.to_owned())),
+    })
+}
+
+fn named(name: &str) -> AttributeReference {
+    AttributeReference::Vendor {
+        vendor_identification: "x".to_owned(),
+        attribute_name: name.to_owned(),
+    }
+}
+
+fn generator(algorithm: RngAlgorithm) -> Attribute {
+    Attribute::RandomNumberGenerator(RngParameters {
+        rng_algorithm: algorithm.into(),
+        cryptographic_algorithm: None,
+        cryptographic_length: None,
+        hashing_algorithm: None,
+        drbg_algorithm: None,
+        recommended_curve: None,
+        fips186_variation: None,
+        prediction_resistance: None,
+    })
+}
+
+fn certificate() -> ManagedObject {
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::x509::{X509, X509NameBuilder};
+
+    let key = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+    let name = X509NameBuilder::new().unwrap().build();
+    let mut builder = X509::builder().unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    let day = |after| openssl::asn1::Asn1Time::days_from_now(after).unwrap();
+    builder.set_not_before(&day(0)).unwrap();
+    builder.set_not_after(&day(1)).unwrap();
+    builder.sign(&key, MessageDigest::sha256()).unwrap();
+    let der = builder.build().to_der().unwrap();
+    ManagedObject::Certificate(Certificate::new(CertificateType::X509, der))
+}
+
+/// The values an object has of the attribute with this tag.
+fn values(lab: &Lab, version: Version, id: &str, tag: Tag) -> Vec<Attribute> {
+    let all = lab.attributes(version, id).into_iter();
+    all.filter(|attribute| attribute.tag() == tag).collect()
+}
+
+#[test]
+fn every_object_has_what_the_server_gives_it() {
+    let lab = lab();
+    let id = lab.create().unwrap();
+    let has = |version, attribute: &Attribute| lab.attributes(version, &id).contains(attribute);
+    // KMIP 2.1, sections 4.30, 4.44 and 4.46; the fake backend declares
+    // that it protects its keys in software.
+    let software = Attribute::ProtectionStorageMask(ProtectionStorageMask::SOFTWARE);
+    let unknown = generator(RngAlgorithm::Unspecified);
+    for version in Version::ALL {
+        assert!(has(version, &Attribute::LeaseTime(3600)), "{version}");
+        assert!(has(version, &software), "{version}");
+        assert!(has(version, &unknown), "{version}");
+    }
+    // KMIP 3.0, section 4.40: what 2.x has no name for.
+    let class = Attribute::ObjectClass(ObjectClass::User.into());
+    assert!(has(Version::V3_0, &class) && !has(Version::V2_1, &class));
+
+    // In a Create the generator is the server's to say: the one that
+    // says nothing is the only one a client may ask for.
+    let asked = |algorithm| lab.create_with(Version::V2_1, vec![generator(algorithm)]);
+    assert_eq!(
+        asked(RngAlgorithm::Drbg).unwrap_err(),
+        ResultReason::FeatureNotSupported
+    );
+    let same = asked(RngAlgorithm::Unspecified).unwrap();
+    let said = values(&lab, Version::V2_1, &same, Tag::RandomNumberGenerator);
+    assert_eq!(said, [unknown]);
+
+    // What the catalogue keeps whole has no generator until its client
+    // says one, once: "it SHALL NOT be deleted or updated".
+    let kept_whole = lab.register(Version::V2_1, &certificate(), vec![]).unwrap();
+    let said = |tag| values(&lab, Version::V2_1, &kept_whole, tag);
+    assert_eq!(said(Tag::ProtectionStorageMask), [software]);
+    assert_eq!(said(Tag::RandomNumberGenerator), []);
+    let drbg = || generator(RngAlgorithm::Drbg);
+    lab.change(&kept_whole, Change::Add(drbg())).unwrap();
+    assert_eq!(said(Tag::RandomNumberGenerator), [drbg()]);
+    let again = lab.change(&kept_whole, Change::Add(drbg()));
+    assert_eq!(again, Err(ResultReason::AttributeSingleValued));
+    let changed = lab.change(
+        &kept_whole,
+        Change::Modify(None, generator(RngAlgorithm::Nrbg)),
+    );
+    assert_eq!(changed, Err(ResultReason::AttributeReadOnly));
+    let deleted = lab.change(&kept_whole, Change::Delete(Some(drbg()), None));
+    assert_eq!(deleted, Err(ResultReason::AttributeReadOnly));
+    lab.settled();
+}
+
+#[test]
+fn an_attribute_is_added_changed_and_deleted_in_every_version() {
+    let lab = lab();
+    for version in Version::ALL {
+        let id = lab.create_as("lab", version).unwrap();
+        let change = |change| lab.change_as("lab", version, &id, change);
+        let said = || values(&lab, version, &id, Tag::Attribute);
+        // As the test cases SKFF-M-9 to 12 do.
+        change(Change::Add(vendor("attribute1", "Value1"))).unwrap();
+        change(Change::Add(vendor("attribute2", "Value2"))).unwrap();
+        assert_eq!(
+            said(),
+            [
+                vendor("attribute1", "Value1"),
+                vendor("attribute2", "Value2")
+            ]
+        );
+        change(Change::Modify(None, vendor("attribute1", "Modified"))).unwrap();
+        change(Change::Delete(None, Some(named("attribute2")))).unwrap();
+        assert_eq!(said(), [vendor("attribute1", "Modified")]);
+        change(Change::Set(vendor("attribute1", "Set"))).unwrap();
+        assert_eq!(said(), [vendor("attribute1", "Set")]);
+        // And as BL-M-5 does: a second value of what has one.
+        let described = || Change::Add(Attribute::Description("a key".to_owned()));
+        change(described()).unwrap();
+        assert_eq!(
+            change(described()),
+            Err(ResultReason::AttributeSingleValued)
+        );
+        // A number is adjusted.
+        let period = || Tag::ProtectionPeriod.into();
+        let by = Some(AdjustmentValue::Interval(60));
+        change(Change::Adjust(period(), AdjustmentType::Increment, by)).unwrap();
+        change(Change::Adjust(period(), AdjustmentType::Decrement, None)).unwrap();
+        assert_eq!(
+            values(&lab, version, &id, Tag::ProtectionPeriod),
+            [Attribute::ProtectionPeriod(59)]
+        );
+    }
+    lab.settled();
+}
+
+#[test]
+fn a_change_is_written_with_its_date_and_in_the_audit_trail() {
+    let lab = lab();
+    let id = lab.create().unwrap();
+    let last = || match values(&lab, Version::V2_1, &id, Tag::LastChangeDate)[..] {
+        [Attribute::LastChangeDate(date)] => date,
+        ref other => panic!("{other:?}"),
+    };
+    let before = last();
+    std::thread::sleep(Duration::from_millis(1100));
+    lab.change(&id, Change::Add(Attribute::Comment("a".to_owned())))
+        .unwrap();
+    assert!(last() > before);
+    let refused = lab.change(&id, Change::Add(Attribute::Comment("b".to_owned())));
+    assert_eq!(refused, Err(ResultReason::AttributeSingleValued));
+    let lines = lab.audit();
+    let line = |operation: &str, outcome: &str| {
+        let text = str::to_owned;
+        (text("lab"), text(operation), true, text(outcome))
+    };
+    assert!(
+        lines.contains(&line("Add Attribute", "success")),
+        "{lines:?}"
+    );
+    let failed = line("Add Attribute", "failed: AttributeSingleValued");
+    assert!(lines.contains(&failed), "{lines:?}");
+
+    // Another client does not see the object: it is not there for it.
+    let theirs = lab.change_as("other", Version::V2_1, &id, Change::Add(vendor("a", "b")));
+    assert_eq!(theirs, Err(ResultReason::ObjectNotFound));
+    assert_eq!(values(&lab, Version::V2_1, &id, Tag::Attribute), []);
+    lab.settled();
+}
+
+#[test]
+fn what_is_read_only_is_refused_with_the_reason_of_the_operation() {
+    let lab = lab();
+    let id = lab.register(Version::V2_1, &certificate(), vec![]).unwrap();
+    // The test cases BL-M-10: the length of a certificate is the
+    // server's to say.
+    let length = || Attribute::CertificateLength(123);
+    assert_eq!(
+        lab.change(&id, Change::Modify(None, length())),
+        Err(ResultReason::AttributeReadOnly)
+    );
+    assert_eq!(
+        lab.change(&id, Change::Set(length())),
+        Err(ResultReason::ReadOnlyAttribute)
+    );
+    assert_eq!(
+        lab.change(&id, Change::Add(Attribute::LeaseTime(5))),
+        Err(ResultReason::ReadOnlyAttribute)
+    );
+    assert_eq!(
+        lab.change(&id, Change::Delete(None, Some(Tag::State.into()))),
+        Err(ResultReason::AttributeReadOnly)
+    );
+    lab.settled();
+}
+
+#[test]
+fn a_date_of_the_state_is_changed_only_while_the_state_allows_it() {
+    let lab = lab();
+    let id = lab.create().unwrap();
+    // A date that has come: the key is active from then on.
+    let long_ago = Change::Add(Attribute::ActivationDate(1_000_000));
+    lab.change(&id, long_ago).unwrap();
+    assert_eq!(lab.state(&id), State::Active);
+    // The test cases SKLC-M-3: "only while in Pre-Active state". Each
+    // version in its own words (the door, `spoken`).
+    let moved = |version| {
+        let change = Change::Modify(None, Attribute::ActivationDate(now()));
+        lab.change_as("lab", version, &id, change)
+    };
+    assert_eq!(
+        moved(Version::V2_1),
+        Err(ResultReason::WrongKeyLifecycleState)
+    );
+    assert_eq!(
+        moved(Version::V3_0),
+        Err(ResultReason::WrongKeyLifecycleState)
+    );
+    assert_eq!(moved(Version::V2_0), Err(ResultReason::PermissionDenied));
+    // "only while in Pre-Active or Active state": and it deactivates.
+    let ended = Change::Set(Attribute::DeactivationDate(1_000_001));
+    lab.change(&id, ended).unwrap();
+    assert_eq!(lab.state(&id), State::Deactivated);
+    let again = Change::Set(Attribute::DeactivationDate(now() + 60));
+    assert_eq!(
+        lab.change(&id, again),
+        Err(ResultReason::WrongKeyLifecycleState)
+    );
+    lab.settled();
+}
+
+#[test]
+fn a_backend_with_states_of_its_own_gets_no_date_by_a_change_either() {
+    // The fake keeps State.
+    let lab = Lab::new();
+    let id = lab.create().unwrap();
+    let dated = Change::Add(Attribute::ActivationDate(1_000_000));
+    assert_eq!(
+        lab.change(&id, dated),
+        Err(ResultReason::FeatureNotSupported)
+    );
+    assert_eq!(lab.state(&id), State::PreActive);
+    // An object the catalogue keeps whole is no business of the backend.
+    let whole = lab.register(Version::V2_1, &certificate(), vec![]).unwrap();
+    let dated = Change::Add(Attribute::ActivationDate(1_000_000));
+    lab.change(&whole, dated).unwrap();
+    assert_eq!(lab.state(&whole), State::Active);
+    lab.settled();
+}
+
+#[test]
+fn a_change_without_an_identifier_is_of_the_object_the_batch_left() {
+    let lab = lab();
+    let version = Version::V2_1;
+    let items = vec![
+        create_item(version),
+        Change::Add(vendor("a", "b")).item(version, None),
+        get_attributes_item(version, None, &[]),
+    ];
+    let response = lab.ask_as("lab", &batch(version, items));
+    let said = answer_of(&response, 2).unwrap();
+    let said = GetAttributesResponse::decode(&said, version).unwrap();
+    assert!(said.attributes.contains(&vendor("a", "b")));
+    // With no batch before it there is no object.
+    let alone = lab.one(
+        "lab",
+        version,
+        Change::Add(vendor("a", "b")).item(version, None),
+    );
+    assert_eq!(alone, Err(ResultReason::InvalidField));
+    lab.settled();
+}
+
+#[test]
+fn get_attribute_list_names_each_attribute_once() {
+    let lab = lab();
+    let names = vec![
+        Attribute::Name(Name::new("one")),
+        Attribute::Name(Name::new("two")),
+    ];
+    let id = lab.create_with(Version::V2_1, names).unwrap();
+    lab.change(&id, Change::Add(vendor("colour", "blue")))
+        .unwrap();
+    for version in Version::ALL {
+        let listed = lab.list(version, &id).unwrap();
+        let has = |tag: Tag| {
+            listed
+                .iter()
+                .filter(|listed| **listed == tag.into())
+                .count()
+        };
+        for tag in [Tag::UniqueIdentifier, Tag::State, Tag::Name, Tag::LeaseTime] {
+            assert_eq!(has(tag), 1, "{tag:?} in {version}");
+        }
+        assert!(listed.contains(&named("colour")));
+        // What *Get Attributes* says, and nothing else.
+        let said = lab.attributes(version, &id);
+        let said = |listed: &AttributeReference| match listed {
+            AttributeReference::Standard(tag) => said.iter().any(|said| said.tag() == *tag),
+            AttributeReference::Vendor { .. } => true,
+        };
+        assert!(listed.iter().all(said), "{version}: {listed:?}");
+        assert_eq!(has(Tag::ObjectClass), usize::from(version == Version::V3_0));
+    }
+    assert_eq!(
+        lab.list(Version::V2_1, "no such object"),
+        Err(ResultReason::ObjectNotFound)
+    );
+    lab.settled();
+}
+
+#[test]
+fn check_says_whether_the_object_may_be_used_so() {
+    let lab = lab();
+    let version = Version::V2_1;
+    let limits = Attribute::UsageLimits(UsageLimits {
+        total: 10,
+        count: None,
+        unit: UsageLimitsUnit::Object.into(),
+    });
+    // Its mask is Encrypt and Decrypt.
+    let id = lab.create_with(version, vec![limits]).unwrap();
+    lab.check(&id, CryptographicUsageMask::ENCRYPT).unwrap();
+    lab.check(
+        &id,
+        CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT,
+    )
+    .unwrap();
+    assert_eq!(
+        lab.check(
+            &id,
+            CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::SIGN
+        ),
+        Err(ResultReason::IncompatibleCryptographicUsageMask)
+    );
+    let check = |id: &str, count: Option<i64>, lease: Option<u32>| {
+        let request = CheckRequest {
+            unique_identifier: Some(Identifier::Id(id.to_owned())),
+            usage_limits_count: count,
+            cryptographic_usage_mask: None,
+            lease_time: lease,
+        };
+        let item = RequestBatchItem::new(Operation::Check, request.encode(version).unwrap());
+        lab.one("lab", version, item).map(drop)
+    };
+    assert_eq!(check(&id, Some(10), Some(3600)), Ok(()));
+    assert_eq!(
+        check(&id, Some(11), None),
+        Err(ResultReason::UsageLimitExceeded)
+    );
+    assert_eq!(
+        check(&id, None, Some(3601)),
+        Err(ResultReason::PermissionDenied)
+    );
+    assert_eq!(
+        check("no such object", None, None),
+        Err(ResultReason::ObjectNotFound)
+    );
+    // An object without a mask has none to check.
+    let whole = lab.register(version, &certificate(), vec![]).unwrap();
+    assert_eq!(
+        lab.check(&whole, CryptographicUsageMask::VERIFY),
+        Err(ResultReason::IllegalObjectType)
+    );
+    assert_eq!(check(&whole, Some(1_000_000), None), Ok(()));
+
+    // A Check that passes leaves its object to the items that follow,
+    // and one that fails "empties the ID Placeholder".
+    let batch = |mask| {
+        let items = vec![
+            get_attributes_item(version, Some(&id), &[Tag::State]),
+            check_item(version, None, Some(mask)),
+            get_attributes_item(version, None, &[Tag::State]),
+        ];
+        let mut request = batch(version, items);
+        let on_error = BatchErrorContinuationOption::Continue;
+        request.header.batch_error_continuation_option = Some(on_error.into());
+        let response = lab.ask_as("lab", &request);
+        answer_of(&response, 2).map(drop)
+    };
+    assert_eq!(batch(CryptographicUsageMask::DECRYPT), Ok(()));
+    assert_eq!(
+        batch(CryptographicUsageMask::SIGN),
+        Err(ResultReason::InvalidField)
+    );
+    let lines = lab.audit();
+    let failed = "failed: IncompatibleCryptographicUsageMask".to_owned();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.1 == "Check" && line.2 && line.3 == failed)
+    );
+    lab.settled();
+}
+
+#[test]
+fn a_name_is_of_one_object_whoever_asks() {
+    let lab = lab();
+    let name = |text: &str| Attribute::Name(Name::new(text));
+    let version = Version::V2_1;
+    let first = lab
+        .create_with(version, vec![name("a"), name("b")])
+        .unwrap();
+    let taken = Err::<(), _>(ResultReason::NonUniqueNameAttribute);
+    let made = |more: Vec<Attribute>| lab.create_with(version, more).map(drop);
+
+    // No second object is made with it, by its owner or by another, and
+    // nothing is left of the attempt: no key and no object.
+    assert_eq!(made(vec![name("a")]), taken);
+    let theirs = create_with(version, [key_attributes(), vec![name("b")]].concat());
+    assert_eq!(lab.one("other", version, theirs).map(drop), taken);
+    let twice = vec![name("c"), name("c")];
+    assert_eq!(made(twice), taken);
+    let registered = lab.register(version, &certificate(), vec![name("a")]);
+    assert_eq!(registered.map(drop), taken);
+    assert_eq!((lab.keys().len(), lab.objects().len()), (1, 1));
+
+    // Nor is it given to an object that exists: not even to the one that
+    // has it, as the test cases BL-M-8 expect.
+    let second = lab.create_with(version, vec![name("c")]).unwrap();
+    assert_eq!(lab.change(&second, Change::Add(name("a"))), taken);
+    assert_eq!(lab.change(&first, Change::Add(name("a"))), taken);
+    assert_eq!(lab.change(&second, Change::Modify(None, name("b"))), taken);
+    assert_eq!(lab.change(&second, Change::Set(name("b"))), taken);
+    assert_eq!(values(&lab, version, &second, Tag::Name), [name("c")]);
+    let refused = "failed: NonUniqueNameAttribute".to_owned();
+    let lines = lab.audit();
+    let written = |operation: &str| {
+        let of_it =
+            |line: &&(String, String, bool, String)| line.1 == operation && line.3 == refused;
+        lines.iter().filter(of_it).count()
+    };
+    assert_eq!(
+        (
+            written("Create"),
+            written("Register"),
+            written("Add Attribute")
+        ),
+        (3, 1, 2)
+    );
+
+    // A name that is left is free, and so are those of an object that is
+    // destroyed, which keeps them.
+    lab.change(&first, Change::Delete(Some(name("b")), None))
+        .unwrap();
+    lab.change(&second, Change::Add(name("b"))).unwrap();
+    lab.destroy(&first).unwrap();
+    assert_eq!(values(&lab, version, &first, Tag::Name), [name("a")]);
+    lab.change(&second, Change::Modify(Some(name("c")), name("a")))
+        .unwrap();
+    assert!(values(&lab, version, &second, Tag::Name).contains(&name("a")));
+    lab.settled();
+}
+
+#[test]
+fn of_two_requests_that_take_a_name_at_once_one_is_refused() {
+    let lab = lab();
+    let version = Version::V2_1;
+    let name = |text: &str| Attribute::Name(Name::new(text));
+    // By the catalogue, not by a look before the write: whichever of the
+    // two the loser met.
+    let raced = |ask: &(dyn Fn(usize) -> Answer<()> + Sync)| {
+        let barrier = std::sync::Barrier::new(2);
+        let outcomes: Vec<Answer<()>> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..2)
+                .map(|racer| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        ask(racer)
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .map(|racer| racer.join().unwrap())
+                .collect()
+        });
+        let refused = Err(ResultReason::NonUniqueNameAttribute);
+        assert!(
+            outcomes == [Ok(()), refused] || outcomes == [refused, Ok(())],
+            "{outcomes:?}"
+        );
+    };
+    for round in 0..6 {
+        // Two objects that exist are given the name.
+        let ids = [lab.create().unwrap(), lab.create().unwrap()];
+        let added = format!("added {round}");
+        raced(&|racer| lab.change(&ids[racer], Change::Add(name(&added))));
+        // Two objects are made with it: the key of the one that loses is
+        // not left in the backend, which `settled` looks at.
+        let made = format!("made {round}");
+        raced(&|_| lab.create_with(version, vec![name(&made)]).map(drop));
+    }
+    assert_eq!(lab.objects().len(), 6 * 3);
+    lab.settled();
+}

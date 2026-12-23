@@ -89,14 +89,16 @@ fn a_new_key_has_what_the_client_gave_and_what_the_server_sets() {
     ];
     assert!(tags(&said).iter().all(|tag| !absent.contains(tag)));
 
-    // KMIP 3.0 has no Object Group: it is told one attribute less, and the
-    // object keeps it for the others.
+    // KMIP 3.0 has no Object Group: it is not told it, and the object
+    // keeps it for the others. And only KMIP 3.0 has an Object Class.
     let group = vec![Attribute::ObjectGroup("a group".to_owned())];
     let grouped = lab.create_with(Version::V2_0, group).unwrap();
     let said = |version| tags(&lab.attributes(version, &grouped));
     assert!(said(Version::V2_1).contains(&Tag::ObjectGroup));
     assert!(!said(Version::V3_0).contains(&Tag::ObjectGroup));
-    assert_eq!(said(Version::V2_1).len(), said(Version::V3_0).len() + 1);
+    assert!(!said(Version::V2_1).contains(&Tag::ObjectClass));
+    assert!(said(Version::V3_0).contains(&Tag::ObjectClass));
+    assert_eq!(said(Version::V2_1).len(), said(Version::V3_0).len());
     lab.settled();
 }
 
@@ -213,7 +215,7 @@ fn create_refuses_what_breaks_the_rules_of_an_attribute_and_makes_nothing() {
     assert_eq!(refused(twice), ResultReason::AttributeSingleValued);
     let of_the_server = vec![Attribute::InitialDate(5)];
     assert_eq!(refused(of_the_server), ResultReason::AttributeReadOnly);
-    let not_kept = vec![Attribute::LeaseTime(60)];
+    let not_kept = vec![Attribute::RotateInterval(60)];
     assert_eq!(refused(not_kept), ResultReason::UnsupportedAttribute);
     let not_held = vec![Attribute::Comment("a\0b".into())];
     assert_eq!(refused(not_held), ResultReason::InvalidAttributeValue);
