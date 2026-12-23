@@ -129,7 +129,8 @@ impl End {
         let mut info = answer
             .read()
             .map_err(|error| unavailable(format!("its greeting cannot be read: {error}")))?;
-        agree(&[CONTRACT], &info.contract).map_err(|error| unavailable(error.to_string()))?;
+        agree(&[CONTRACT], &info.contract)
+            .map_err(|error| unavailable(line(&error.to_string())))?;
         for text in [&mut info.name, &mut info.vendor, &mut info.version] {
             *text = line(text);
         }

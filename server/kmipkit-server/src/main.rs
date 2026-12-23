@@ -18,7 +18,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kmipkit_plugin::Health;
 use kmipkit_server_core::core::Core;
@@ -127,7 +127,7 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
     let backend = plugin::open(&*plugin, &config.plugin_settings)
         .map_err(|error| format!("the plugin {name}: {error}"))?;
     let gate = Gate::new(backend);
-    match gate.ask_health(Instant::now() + timeout) {
+    match gate.ask_health(timeout) {
         Health::Ok => log::info!("the plugin {name} is open, and its backend is well"),
         Health::Degraded(why) => log::warn!("the plugin {name} is open, degraded: {why}"),
         Health::Down(why) => log::error!(

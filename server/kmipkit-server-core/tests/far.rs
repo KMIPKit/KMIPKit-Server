@@ -90,6 +90,55 @@ fn nothing_new_is_sent_before_what_was_left_open_is_settled() {
     lab.settled();
 }
 
+/// A key the plugin falls on each time it is asked to destroy it. Its row
+/// has its attempts, and then the clients are not kept waiting for it.
+#[test]
+fn a_key_that_makes_the_plugin_fall_each_time_does_not_stop_the_server() {
+    let folder = Folder::new("poison");
+    let (_, served, lab) = folder.far(Settings::default());
+    let id = lab.create().unwrap();
+    // The client's, and the three the row has at once.
+    for _ in 0..4 {
+        served.next("DestroyKey", Fault::Cuts);
+    }
+    lab.destroy(&id).unwrap_err();
+    lab.core.pass();
+    assert!(!lab.core.gate().is_open());
+    let start = Instant::now();
+    while !lab.core.gate().is_open() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(50));
+        lab.core.pass();
+    }
+    // Used again, with the row still there for later.
+    assert_eq!(lab.phases(), ["done", "open"]);
+    lab.create().unwrap();
+    lab.settled();
+}
+
+/// A request that waited for its object has the whole time of a call when
+/// it calls: with what is left of its wait, a plugin that is well would be
+/// taken for lost.
+#[test]
+fn a_request_that_waited_for_its_object_has_the_time_of_a_call() {
+    let folder = Folder::new("busy");
+    let settings = Settings {
+        call_timeout: Duration::from_secs(2),
+        ..Settings::default()
+    };
+    let (_, served, lab) = folder.far(settings);
+    let id = lab.create().unwrap();
+    let taken = lab.core.take(&ObjectId(id.clone()));
+    std::thread::scope(|scope| {
+        let destroyed = scope.spawn(|| lab.destroy(&id));
+        served.next("DestroyKey", Fault::Late(Duration::from_secs(1)));
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(taken);
+        destroyed.join().unwrap().unwrap();
+    });
+    lab.settled();
+}
+
 /// Clients that do not stop, and a plugin that falls again and again under
 /// them, with the task of the server at work: what each was answered is
 /// true, and no key is left without its object.

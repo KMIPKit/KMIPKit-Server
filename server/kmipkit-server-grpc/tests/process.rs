@@ -308,8 +308,11 @@ fn what_is_too_large_or_too_late_is_not_sent() {
         ErrorKind::Unavailable,
         "deadline",
     );
+    // There was no time to ask the plugin: it is not down for that.
+    let health = backend.health(Instant::now());
+    assert!(matches!(health, Health::Degraded(_)), "{health:?}");
     assert_eq!(served.calls(), Vec::<String>::new());
-    // Neither is a reason to connect again.
+    // None is a reason to connect again.
     assert_eq!(backend.random(&ctx(), 4).unwrap().len(), 4);
 }
 
@@ -525,8 +528,16 @@ fn a_plugin_that_is_not_there_or_not_right_is_not_opened() {
     find("refused");
     let nine =
         changed(|plugin| plugin.info.contract = vec![ContractVersion { major: 9, minor: 0 }]);
-    let _served = Served::new(nine, &place.socket()).unwrap();
+    let served = Served::new(nine, &place.socket()).unwrap();
     find("9.0");
+    drop(served);
+    // One line of the log, however many versions it speaks.
+    let many = changed(|plugin| {
+        plugin.info.contract = vec![ContractVersion { major: 9, minor: 0 }; 10_000];
+    });
+    let _served = Served::new(many, &place.socket()).unwrap();
+    let error = place.find().map(|plugin| plugin.info()).unwrap_err();
+    assert!(error.detail.len() <= 500, "{}", error.detail.len());
 }
 
 #[test]

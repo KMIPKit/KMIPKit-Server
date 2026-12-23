@@ -218,9 +218,7 @@ impl Core {
     pub fn pass(&self) -> Health {
         // Looking at the table forgets what is old in it.
         drop(self.streams());
-        let health = self
-            .gate
-            .ask_health(Instant::now() + self.settings.call_timeout);
+        let health = self.gate.ask_health(self.settings.call_timeout);
         if !matches!(health, Health::Down(_))
             && (self.gate.is_open() || self.requests_are_over())
             && self.settle()
@@ -348,6 +346,13 @@ impl Core {
             core: self,
             id: id.clone(),
         })
+    }
+
+    /// Takes an object as a request does while it works on it, until the
+    /// answer is dropped.
+    #[cfg(feature = "testing")]
+    pub fn take(&self, id: &ObjectId) -> impl Drop + '_ {
+        self.work_on(id).expect("nobody has the object")
     }
 
     /// Writes one line of the audit trail by itself: for what changes

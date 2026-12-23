@@ -46,8 +46,6 @@ impl Core {
         id: &ObjectId,
         wanted: impl Fn(Option<&Stored>) -> Result<(Change, KeyRef), Refusal>,
     ) -> Result<(), Refusal> {
-        let deadline = self.deadline();
-
         // 1. The intention. A compromise is no intention: it is written,
         // with its line, and the row is what is left to do.
         let first = |tx: &mut dyn Transaction, stored: Option<Stored>| {
@@ -68,6 +66,8 @@ impl Core {
         };
         let (_working, row, (change, key)) =
             self.journal_begin(asked, id, JournalKind::State, first)?;
+        // From here: the wait for the object may have taken as long.
+        let deadline = self.deadline();
 
         // 2. The backend.
         let context = asked.context(deadline);
@@ -143,7 +143,7 @@ impl Core {
         let id = &entry.object;
         let stored = match self.transact(|tx| tx.object(&entry.tenant, id)) {
             Ok(stored) => stored,
-            Err(error) => return log::warn!("the journal: {}: {error}", id.0),
+            Err(error) => return self.catalogue_failed(entry, &error),
         };
         let object = stored.map(|stored| stored.object);
         let Some((object, key)) = object.and_then(|object| Some((object.clone(), object.key?)))
@@ -242,7 +242,7 @@ impl Core {
         let line = own_line(request, entry, "success: finished by the journal");
         let noted = self.transact(|tx| note_state(tx, &entry.tenant, id, entry.id, &change, &line));
         if let Err(error) = noted {
-            log::warn!("the journal: {}: {error}", id.0);
+            self.catalogue_failed(entry, &error);
         }
     }
 }

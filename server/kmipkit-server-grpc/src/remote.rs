@@ -493,7 +493,7 @@ impl Backend for Remote {
                 health => health,
             },
             // Nobody asked the plugin: it says nothing of it.
-            Ok(Err(Failed::NotSent(why))) if !connection.is_closed() => Health::Down(why),
+            Ok(Err(Failed::NotSent(why))) if !connection.is_closed() => Health::Degraded(why),
             Ok(Err(Failed::NotSent(why) | Failed::NoAnswer(why))) => {
                 self.lose(&connection, &why, true);
                 Health::Down(why)

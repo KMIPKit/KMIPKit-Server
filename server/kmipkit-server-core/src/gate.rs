@@ -7,8 +7,8 @@
 //! - never more calls at once than the backend said it takes
 //!   ([`Capabilities::max_concurrent`]); a call that finds no room waits,
 //!   and the wait counts towards its deadline;
-//! - a call that is still waiting at its deadline is answered here, and
-//!   never reaches the backend;
+//! - a call that is still waiting when a tenth of its time is left is
+//!   answered here, and never reaches the backend;
 //! - while the backend says it is down, requests are answered here too;
 //! - the rules of [`checked`], whatever the plugin did in its `open`.
 //!
@@ -19,7 +19,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kmipkit_plugin::{Backend, BackendError, Capabilities, ErrorKind, Health, checked};
 
@@ -76,8 +76,8 @@ impl Gate {
     /// called:
     ///
     /// - [`Unavailable`](ErrorKind::Unavailable) while the backend is down;
-    /// - [`NoSpace`](ErrorKind::NoSpace) when no call left its place before
-    ///   the deadline, which a client reads as *Server Limit Exceeded*;
+    /// - [`NoSpace`](ErrorKind::NoSpace) when no call left its place in nine
+    ///   tenths of the time, which a client reads as *Server Limit Exceeded*;
     /// - [`Unavailable`](ErrorKind::Unavailable) when the backend says it
     ///   takes no call at all.
     ///
@@ -120,11 +120,16 @@ impl Gate {
             let why = "the backend takes no call at once (max_concurrent is 0)";
             return Err(BackendError::new(ErrorKind::Unavailable, why));
         }
+        let left = || deadline.saturating_duration_since(Instant::now());
+        // What it needs left when its place comes, if it has to wait. A call
+        // sent with no time to be answered costs more than it: nobody knows
+        // what it did, and a plugin in another process is taken for lost.
+        let needed = left() / 10;
         let mut inside = lock(&self.inside);
         while *inside >= most {
-            let wait = deadline.saturating_duration_since(Instant::now());
+            let wait = left().saturating_sub(needed);
             if wait.is_zero() {
-                let why = format!("{most} calls are in the backend: no room before the deadline");
+                let why = format!("{most} calls are in the backend: no room in time");
                 return Err(BackendError::new(ErrorKind::NoSpace, why));
             }
             let waited = self.left.wait_timeout(inside, wait);
@@ -144,8 +149,13 @@ impl Gate {
     /// answer: a backend that is down is closed to requests from now.
     /// A backend with no room to be asked is degraded, not down; but one
     /// that was down is down until it says otherwise.
-    pub fn ask_health(&self, deadline: Instant) -> Health {
-        let asked = self.call_always(deadline, |backend| Ok(backend.health(deadline)));
+    ///
+    /// `time` is how long it may wait for its place, and then how long the
+    /// backend may take: one asked with no time left would seem down.
+    pub fn ask_health(&self, time: Duration) -> Health {
+        let asked = self.call_always(Instant::now() + time, |backend| {
+            Ok(backend.health(Instant::now() + time))
+        });
         let mut closed = lock(&self.closed);
         let health = match asked {
             Ok(health) => health,
@@ -197,7 +207,6 @@ impl Drop for Place<'_> {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
 
     use kmipkit::spec::ProtectionStorageMask;
     use kmipkit_plugin::{Context, Destroyed, KeyFacts, KeyRef, ObjectId, Storage};
@@ -211,6 +220,8 @@ mod tests {
         now: AtomicU32,
         peak: Arc<AtomicU32>,
         health: Arc<Mutex<Health>>,
+        /// The time the last question about its health came with.
+        health_time: Arc<Mutex<Duration>>,
     }
 
     impl Backend for Counting {
@@ -222,7 +233,8 @@ mod tests {
                 1024,
             )
         }
-        fn health(&self, _: Instant) -> Health {
+        fn health(&self, deadline: Instant) -> Health {
+            *lock(&self.health_time) = deadline - Instant::now();
             lock(&self.health).clone()
         }
         fn describe_key(
@@ -248,14 +260,28 @@ mod tests {
     }
 
     fn gate(most: u32) -> (Gate, Arc<AtomicU32>, Arc<Mutex<Health>>) {
+        let (gate, peak, health, _) = timed_gate(most);
+        (gate, peak, health)
+    }
+
+    type Timed = (
+        Gate,
+        Arc<AtomicU32>,
+        Arc<Mutex<Health>>,
+        Arc<Mutex<Duration>>,
+    );
+
+    fn timed_gate(most: u32) -> Timed {
         let (peak, health) = (Arc::default(), Arc::new(Mutex::new(Health::Ok)));
+        let health_time = Arc::default();
         let backend = Counting {
             most,
             now: AtomicU32::new(0),
             peak: Arc::clone(&peak),
             health: Arc::clone(&health),
+            health_time: Arc::clone(&health_time),
         };
-        (Gate::new(Box::new(backend)), peak, health)
+        (Gate::new(Box::new(backend)), peak, health, health_time)
     }
 
     fn describe(gate: &Gate, wait: Duration) -> ErrorKind {
@@ -305,6 +331,42 @@ mod tests {
         );
     }
 
+    /// Under load, places come free when there is no time left to use them.
+    /// A call that is cut half way is worse than one that is not sent.
+    #[test]
+    fn a_place_that_comes_too_late_is_no_place_and_health_has_its_own_time() {
+        let (gate, _, _, health_time) = timed_gate(1);
+        let time = Duration::from_millis(400);
+        // Keeps the one place until this much before `time` ends.
+        let keep = |before: Duration, then: &dyn Fn(Instant)| {
+            let deadline = Instant::now() + time;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    gate.call_always(deadline, |_| {
+                        std::thread::sleep(deadline - before - Instant::now());
+                        Ok(())
+                    })
+                });
+                while *lock(&gate.inside) == 0 {
+                    std::thread::yield_now();
+                }
+                then(deadline);
+            });
+        };
+        keep(Duration::from_millis(20), &|deadline| {
+            let sent = gate.call(deadline, |_| Ok(()));
+            assert_eq!(sent.unwrap_err().kind, ErrorKind::NoSpace);
+        });
+        keep(Duration::from_millis(200), &|deadline| {
+            gate.call(deadline, |_| Ok(())).unwrap();
+        });
+        // Asked with half of its wait gone, it has the whole of its time.
+        keep(Duration::from_millis(200), &|_| {
+            gate.ask_health(time);
+        });
+        assert!(*lock(&health_time) > time - Duration::from_millis(50));
+    }
+
     #[test]
     fn a_plugin_that_panics_gives_its_place_back_and_nobody_knows_the_outcome() {
         let (gate, _, _) = gate(1);
@@ -324,12 +386,12 @@ mod tests {
     #[test]
     fn a_backend_that_is_down_is_not_called_until_it_is_let_in_again() {
         let (gate, peak, health) = gate(1);
-        let soon = || Instant::now() + Duration::from_secs(5);
-        assert_eq!(gate.ask_health(soon()), Health::Ok);
+        let soon = Duration::from_secs(5);
+        assert_eq!(gate.ask_health(soon), Health::Ok);
         assert!(gate.is_open());
 
         *lock(&health) = Health::Down("the token was removed".to_owned());
-        assert!(matches!(gate.ask_health(soon()), Health::Down(_)));
+        assert!(matches!(gate.ask_health(soon), Health::Down(_)));
         assert_eq!(
             describe(&gate, Duration::from_secs(5)),
             ErrorKind::Unavailable
@@ -338,7 +400,7 @@ mod tests {
         // With no room to ask it again, it is as it was.
         std::thread::scope(|scope| {
             let busy = scope.spawn(|| {
-                gate.call_always(soon(), |_| {
+                gate.call_always(Instant::now() + soon, |_| {
                     std::thread::sleep(Duration::from_millis(100));
                     Ok(())
                 })
@@ -346,13 +408,13 @@ mod tests {
             while *lock(&gate.inside) == 0 {
                 std::thread::yield_now();
             }
-            assert!(matches!(gate.ask_health(Instant::now()), Health::Down(_)));
+            assert!(matches!(gate.ask_health(Duration::ZERO), Health::Down(_)));
             busy.join().unwrap().unwrap();
         });
 
         // Back: but requests wait for the journal to have its pass.
         *lock(&health) = Health::Ok;
-        assert_eq!(gate.ask_health(soon()), Health::Ok);
+        assert_eq!(gate.ask_health(soon), Health::Ok);
         assert!(!gate.is_open());
         gate.reopen();
         assert_eq!(

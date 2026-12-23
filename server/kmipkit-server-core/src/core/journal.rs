@@ -27,8 +27,8 @@ use kmipkit::protocol::attributes::Attribute as Given;
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::State;
 use kmipkit_plugin::{
-    Backend, BackendError, Call as Declared, Client, Context, Created, ErrorKind, Found, Health,
-    KeyRef, Storage,
+    Backend, BackendError, Call as Declared, Client, Context, Created, ErrorKind, Found, KeyRef,
+    Storage,
 };
 
 use super::operations::name_taken;
@@ -52,6 +52,11 @@ const PAGE: u32 = 100;
 /// A backend that fell is not used again before that pass, so the row must
 /// be due by then.
 const AT_ONCE: Duration = Duration::ZERO;
+
+/// How many attempts a row has before it waits longer each time. While
+/// requests wait for the journal they wait for it that many times and no
+/// more: the plugin may fall because of that very row.
+const PROMPT_ATTEMPTS: u32 = 3;
 
 /// How often a request looks again at an object that another operation
 /// has open.
@@ -339,13 +344,13 @@ impl Core {
         allowed: impl Fn(Option<&Stored>) -> Result<KeyRef, Refusal>,
         erase: bool,
     ) -> Result<(), Refusal> {
-        let deadline = self.deadline();
-
         // 1. The intention, or the line of a refusal.
         let first = |_: &mut dyn Transaction, stored: Option<Stored>| {
             Ok(allowed(stored.as_ref()).map(|key| (key, None)))
         };
         let (_working, row, key) = self.journal_begin(asked, id, JournalKind::Destroy, first)?;
+        // From here: the wait for the object may have taken as long.
+        let deadline = self.deadline();
 
         // 2. The backend. Destroyed now or later, the key is gone for the
         // contract once the call succeeds.
@@ -483,24 +488,23 @@ impl Core {
     /// Settles the rows of the journal that are due: the operations no
     /// request answers for any more. Each is ended, or noted to be looked
     /// at again later. Says whether it got to the end of them: not if the
-    /// journal cannot be read, if there are more than it takes at once, or
-    /// if the backend falls meanwhile.
+    /// journal cannot be read, if there are more than it takes at once, if
+    /// one of them is still due, or if the backend falls meanwhile.
     pub fn settle(&self) -> bool {
-        let due = match self.transact(|tx| tx.journal_due_all_tenants(PAGE)) {
-            Ok(due) => due,
-            Err(error) => {
-                log::warn!("the journal cannot be read: {error}");
-                return false;
-            }
+        let read = || {
+            let due = self.transact(|tx| tx.journal_due_all_tenants(PAGE));
+            due.inspect_err(|error| log::warn!("the journal cannot be read: {error}"))
         };
-        let whole = due.len() < PAGE as usize;
-        for entry in due {
+        let Ok(due) = read() else {
+            return false;
+        };
+        for entry in &due {
             if self.gate.is_down() {
                 return false;
             }
             let Some(_working) = self.work_on(&entry.object) else {
                 // Its request outlived the time the row was its own.
-                self.later(&entry, "a request of this server is still at it");
+                self.soon(entry, "a request of this server is still at it");
                 continue;
             };
             log::info!(
@@ -510,13 +514,21 @@ impl Core {
                 entry.open_for.as_secs()
             );
             match entry.kind {
-                JournalKind::Create | JournalKind::Import => self.settle_creation(&entry),
-                JournalKind::Destroy => self.settle_destruction(&entry),
-                JournalKind::State => self.settle_state(&entry),
-                JournalKind::Attributes => self.settle_attributes(&entry),
+                JournalKind::Create | JournalKind::Import => self.settle_creation(entry),
+                JournalKind::Destroy => self.settle_destruction(entry),
+                JournalKind::State => self.settle_state(entry),
+                JournalKind::Attributes => self.settle_attributes(entry),
             }
         }
-        whole && !self.gate.is_down()
+        // Looked for again, and not whether any is due: a request may leave
+        // a new one at any time, and requests would wait for it for ever.
+        let still_due = |left: Vec<JournalEntry>| {
+            left.iter()
+                .any(|entry| due.iter().any(|before| before.id == entry.id))
+        };
+        !self.gate.is_down()
+            && due.len() < PAGE as usize
+            && (due.is_empty() || read().is_ok_and(|left| !still_due(left)))
     }
 
     /// A creation that was not answered "success": it is undone.
@@ -526,7 +538,7 @@ impl Core {
         // row has no object. Looked at all the same: a key the catalogue
         // knows is never destroyed here.
         match self.transact(|tx| tx.object(&entry.tenant, id)) {
-            Err(error) => return log::warn!("the journal: {}: {error}", id.0),
+            Err(error) => return self.catalogue_failed(entry, &error),
             Ok(Some(_)) => {
                 let note = "the object is in the catalogue";
                 return self.end(entry, JournalEnd::Done, note);
@@ -591,7 +603,7 @@ impl Core {
             // Another node of the server, or the request itself, got there
             // first: it is theirs.
             Err(StoreError::Conflict) => {}
-            Err(error) => log::warn!("the journal: {}: {error}", id.0),
+            Err(error) => self.catalogue_failed(entry, &error),
         }
     }
 
@@ -638,7 +650,7 @@ impl Core {
         let id = &entry.object;
         let stored = match self.transact(|tx| tx.object(&entry.tenant, id)) {
             Ok(stored) => stored,
-            Err(error) => return log::warn!("the journal: {}: {error}", id.0),
+            Err(error) => return self.catalogue_failed(entry, &error),
         };
         let Some(key) = stored.and_then(|stored| stored.object.key) else {
             // Saved already, or nothing to destroy.
@@ -657,7 +669,7 @@ impl Core {
                 let noted = self
                     .transact(|tx| note_destroyed(tx, &entry.tenant, id, entry.id, &line, false));
                 if let Err(error) = noted {
-                    log::warn!("the journal: {}: {error}", id.0);
+                    self.catalogue_failed(entry, &error);
                 }
             }
             Err(error) if passing(error.kind) => self.failed_for_now(entry, &error),
@@ -682,7 +694,7 @@ impl Core {
             Ok(()) => log::info!("the journal: {}: {outcome}: {note}", entry.object.0),
             // Someone else ended it.
             Err(StoreError::Conflict) => {}
-            Err(error) => log::warn!("the journal: {}: {error}", entry.object.0),
+            Err(error) => self.catalogue_failed(entry, &error),
         }
     }
 
@@ -694,15 +706,29 @@ impl Core {
         self.again(entry, why, again);
     }
 
-    /// Notes an attempt that the backend did not let end, for an error that
-    /// may be another one [`later`](Core::later). If the backend fell, the
-    /// row is not the reason, and it does not wait: the backend is not used
-    /// again before it is looked at.
-    fn failed_for_now(&self, entry: &JournalEntry, error: &BackendError) {
-        match self.gate.ask_health(self.deadline()) {
-            Health::Down(_) => self.again(entry, &told(error), AT_ONCE),
-            _ => self.later(entry, &told(error)),
+    /// Notes an attempt that something else did not let end. While requests
+    /// wait for the journal the row is due at once, for its first attempts:
+    /// the backend is not used again before it is looked at. Otherwise, and
+    /// after them, [`later`](Core::later).
+    fn soon(&self, entry: &JournalEntry, why: &str) {
+        match self.gate.is_open() || entry.attempts >= PROMPT_ATTEMPTS {
+            true => self.later(entry, why),
+            false => self.again(entry, why, AT_ONCE),
         }
+    }
+
+    /// The backend did not let an attempt end, for an error that may be
+    /// another one later. It is asked how it is: if it fell, the pass ends.
+    fn failed_for_now(&self, entry: &JournalEntry, error: &BackendError) {
+        self.gate.ask_health(self.settings.call_timeout);
+        self.soon(entry, &told(error));
+    }
+
+    /// The catalogue did not let an attempt end. If it does not take the
+    /// note either, the row is as it was: due.
+    fn catalogue_failed(&self, entry: &JournalEntry, error: &StoreError) {
+        log::warn!("the journal: {}: {error}", entry.object.0);
+        self.soon(entry, &format!("the catalogue failed: {error}"));
     }
 
     fn again(&self, entry: &JournalEntry, why: &str, again: Duration) {
