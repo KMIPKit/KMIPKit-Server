@@ -283,7 +283,11 @@ sudo systemctl enable --now kmipkit-server
   user 65534, and refuse it. Do not write a `.socket` unit either: the
   server would find that root listens.
 - To stop, the plugin has 90 seconds: 30 for the calls under way, 10 for its
-  backend, and the rest for one that changes something and is slow.
+  backend, and the rest for one that changes something and is slow. Then the
+  system kills it.
+- **There is no `MemoryMax=`.** With one, the system kills the plugin when it
+  passes it, though it is creating a key. Write it if you know what your
+  backend takes.
 
 The continuous integration installs both units and tries this.
 [`configuration.md`](configuration.md#a-plugin-in-another-process) has what

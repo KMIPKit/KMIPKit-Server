@@ -137,6 +137,9 @@ wrong:
 - **A creation that is repeated creates nothing**, if your backend has
   labels: `AlreadyExists`. The example writes the key under another name and
   then gives it its own, which fails if there is one.
+- **A creation that is cut leaves nothing behind.** The process can be
+  killed at any line. The example takes away what one left when it opens: a
+  file with a key that nobody would destroy.
 - **A reference is for ever.** It holds nothing that changes at a restart,
   and its first byte is the version of its format:
 
@@ -216,7 +219,7 @@ is the unit to copy. Change its name everywhere. What yours may need besides:
 
 | Your backend | In the unit |
 |---|---|
-| Is in the network | Take out `PrivateNetwork=`, and write `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`. In `IPAddressAllow=`, its address |
+| Is in the network | Take out `PrivateNetwork=`, and write `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`. In `IPAddressAllow=`, its address. **`IPAddressDeny=any` stays**: without it every address is allowed |
 | Is a device of this machine | `PrivateDevices=no`, `DevicePolicy=closed` and `DeviceAllow=` for that device |
 | Has a library that makes code as it runs | `MemoryDenyWriteExecute=no`. Ask its author why first |
 
@@ -242,9 +245,9 @@ has the reasons.
 | A second connection comes | It waits up to 5 seconds for the first to end, and is closed |
 | The connection is cut | The calls under way end, the backend is closed, and then the next connection is served |
 | A request is too large, is broken or comes late | It does not reach your code |
-| More calls come than your `max_concurrent` | They wait, until their deadline |
+| More calls come than your `max_concurrent` | They wait, until little of their time is left. The server is told that you take 512 at most |
 | Your code panics | The server is told `OutcomeUnknown`. The log has the line of the code, and not the text of the panic. The process goes on |
-| `SIGTERM` | The calls under way have 30 seconds, and then the backend is closed. One that changes something is never cut |
+| `SIGTERM` | The calls under way have 30 seconds to end and be answered, and then the backend is closed. One that changes something and is slower is waited for, though its answer is lost. The library never cuts it. The system does: in the unit, 90 seconds after the `SIGTERM` |
 
 **What is left to you:**
 
@@ -252,11 +255,12 @@ has the reasons.
   plugin**: no other connection is served while it runs. Give every wait a
   limit.
 - **Your log.** The library writes no secret in it. Use the crate `log`, and
-  do not write a request.
+  do not write a request. Not `eprintln!`, which panics when it cannot write.
 - **The memory you use.** What the contract gives in a `Secret` is erased
-  when it is dropped. The copies you make are yours to erase, and what a
-  library in C makes is out of reach. There are no core dumps. Swap is
-  turned off in the unit.
+  when it is dropped. The copies you make are yours to erase. Those of the
+  HTTP/2 library, of the kernel and of a library in C are out of reach: a
+  key that is exported stays for a while in the memory of the process. There
+  are no core dumps. Swap is turned off in the unit.
 - **Threads.** `Backend` is called from many at once.
 
 ## In another language

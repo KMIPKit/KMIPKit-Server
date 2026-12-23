@@ -22,22 +22,26 @@ nothing of processes. `run` reads the command line and writes the log;
 
 **Each call of the contract is one entry of one table** (`session.rs`): its
 name, whether it changes something, its messages and the function it is. A
-test fails if the `.proto` has a call that is not there.
+test fails if the `.proto` has a call that is not there, and another if the
+server does not take a call for the same: that it changes something, or that
+its answer has data.
 
 ### 2. The socket
 
 - **The one thing that says where is `--socket`, a whole path.** Nothing
   else is read: no address, no port, no abstract socket, no environment
   variable. The code has no TCP to call, but for what `tokio` brings inside.
-- **The folder is private before there is a socket in it.** It is made
-  `0750` if it is missing. If it is there, it must be of the user of the
-  plugin, with nothing for others and no writing for its group. What is
-  above it is looked at from the root, as the server does. No symbolic link
-  is followed.
+- **The folder is private before there is a socket in it.** What is above
+  it is looked at first, from the root, as the server does, and nothing is
+  made where others can write. Then it is made `0750` if it is missing. If
+  it is there, it must be of the user of the plugin, with nothing for others
+  and no writing for its group. No symbolic link is followed.
 - **The kernel makes the socket `0660`**, with a umask that is set for that
   instant. There is no `chmod` after `bind`.
-- **The folder is locked** while the plugin runs, so two plugins do not
-  share it. A socket that is there already is removed only if it is a
+- **A file of the folder, `.lock`, is locked** while the plugin runs, so two
+  plugins do not share it. Only the user of the plugin can open that file.
+  The folder itself could be locked by anyone in its group, who would keep
+  the plugin from starting. A socket that is there already is removed only if it is a
   socket, is of this user and nobody listens at it.
 - It does not run as root, which the server would refuse too.
 
@@ -66,18 +70,32 @@ test fails if the `.proto` has a call that is not there.
 | One that is compressed, is cut, is longer than it says, has more than 65536 entries, or is not of the contract | The status INVALID_ARGUMENT |
 | A call that does not exist | The status UNIMPLEMENTED |
 | A deadline that has passed, counted from when the request began to arrive | `Unavailable`. It is looked at again when the call has its place, and when its thread starts |
-| More calls than `max_concurrent`, or than 512 | They wait for a place until their deadline: `Unavailable` |
+| More calls than `max_concurrent` | They wait for a place until a tenth of their time is left, and are `NoSpace`, as when the server has no place itself ([0030](0030-a-plugin-in-another-process.md), point 4). For `health`, the backend is degraded and not down |
 
-**None of them reaches the plugin.** The backend is wrapped in `checked`
+**None of them reaches the plugin.** The last one happens to a server that
+does all well: it forgets a read at its deadline, and the plugin may still be
+at it. A change that waited until its own deadline would have no answer in
+time, and the server would lose the connection for everybody.
+
+**A plugin is said to take 512 calls at once at most**, whatever it says:
+that is what a connection has. The backend is wrapped in `checked`
 too, if its author did not.
 
 An answer has the limits of 0030 before it is sent. One that does not fit
 is `OutcomeUnknown` if the call changed something, and `Unavailable` if not.
 A page of keys that does not fit is asked for again, shorter.
 
-**What it does not defend from its server:** its time. A server that breaks
-the contract can keep 512 requests in memory and every place taken. It is
-the server that would be without a plugin.
+**What it does not defend from its server:** its time and its memory. A
+server that breaks the contract can keep every place taken. And it can have
+in memory 512 requests on their way and as many more as calls run, up to 512,
+that it has forgotten: 1024 at most, each of `max_message_bytes` and 4 MiB,
+and more when it is read if it is many small entries. That is gigabytes. Only
+the user of the server can do it, and it is the server that would be without
+a plugin.
+
+**The unit has no `MemoryMax=`**: the system would kill the plugin in the
+middle of a creation, and what is right depends on the backend. Whoever
+installs one can write it.
 
 ### 5. How it ends
 
@@ -97,11 +115,12 @@ A call whose connection is cut goes on to its end too.
 ### 6. Secrets
 
 - **Erased:** the buffer in which a request is put together and the one an
-  answer is sent from, which never grow and leave no copy; and the `Secret`s
-  of the contract.
-- **Not erased:** the buffers in which `h2` receives and those of the
-  kernel; a reference, which may be a wrapped key; what the plugin and the
-  library of a vendor make of their own.
+  answer is written in, which never grow; and the `Secret`s of the contract.
+- **Not erased:** the buffers of `h2` and of the kernel, on the way in and
+  **on the way out**. `h2` copies into its own an answer of less than 256
+  bytes, and up to 256 bytes of the beginning of a larger one. So an
+  exported key is copied there whole. Nor a reference, which may be a wrapped
+  key, nor what the plugin and the library of a vendor make of their own.
 - **No core dumps**: the library turns them off when it starts. Swap is
   turned off by the unit. The memory is not locked (`mlockall`): with a
   limit too small it makes the plugin fail later, in the middle of a call.
@@ -109,7 +128,9 @@ A call whose connection is cut goes on to its end too.
   request in it. The call is answered `OutcomeUnknown`, as the gate of the
   server does with a plugin that is compiled in ([0017](0017-the-journal-and-the-gate.md)).
 - The log has names of calls, sizes, times and kinds of error. Of the
-  libraries below, warnings and errors alone.
+  libraries below, warnings and errors alone. **A line that cannot be
+  written is lost**, and the plugin goes on: a full disk must not end it in
+  the middle of a creation. So does the server.
 
 ### 7. The system starts it, and in a laboratory the server may
 
@@ -149,8 +170,8 @@ the side that connects is.
 A call here is one message each way: five bytes, the message and a status.
 That is written by hand, in `frame.rs`, over `hyper`. It is less than what a
 library would ask for around it, and gives three things: a request is
-measured and counted before it is read, the buffers are ours to erase, and a
-manufacturer has fewer dependencies. The other end is `tonic`, and speaks
+measured and counted before it is read, there are fewer buffers that nobody
+erases, and a manufacturer has fewer dependencies. The other end is `tonic`, and speaks
 with it in every test of the server.
 
 | Crate | What it does here | Licence | In the build before |
@@ -166,6 +187,15 @@ with it in every test of the server.
 
 **No crate enters the build that was not in it**, and `deny.toml` does not
 change. The example plugin takes `serde_json`, which was there too.
+
+### 10. What is alike on both sides
+
+`place.rs` looks at the path as `socket.rs` of `kmipkit-server-grpc` does,
+and some lines are the same: `look`, `NOBODY`, the texts of the errors. **They
+are not a copy of somebody else's AGPL code**: the project wrote both and
+holds the rights to both, and gives these lines under Apache-2.0 in
+`contract/` and under AGPL-3.0-only in `server/`. They are not shared: the check
+of each side is its own, and does not depend on the package of the other.
 
 ## What was looked at and left
 

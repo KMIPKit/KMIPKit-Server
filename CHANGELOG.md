@@ -276,6 +276,8 @@ released yet.
   against a plugin, through its process.
 - Units of systemd for the server and for a plugin, each as a user of its
   own ([`docs/installation.md`](docs/installation.md#with-systemd)).
+- A line of the log of the server that cannot be written, on a full disk for
+  one, is lost, and no longer ends the request or the thread that wrote it.
 - A lab may start a plugin itself: `plugin.program` in the lab file. The
   software plugin is also a program, `kmipkit-plugin-software`, which the
   image has.
