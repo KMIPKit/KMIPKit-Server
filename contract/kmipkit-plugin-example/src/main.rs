@@ -39,7 +39,15 @@ impl Plugin for Example {
         let folder = settings["folder"]
             .as_str()
             .ok_or_else(|| wrong("folder is missing: where the keys are"))?;
-        read_dir(folder).map_err(|error| wrong(&format!("folder: {error}")))?;
+        let files = read_dir(folder).map_err(|error| wrong(&format!("folder: {error}")))?;
+        // What a creation left when it was cut has a key in it, which nobody
+        // would destroy. None is under way: a backend is open once at a time.
+        for file in files {
+            let path = file.map_err(nothing_done)?.path();
+            if path.extension().is_some_and(|name| name == "draft") {
+                remove_file(path).map_err(nothing_done)?;
+            }
+        }
         Ok(checked(Box::new(Folder(folder.into()))))
     }
 }
@@ -250,6 +258,8 @@ mod tests {
     fn the_checker_passes_it() {
         let folder = std::env::temp_dir().join(format!("kmipkit-example-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
+        // What a creation that was cut left: `open` takes it away.
+        std::fs::write(folder.join("6b6579.draft"), [1; 17]).unwrap();
         let settings = serde_json::json!({ "folder": folder }).to_string();
         let report = check(&Example, &Config::new(settings));
         let left = read_dir(&folder).unwrap().count();
