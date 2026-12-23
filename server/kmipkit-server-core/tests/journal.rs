@@ -1065,6 +1065,8 @@ fn query_offers_what_the_backend_declares() {
         Operation::Decrypt,
         Operation::Sign,
         Operation::SignatureVerify,
+        Operation::Mac,
+        Operation::MacVerify,
     ];
     let and_uses = |first: &[Operation]| [first, &uses].concat();
     assert_eq!(

@@ -27,7 +27,8 @@ What works today, in KMIP 2.0, 2.1 and 3.0:
 - *Locate*, *Check*, and *Get Attributes*, *Get Attribute List*, *Add*,
   *Modify*, *Set*, *Adjust* and *Delete Attribute*;
 - *Encrypt* and *Decrypt* with a symmetric key ([`crypt.md`](crypt.md));
-- *Sign* and *Signature Verify* ([`signatures.md`](signatures.md)).
+- *Sign* and *Signature Verify*, *MAC* and *MAC Verify*
+  ([`signatures.md`](signatures.md)).
 
 Any other operation is answered *Operation Not Supported*.
 [`objects.md`](objects.md) has what an object is made of, its attributes and
@@ -232,8 +233,8 @@ the server performs the operation or not, and whether KMIP has it or not:
 the answer says nothing about the server. A client with no `operations`
 gets in and may do nothing.
 
-**To use a key a client needs `Encrypt` and `Decrypt`**, or `Sign` and
-`SignatureVerify`; to make one `Create`, `CreateKeyPair` or `Register`; and
+**To use a key a client needs `Encrypt` and `Decrypt`**, `Sign` and
+`SignatureVerify`, or `MAC` and `MACVerify`; to make one `Create`, `CreateKeyPair` or `Register`; and
 `Activate`: each is given by its name, and none brings another.
 
 **`process_with_keys` is for the extraordinary case**
@@ -245,8 +246,9 @@ or empty, unless a client must decrypt something with a key that was revoked:
   *Active*. In KMIP 3.0 that date deactivates the key, and it is needed.
 - `Compromised`: a key that somebody else may have, who can have read the
   data, or written it. Neither of the two brings the other.
-- No setting lets a key that is not *Active* encrypt or sign. What it opens
-  is *Decrypt* and *Signature Verify*, to a client that may ask for them.
+- No setting lets a key that is not *Active* encrypt, sign or make a MAC.
+  What it opens is *Decrypt*, *Signature Verify* and *MAC Verify*, to a
+  client that may ask for them.
 
 [`crypt.md`](crypt.md#a-key-that-is-no-longer-active) says what each risks,
 and how to find these uses in the audit trail. Take the permission out when
@@ -430,8 +432,8 @@ The block is optional.
 
 ## `streams`: data in several requests
 
-An *Encrypt*, a *Decrypt*, a *Sign* or a *Signature Verify* whose data
-comes in several requests ([`crypt.md`](crypt.md),
+An *Encrypt*, a *Decrypt*, a *Sign*, a *Signature Verify*, a *MAC* or a
+*MAC Verify* whose data comes in several requests ([`crypt.md`](crypt.md),
 [`signatures.md`](signatures.md)) is kept in memory between them. The block
 is optional.
 

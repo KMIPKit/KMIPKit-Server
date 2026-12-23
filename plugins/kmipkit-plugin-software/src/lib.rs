@@ -75,6 +75,7 @@
 //! ```
 
 mod cipher;
+mod mac;
 mod master;
 mod seal;
 mod settings;
@@ -85,15 +86,15 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use kmipkit_plugin::kmipkit::Secret;
-use kmipkit_plugin::kmipkit::protocol::attributes::Digest;
+use kmipkit_plugin::kmipkit::protocol::attributes::{CryptographicParameters, Digest};
 use kmipkit_plugin::kmipkit::spec::{
     CryptographicAlgorithm, HashingAlgorithm, KeyFormatType, ProtectionStorageMask,
 };
 use kmipkit_plugin::{
     Backend, BackendError, Call, Capabilities, Config, Context, CreateKey, Created, Crypt, Crypted,
-    Destroyed, ErrorKind, Health, ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Material,
-    MaterialForm, ObjectId, Plugin, PluginInfo, Sign, Signed, Step, Storage, StreamRef, Support,
-    ToSign, Verified, Verify, checked,
+    Destroyed, ErrorKind, Health, ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Mac, Maced,
+    Material, MaterialForm, ObjectId, Plugin, PluginInfo, Sign, Signed, Step, Storage, StreamRef,
+    Support, ToSign, Verified, Verify, VerifyMac, checked,
 };
 use openssl::hash::Hasher;
 use zeroize::Zeroizing;
@@ -177,6 +178,15 @@ enum Work {
     Crypt(cipher::Work),
     Sign(Plan, Hasher),
     Verify(Plan, Hasher),
+    Mac(mac::Mac),
+    VerifyMac(mac::Mac),
+}
+
+/// How far a piece of what is MACed takes it.
+enum Macced {
+    More(StreamRef),
+    /// The MAC the plugin makes of it, at the end.
+    All(Zeroizing<Vec<u8>>),
 }
 
 /// How far a piece of what is signed takes it.
@@ -347,6 +357,49 @@ impl SoftwareBackend {
         };
         self.put(name, of, work).map(Hashed::More)
     }
+
+    /// Makes the MAC of the data, to give it or to compare it.
+    fn macced(
+        &self,
+        id: &ObjectId,
+        key: &KeyRef,
+        makes: bool,
+        step: &Step,
+        parameters: &CryptographicParameters,
+        data: &[u8],
+    ) -> Result<Macced, BackendError> {
+        // Every piece opens the reference, as in `crypt`.
+        let opened = self.open(id, key)?;
+        let of = id.0.as_bytes();
+        let (name, mut mac) = match step {
+            Step::Whole | Step::Begin => {
+                let begun = mac::Mac::begin(parameters, &opened.spec, &opened.material)?;
+                (None, begun)
+            }
+            Step::Continue(stream) | Step::Finish(stream) => {
+                let (name, work) = self.take(stream, of)?;
+                match (work, makes) {
+                    (Work::Mac(mac), true) | (Work::VerifyMac(mac), false) => (Some(name), mac),
+                    _ => return Err(other_use()),
+                }
+            }
+        };
+        mac.update(data)?;
+        if matches!(step, Step::Whole | Step::Finish(_)) {
+            return mac.end().map(Macced::All);
+        }
+        let work = match makes {
+            true => Work::Mac(mac),
+            false => Work::VerifyMac(mac),
+        };
+        self.put(name, of, work).map(Macced::More)
+    }
+}
+
+/// The bytes of a symmetric key, of a cipher or of a MAC, if the plugin has
+/// it.
+fn key_bytes(spec: &KeySpec) -> Option<usize> {
+    cipher::key_bytes(spec).or_else(|| mac::key_bytes(spec))
 }
 
 fn other_use() -> BackendError {
@@ -376,6 +429,13 @@ impl Backend for SoftwareBackend {
             for call in [Call::CreateKey, Call::ImportKey, Call::Crypt] {
                 let algorithm = Some(algorithm.into());
                 let keys = Support::keys(call, KeyClass::Symmetric, algorithm, &bits);
+                capabilities.supports.push(keys);
+            }
+        }
+        for algorithm in mac::MACS {
+            for call in [Call::CreateKey, Call::ImportKey, Call::Mac, Call::VerifyMac] {
+                let algorithm = Some(algorithm.into());
+                let keys = Support::keys(call, KeyClass::Symmetric, algorithm, &[]);
                 capabilities.supports.push(keys);
             }
         }
@@ -439,7 +499,7 @@ impl Backend for SoftwareBackend {
 
     fn create_key(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
         self.enter(ctx)?;
-        let bytes = cipher::key_bytes(&req.spec).ok_or_else(|| {
+        let bytes = key_bytes(&req.spec).ok_or_else(|| {
             error(
                 ErrorKind::UnsupportedParameters,
                 format!("the plugin makes no key like {:?}", req.spec),
@@ -484,7 +544,7 @@ impl Backend for SoftwareBackend {
         // says.
         let is_what_it_says = match spec.class {
             KeyClass::Symmetric => {
-                let bytes = cipher::key_bytes(spec).ok_or_else(unsupported)?;
+                let bytes = key_bytes(spec).ok_or_else(unsupported)?;
                 material.bytes.len() == bytes
             }
             KeyClass::Private => {
@@ -632,6 +692,38 @@ impl Backend for SoftwareBackend {
                 // `checked` has seen that it is there.
                 let signature = req.signature.unwrap_or_default();
                 Ok(Verified::new(plan.verify(&key, &digest, signature)?))
+            }
+        }
+    }
+
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        self.enter(ctx)?;
+        match self.macced(id, key, true, &req.step, req.parameters, req.data)? {
+            Macced::More(stream) => Ok(Maced::more(stream)),
+            Macced::All(mut mac) => Ok(Maced::new(std::mem::take(&mut *mac))),
+        }
+    }
+
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        self.enter(ctx)?;
+        match self.macced(id, key, false, &req.step, req.parameters, req.data)? {
+            Macced::More(stream) => Ok(Verified::more(stream)),
+            Macced::All(mac) => {
+                // `checked` has seen that it is there.
+                let given = req.mac.unwrap_or_default();
+                Ok(Verified::new(mac::same(&mac, given)))
             }
         }
     }

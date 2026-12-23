@@ -249,8 +249,8 @@ released yet.
   allows it. The audit trail tells these uses apart: `success (Deactivated
   key)`. The lab gives the permission to nobody.
 - [`docs/conformance.md`](docs/conformance.md): which mandatory OASIS cases
-  pass, case by case, and why the others do not (48 of 49 in KMIP 2.0, 49 of
-  49 in 2.1, 51 of 58 in 3.0), and what the battery of KMIPKit says. `cargo
+  pass, case by case, and why the others do not (57 of 59 in KMIP 2.0, 58 of
+  59 in 2.1, 60 of 68 in 3.0), and what the battery of KMIPKit says. `cargo
   xtask conformance` writes it, and the continuous integration checks it
   against the image. KMIPKit is taken at a later commit, whose player
   compares *Get Attribute List* in any order: SKFF-M-9 of KMIP 3.0 passes.
@@ -296,8 +296,7 @@ released yet.
   plugin of 0.2 does not work with a server of 0.1. A plugin in Rust is
   compiled again and changes nothing. The checker has two checks more, 12
   and 13, and holds a backend that keeps the usage mask to show it. `Debug`
-  of `Crypt` and `Crypted` no longer shows the IV and the tag. The server
-  does not ask for `mac` and `verify_mac` yet.
+  of `Crypt` and `Crypted` no longer shows the IV and the tag.
 - ***Create Key Pair*, *Sign* and *Signature Verify*** in KMIP 2.0, 2.1 and
   3.0 (decision 0033, [`docs/signatures.md`](docs/signatures.md)). The
   software plugin makes pairs of RSA (2048, 3072 and 4096 bits) and of EC
@@ -311,3 +310,8 @@ released yet.
   kept without being read. A client may name such a key by `ECDSA` when it
   registers it: the object says `EC`. *Cryptographic Domain Parameters* is
   an attribute a client gives when it makes or registers a key, and not later.
+- ***MAC* and *MAC Verify*** in KMIP 2.0, 2.1 and 3.0 (decision 0034,
+  [`docs/signatures.md`](docs/signatures.md#macs)). The software plugin has
+  HMAC with SHA-224, SHA-256, SHA-384 and SHA-512, and makes and takes keys
+  for them, from 112 to 4096 bits. A client needs `MAC` and `MACVerify`
+  among its `operations`.

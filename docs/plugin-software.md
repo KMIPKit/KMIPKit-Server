@@ -174,10 +174,12 @@ key before.
 | What | Kinds |
 |---|---|
 | Creates and imports symmetric keys | AES of 128, 192 and 256 bits; 3DES of 168 bits (three keys, 24 bytes); ChaCha20 and ChaCha20-Poly1305 of 256 bits |
+| Creates and imports keys of a MAC | HMAC with SHA-224, SHA-256, SHA-384 and SHA-512, of 112 to 4096 bits, in whole bytes |
 | Imports | Secret data and opaque objects, of at most 65493 bytes |
 | Makes key pairs | RSA of 2048, 3072 and 4096 bits; EC on P-256, P-384 and P-521 |
 | Imports private keys | RSA, DSA, and EC on the same curves, as PKCS#8, which is the format of the contract. It answers the public key of each |
 | Signs and verifies | See "What it signs with". Whole data, long data in pieces, or a digest |
+| Makes and verifies MACs | See "What it signs with". Whole data, or long data in pieces |
 | Exports | Any of them, in the clear, if it was made to leave |
 | Encrypts and decrypts | See the table below. Whole data, or long data in pieces |
 | Gives random bytes | From the generator of OpenSSL |
@@ -236,6 +238,12 @@ the only place where a key is.
 - **All the rest is refused**, `UnsupportedParameters`: Ed25519, DSA,
   secp256k1, P-224, MD5, SHA-3, and what KMIP 3.0 adds
   ([decision 0033](decisions/0033-key-pairs-and-signatures.md)).
+
+**Its MACs** are HMAC with SHA-224, SHA-256, SHA-384 and SHA-512. A key of
+one of them makes that one alone, and a key of a cipher makes any. A MAC is
+compared in constant time, and whole: one cut short is wrong. HMAC with
+SHA-1, MD5 or SHA-3 and CMAC are refused, `UnsupportedParameters`
+([decision 0034](decisions/0034-macs.md)).
 
 ## What it answers when it refuses
 

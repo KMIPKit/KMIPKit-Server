@@ -103,8 +103,7 @@ be added later, and no backend there is would use them. *Revoke* naming its stat
 ## Consequences
 
 - A plugin written for 0.1 compiles with 0.2 and changes nothing.
-- The core does not call them yet. *Create Key Pair*, *Sign* and *Signature
-  Verify*, and then *MAC* and *MAC Verify*, come with the software plugin's
-  side of each.
+- The core and the software plugin use them from decisions
+  [0033](0033-key-pairs-and-signatures.md) and [0034](0034-macs.md).
 - A PKCS#11 plugin gives `r` and `s` one after the other and converts to DER,
   and holds a session for each long data in pieces.

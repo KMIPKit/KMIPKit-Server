@@ -48,6 +48,8 @@ pub(super) enum Use {
     Decrypt,
     Sign,
     Verify,
+    Mac,
+    VerifyMac,
 }
 
 impl Use {
@@ -55,8 +57,8 @@ impl Use {
     /// (decision 0028).
     fn protects(self) -> bool {
         match self {
-            Use::Encrypt | Use::Sign => true,
-            Use::Decrypt | Use::Verify => false,
+            Use::Encrypt | Use::Sign | Use::Mac => true,
+            Use::Decrypt | Use::Verify | Use::VerifyMac => false,
         }
     }
 
@@ -67,6 +69,8 @@ impl Use {
             Use::Decrypt => CryptographicUsageMask::DECRYPT,
             Use::Sign => CryptographicUsageMask::SIGN,
             Use::Verify => CryptographicUsageMask::VERIFY,
+            Use::Mac => CryptographicUsageMask::MAC_GENERATE,
+            Use::VerifyMac => CryptographicUsageMask::MAC_VERIFY,
         }
     }
 
@@ -341,9 +345,10 @@ fn begins_well(
 }
 
 /// Whether a key in `state` may be used, which is decision 0028: the rule
-/// is of protecting (*Encrypt*, *Sign*) and of processing what is protected
-/// (*Decrypt*, *Signature Verify*), and not of each operation. Answers the state if the use
-/// needs the special permission of the client, for its audit line.
+/// is of protecting (*Encrypt*, *Sign*, *MAC*) and of processing what is
+/// protected (*Decrypt*, *Signature Verify*, *MAC Verify*), and not of each
+/// operation. Answers the state if the use needs the special permission of
+/// the client, for its audit line.
 ///
 /// NIST SP 800-57 Part 1 Rev. 5, sections 7.1 to 7.6, and KMIP 2.1, section
 /// 4.57. Only an Active key protects, and no permission changes that. A
@@ -393,6 +398,8 @@ fn fits_the_use(object: &Object, what: Use) -> Result<(), Refusal> {
         Use::Encrypt | Use::Decrypt => (ObjectType::SymmetricKey, "encrypts and decrypts with"),
         Use::Sign => (ObjectType::PrivateKey, "signs with"),
         Use::Verify => (ObjectType::PublicKey, "verifies a signature with"),
+        Use::Mac => (ObjectType::SymmetricKey, "makes a MAC with"),
+        Use::VerifyMac => (ObjectType::SymmetricKey, "verifies a MAC with"),
     };
     if object_type == Some(takes) {
         return Ok(());

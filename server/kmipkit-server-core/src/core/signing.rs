@@ -1,22 +1,28 @@
 //! *Sign* and *Signature Verify* (KMIP 2.0, sections 6.1.49 and 6.1.50;
 //! 2.1, sections 6.1.55 and 6.1.56; 3.0, sections 6.1.62 and 6.1.63), with a
-//! key pair (decision 0033).
+//! key pair (decision 0033); and *MAC* and *MAC Verify* (2.0, sections
+//! 6.1.31 and 6.1.32; 2.1, sections 6.1.32 and 6.1.33; 3.0, sections 6.1.38
+//! and 6.1.39), with a symmetric key (decision 0034). The four prove, or
+//! look at a proof, and are one path.
 //!
-//! The backend signs with the private key it holds, and verifies with the
-//! public key the catalogue keeps. The core says whether the key may be
-//! used (the module `crypt`), and settles how: KMIP lets a client write the
-//! same signature in several ways, and a plugin is told it in one
-//! ([`settled`], and the contract, `kmipkit_plugin::Sign`).
+//! The backend signs and makes a MAC with the key it holds, and verifies a
+//! signature with the public key the catalogue keeps. The core says whether
+//! the key may be used (the module `crypt`), and settles how: KMIP lets a
+//! client write the same signature in several ways, and a plugin is told it
+//! in one ([`settled`] and [`settled_mac`], and the contract,
+//! `kmipkit_plugin::Sign`).
 //!
-//! Nothing here writes the data, its digest or a signature anywhere but in
-//! the call to the backend and in the answer: `Asked` is never formatted.
+//! Nothing here writes the data, its digest, a signature or a MAC anywhere
+//! but in the call to the backend and in the answer: `Asked` is never
+//! formatted.
 
 use std::time::Instant;
 
 use kmipkit::Secret;
 use kmipkit::protocol::attributes::{Attribute as Given, CryptographicParameters};
 use kmipkit::protocol::operations::{
-    Payload, SignRequest, SignResponse, SignatureVerifyRequest, SignatureVerifyResponse,
+    MacRequest, MacResponse, MacVerifyRequest, MacVerifyResponse, Payload, SignRequest,
+    SignResponse, SignatureVerifyRequest, SignatureVerifyResponse,
 };
 use kmipkit::protocol::{Enumerated, Identifier};
 use kmipkit::s2c::Refusal;
@@ -25,7 +31,9 @@ use kmipkit::spec::{
     PaddingMethod, ResultReason, ValidityIndicator,
 };
 use kmipkit::ttlv::Ttlv;
-use kmipkit_plugin::{BackendError, ErrorKind, KeyRef, ObjectId, Sign, Step, ToSign, Verify};
+use kmipkit_plugin::{
+    BackendError, ErrorKind, KeyRef, Mac, ObjectId, Sign, Step, ToSign, Verify, VerifyMac,
+};
 
 use super::crypt::{
     Correlation, GoesOn, Part, Piece, Stream, Use, given, key_of, name_of, no_such_stream,
@@ -247,6 +255,86 @@ fn settled(
     Ok(settled)
 }
 
+/// The MACs, with the hash of each: HMAC with the hashes that sign
+/// ([`HASHES`]). The two short ones of SHA-512 have no name in KMIP.
+const MACS: [(CryptographicAlgorithm, HashingAlgorithm); 8] = [
+    (CryptographicAlgorithm::HmacSha224, HashingAlgorithm::Sha224),
+    (CryptographicAlgorithm::HmacSha256, HashingAlgorithm::Sha256),
+    (CryptographicAlgorithm::HmacSha384, HashingAlgorithm::Sha384),
+    (CryptographicAlgorithm::HmacSha512, HashingAlgorithm::Sha512),
+    (
+        CryptographicAlgorithm::HmacSha3_224,
+        HashingAlgorithm::Sha3_224,
+    ),
+    (
+        CryptographicAlgorithm::HmacSha3_256,
+        HashingAlgorithm::Sha3_256,
+    ),
+    (
+        CryptographicAlgorithm::HmacSha3_384,
+        HashingAlgorithm::Sha3_384,
+    ),
+    (
+        CryptographicAlgorithm::HmacSha3_512,
+        HashingAlgorithm::Sha3_512,
+    ),
+];
+
+/// The smallest key that makes a MAC, in bits (NIST SP 800-131A Rev. 2,
+/// section 10).
+const MAC_MAKES: i32 = 112;
+
+/// Which MAC a request asks, in the one form a plugin is told
+/// (`kmipkit_plugin::Mac`), or why it cannot.
+///
+/// The parameters name it in *Cryptographic Algorithm*; if they name none,
+/// it is the one of a key that is of a MAC. A key of a cipher makes a MAC
+/// too, if they name one: the test cases CS-AC-M-4 to 6 do it with a key of
+/// AES. A key of one MAC makes no other.
+///
+/// Every refusal is *Bad Cryptographic Parameters*: *Unsupported
+/// Cryptographic Parameters* is not among the errors of these two
+/// operations, in any version (KMIP 2.1, tables 261 and 264).
+fn settled_mac(
+    said: &CryptographicParameters,
+    kept: &[Given],
+    makes: bool,
+) -> Result<CryptographicParameters, Refusal> {
+    let mac = |named: Enumerated<CryptographicAlgorithm>| {
+        let known = MACS.iter().find(|(known, _)| named == *known);
+        known.map(|(_, hash)| *hash)
+    };
+    let of_the_key = first!(kept, CryptographicAlgorithm).filter(|named| mac(*named).is_some());
+    let named = said
+        .cryptographic_algorithm
+        .or(of_the_key)
+        .ok_or_else(|| bad("a MAC needs a Cryptographic Algorithm that names it"))?;
+    let hash = mac(named).ok_or_else(|| bad(format!("this server makes no MAC with {named}")))?;
+    if of_the_key.is_some_and(|own| own != named) {
+        return Err(bad("the key is of another MAC than the parameters name"));
+    }
+    if said.hashing_algorithm.is_some_and(|other| other != hash) {
+        return Err(bad("the parameters name another hash than the MAC's"));
+    }
+    // These would make another MAC: a CMAC, a shorter one, one bound to a
+    // context. Asked and not done is refused, as in `settled`.
+    if said.block_cipher_mode.is_some()
+        || said.tag_length.is_some()
+        || said.context_string.is_some()
+    {
+        let why = "an HMAC has no Block Cipher Mode, Tag Length or Context String";
+        return Err(bad(why));
+    }
+    if makes && first!(kept, CryptographicLength).is_some_and(|bits| bits < MAC_MAKES) {
+        let why = format!("a key makes a MAC from {MAC_MAKES} bits");
+        return Err(bad(why));
+    }
+    Ok(CryptographicParameters {
+        cryptographic_algorithm: Some(named),
+        ..CryptographicParameters::default()
+    })
+}
+
 /// What a request asks. It has no `Debug`: it holds the data.
 struct Asked {
     id: ObjectId,
@@ -254,7 +342,7 @@ struct Asked {
     data: Secret<Vec<u8>>,
     /// Whether the data is its digest, made by the client.
     digested: bool,
-    /// The signature to verify.
+    /// The signature or the MAC to verify.
     proof: Option<Vec<u8>>,
     part: Part,
 }
@@ -316,6 +404,42 @@ impl Asked {
             part,
         })
     }
+
+    fn mac(call: &Call<'_>) -> Result<Asked, Refusal> {
+        let request = MacRequest::decode(&call.item.payload, call.version).map_err(invalid)?;
+        let part = Part::of(
+            request.correlation_value,
+            request.init_indicator,
+            request.final_indicator,
+        )?;
+        Ok(Asked {
+            id: named(call, request.unique_identifier)?,
+            parameters: request.cryptographic_parameters,
+            data: given(request.data, &part)?,
+            digested: false,
+            proof: None,
+            part,
+        })
+    }
+
+    fn verify_mac(call: &Call<'_>) -> Result<Asked, Refusal> {
+        let request =
+            MacVerifyRequest::decode(&call.item.payload, call.version).map_err(invalid)?;
+        let part = Part::of(
+            request.correlation_value,
+            request.init_indicator,
+            request.final_indicator,
+        )?;
+        Ok(Asked {
+            id: named(call, request.unique_identifier)?,
+            parameters: request.cryptographic_parameters,
+            // Every MAC of this server is of its data.
+            data: given(request.data, &part)?,
+            digested: false,
+            proof: request.mac_data,
+            part,
+        })
+    }
 }
 
 /// What a request is done with.
@@ -337,6 +461,7 @@ enum Key {
 /// The end result of a use.
 enum Done {
     Signature(Vec<u8>),
+    Mac(Secret<Vec<u8>>),
     Valid(bool),
 }
 
@@ -349,6 +474,16 @@ impl Core {
     /// *Signature Verify*.
     pub(super) fn signature_verify(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
         self.prove(call, Use::Verify, Asked::verify(call))
+    }
+
+    /// *MAC*.
+    pub(super) fn mac(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        self.prove(call, Use::Mac, Asked::mac(call))
+    }
+
+    /// *MAC Verify*.
+    pub(super) fn mac_verify(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        self.prove(call, Use::VerifyMac, Asked::verify_mac(call))
     }
 
     fn prove(
@@ -399,6 +534,9 @@ impl Core {
         key: Key,
     ) -> Result<Work, Refusal> {
         let settle = |said: &CryptographicParameters| {
+            if matches!(piece.what, Use::Mac | Use::VerifyMac) {
+                return settled_mac(said, kept, piece.what == Use::Mac);
+            }
             let signs = piece.what == Use::Sign;
             let settled = settled(said, kept, signs, self.settings.verify_sha1)?;
             let bytes = settled.hashing_algorithm.and_then(digest_bytes);
@@ -426,11 +564,11 @@ impl Core {
                     return Err(refusal(ResultReason::InvalidField, why));
                 }
                 // The signature is in the first request in the test case
-                // TC-STREAM-SIGNVFY-1, and table 337 of KMIP 2.1 does not
-                // say in which: it is taken in any, once.
+                // TC-STREAM-SIGNVFY-1, and tables 262 and 337 of KMIP 2.1 do
+                // not say in which: it is taken in any, once.
                 let proof = match (proof, &stream.proof) {
                     (Some(_), Some(_)) => {
-                        let why = "the signature came already, in an earlier request";
+                        let why = "what is verified came already, in an earlier request";
                         return Err(refusal(ResultReason::InvalidField, why));
                     }
                     (proof, before) => proof.or_else(|| before.clone()),
@@ -439,8 +577,9 @@ impl Core {
             }
         };
         let ends = matches!(piece.part, Part::Whole | Part::Last(_));
-        if ends && piece.what == Use::Verify && proof.is_none() {
-            let why = "there is no Signature Data to verify";
+        let verifies = matches!(piece.what, Use::Verify | Use::VerifyMac);
+        if ends && verifies && proof.is_none() {
+            let why = "there is no Signature Data or MAC Data to verify";
             return Err(refusal(ResultReason::InvalidMessage, why));
         }
         Ok(Work {
@@ -481,7 +620,25 @@ impl Core {
         let deadline = Instant::now() + self.settings.call_timeout;
         let asker = journal::Asked::of(call);
         let context = asker.context(deadline);
+        let proven = proof.as_deref().filter(|_| ends);
         let answer = match &key {
+            Key::Kept(key) if piece.what == Use::Mac => {
+                let mut request = Mac::new(&parameters, &asked.data);
+                request.step = step;
+                let made = self.gate.call(deadline, |backend| {
+                    backend.mac(&context, piece.id, key, &request)
+                });
+                made.map(|made| (made.mac.map(Done::Mac), made.stream))
+            }
+            Key::Kept(key) if piece.what == Use::VerifyMac => {
+                let mut request = VerifyMac::new(&parameters, &asked.data, &[]);
+                request.step = step;
+                request.mac = proven;
+                let verified = self.gate.call(deadline, |backend| {
+                    backend.verify_mac(&context, piece.id, key, &request)
+                });
+                verified.map(|verified| (verified.valid.map(Done::Valid), verified.stream))
+            }
             Key::Kept(key) => {
                 let mut request = Sign::new(&parameters, input);
                 request.step = step;
@@ -493,7 +650,7 @@ impl Core {
             Key::Public(key) => {
                 let mut request = Verify::new(key, &parameters, input, &[]);
                 request.step = step;
-                request.signature = proof.as_deref().filter(|_| ends);
+                request.signature = proven;
                 let verified = self
                     .gate
                     .call(deadline, |backend| backend.verify(&context, &request));
@@ -518,21 +675,37 @@ impl Core {
         };
         let correlation_value = goes_on.as_ref().map(|(name, _)| name.to_vec());
         let unique_identifier = Some(Identifier::Id(piece.id.0.clone()));
-        let payload = match (piece.what, done) {
-            (Use::Verify, done) => {
-                let validity = done.map(|done| match done {
-                    Done::Valid(true) => ValidityIndicator::Valid,
-                    _ => ValidityIndicator::Invalid,
-                });
-                SignatureVerifyResponse {
-                    unique_identifier,
-                    validity_indicator: validity.map(Into::into),
-                    correlation_value,
-                    ..SignatureVerifyResponse::default()
-                }
-                .encode(call.version)
+        let validity_indicator = match &done {
+            Some(Done::Valid(true)) => Some(ValidityIndicator::Valid.into()),
+            Some(Done::Valid(false)) => Some(ValidityIndicator::Invalid.into()),
+            _ => None,
+        };
+        let payload = match piece.what {
+            Use::Verify => SignatureVerifyResponse {
+                unique_identifier,
+                validity_indicator,
+                correlation_value,
+                ..SignatureVerifyResponse::default()
             }
-            (_, done) => SignResponse {
+            .encode(call.version),
+            Use::VerifyMac => MacVerifyResponse {
+                unique_identifier,
+                validity_indicator,
+                correlation_value,
+                ..MacVerifyResponse::default()
+            }
+            .encode(call.version),
+            Use::Mac => MacResponse {
+                unique_identifier,
+                mac_data: match done {
+                    Some(Done::Mac(mac)) => Some(mac.to_vec()),
+                    _ => None,
+                },
+                correlation_value,
+                ..MacResponse::default()
+            }
+            .encode(call.version),
+            _ => SignResponse {
                 unique_identifier,
                 signature_data: match done {
                     Some(Done::Signature(signature)) => Some(signature),
@@ -571,6 +744,12 @@ fn not_done(
         // The parameters were good when the data began, so what is not is
         // the reference: the backend forgot the data before us.
         (Some(_), ErrorKind::BadParameters) => no_such_stream(),
+        // As `settled_mac` says it.
+        (_, ErrorKind::UnsupportedParameters)
+            if matches!(piece.what, Use::Mac | Use::VerifyMac) =>
+        {
+            bad("the backend does not make this MAC with this key")
+        }
         _ => backend_refusal(error, false),
     }
 }
@@ -582,6 +761,7 @@ mod tests {
     use HashingAlgorithm as H;
     use PaddingMethod as P;
     use ResultReason as R;
+    use kmipkit::spec::BlockCipherMode;
 
     use super::*;
 
@@ -780,5 +960,63 @@ mod tests {
         ] {
             assert_eq!(sign(&said, &rsa), not_done);
         }
+    }
+
+    #[test]
+    fn a_mac_is_named_by_the_parameters_or_by_its_key() {
+        let mac = |named: A| Parameters {
+            cryptographic_algorithm: Some(named.into()),
+            ..Parameters::default()
+        };
+        let settled = |said: &Parameters, key: &[Given], makes| {
+            settled_mac(said, key, makes).map_err(|refused| refused.reason)
+        };
+        let (aes, hmac) = (key(A::Aes, 128), key(A::HmacSha256, 256));
+        let sha256 = Ok(mac(A::HmacSha256));
+        let none = Parameters::default();
+        let with_its_hash = Parameters {
+            hashing_algorithm: Some(H::Sha256.into()),
+            ..mac(A::HmacSha256)
+        };
+        for makes in [true, false] {
+            for (said, key) in [
+                (&mac(A::HmacSha256), &aes),
+                (&mac(A::HmacSha256), &hmac),
+                (&none, &hmac),
+                (&with_its_hash, &aes),
+            ] {
+                assert_eq!(settled(said, key, makes), sha256, "{said:?}");
+            }
+            // One name for every refusal (KMIP 2.1, tables 261 and 264).
+            let with_another = Parameters {
+                hashing_algorithm: Some(H::Sha512.into()),
+                ..mac(A::HmacSha256)
+            };
+            let shorter = Parameters {
+                tag_length: Some(16),
+                ..mac(A::HmacSha256)
+            };
+            let cmac = Parameters {
+                block_cipher_mode: Some(BlockCipherMode::Cmac.into()),
+                ..mac(A::HmacSha256)
+            };
+            for (said, key) in [
+                (&none, &aes),
+                (&shorter, &aes),
+                (&cmac, &aes),
+                (&mac(A::HmacSha1), &aes),
+                (&mac(A::HmacMd5), &aes),
+                (&mac(A::Aes), &aes),
+                (&mac(A::HmacSha512), &hmac),
+                (&with_another, &aes),
+            ] {
+                let bad = Err(R::BadCryptographicParameters);
+                assert_eq!(settled(said, key, makes), bad, "{said:?}");
+            }
+        }
+        // A short key makes none, and verifies.
+        let short = key(A::HmacSha256, 104);
+        assert!(settled(&none, &short, true).is_err());
+        assert_eq!(settled(&none, &short, false), sha256);
     }
 }

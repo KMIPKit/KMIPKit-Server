@@ -17,13 +17,12 @@ fn the_plugin_passes_the_checker() {
     assert!(report.passed(), "{report}");
 
     // Skipped, and nothing else: the plugin has no labels, no states of
-    // its own and no listing, because it stores nothing; and it makes no
-    // MAC.
+    // its own and no listing, because it stores nothing.
     let skipped: Vec<u8> = report
         .checks
         .iter()
         .filter(|check| matches!(check.outcome, Outcome::Skipped(_)))
         .map(|check| check.number)
         .collect();
-    assert_eq!(skipped, [4, 9, 10, 13], "{report}");
+    assert_eq!(skipped, [4, 9, 10], "{report}");
 }
