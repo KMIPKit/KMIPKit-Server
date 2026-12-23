@@ -8,18 +8,30 @@ catalogue is, and which plugin keeps the keys.
 kmipkit-server validate server.yaml          # reads the file and starts nothing
 kmipkit-server create-master-key master-1.key  # for the software plugin, once
 kmipkit-server run server.yaml               # serves until SIGTERM or SIGINT
+kmipkit-server health 127.0.0.1:5696         # whether one attends there
 ```
 
 **Not for production.** The server says so each time it starts.
 
-What works today: the server listens, knows its clients, opens its
-catalogue and its plugin, and answers *Discover Versions*, *Query*,
-*Interop*, *Log*, *Create* of a symmetric key, *Register*, *Get*, *Get
-Attributes*, *Activate*, *Revoke* and *Destroy* in KMIP 2.0, 2.1 and 3.0,
-*Encrypt* and *Decrypt* with a symmetric key ([`crypt.md`](crypt.md)),
-and *Obliterate* in KMIP 3.0. Any other operation is answered *Operation
-Not Supported*. [`objects.md`](objects.md) has what an object is made of,
-its attributes and its states.
+**To try the server, start with the lab**
+([`installation.md`](installation.md)): it makes its certificates and its
+master key, and its file is this one with most of it left out. This page is
+the reference of every setting, for the lab and for a server you set up
+yourself.
+
+What works today, in KMIP 2.0, 2.1 and 3.0:
+
+- *Discover Versions*, *Query*, *Interop* and *Log*;
+- *Create* of a symmetric key, *Register*, *Get*, *Activate*, *Revoke* and
+  *Destroy*, and in KMIP 3.0 *Obliterate*;
+- *Locate*, *Check*, and *Get Attributes*, *Get Attribute List*, *Add*,
+  *Modify*, *Set*, *Adjust* and *Delete Attribute*;
+- *Encrypt* and *Decrypt* with a symmetric key ([`crypt.md`](crypt.md)).
+
+Any other operation is answered *Operation Not Supported*.
+[`objects.md`](objects.md) has what an object is made of, its attributes and
+its states, and [`conformance.md`](conformance.md) what all of it was tried
+with.
 
 ## How it starts
 
@@ -204,6 +216,10 @@ the server performs the operation or not, and whether KMIP has it or not:
 the answer says nothing about the server. A client with no `operations`
 gets in and may do nothing.
 
+**To use a key a client needs `Encrypt` and `Decrypt`**, and to make one
+`Create` or `Register`, and `Activate`: each is given by its name, and none
+brings another.
+
 ***Obliterate* is given by name, as any other.** It removes an object for
 good, with its key and its attributes, in any state
 ([`objects.md`](objects.md)): write `Obliterate` in the `operations` of
@@ -217,7 +233,8 @@ To take a client out, remove it from the file and start the server again.
 
 ## `catalogue`: PostgreSQL
 
-Not opened yet. [`catalogue.md`](catalogue.md) describes the catalogue.
+The server opens it before the plugin, and does not start without it.
+[`catalogue.md`](catalogue.md) describes it.
 
 | Setting | Default | What it is |
 |---|---|---|
@@ -230,6 +247,11 @@ Not opened yet. [`catalogue.md`](catalogue.md) describes the catalogue.
 | `ca_file` | none | The authorities that may have signed the certificate of PostgreSQL, in PEM. Added to those of the system. Giving it asks for TLS with a local server too |
 | `connect_timeout_seconds` | 10 | How long connecting may take |
 | `idle_connections` | 4 | How many connections stay open when nobody uses them. With more requests at once than this, the server opens a connection for each of the rest and is slower ([`performance.md`](performance.md)) |
+
+**Set `idle_connections` to how many requests you expect at once.** With 16
+clients at once, on one laptop, the server gave 1132 keys a second with the
+default of 4 and 1784 with 32 ([`performance.md`](performance.md)). See that
+`max_connections` of PostgreSQL, 100 unless told, leaves room for them.
 
 The connection is over TLS unless PostgreSQL is local, and no setting
 turns that off ([`catalogue.md`](catalogue.md), "Settings").
@@ -312,8 +334,14 @@ optional.
 
 **What it takes of memory:** a *Decrypt* with a tag keeps its clear data
 until the tag has verified. The most a client makes the server keep is
-`max_bytes` times `max_per_client`: 256 MiB with the defaults. Data that
-comes in one request is held to `limits.max_request_bytes` instead.
+`max_bytes` times `max_per_client`: 256 MiB with the defaults. With ten
+clients enrolled that is 2.5 GiB: lower one of the two if the machine has
+not that much to give. Data that comes in one request is held to
+`limits.max_request_bytes` instead.
+
+**It is of one process.** What is half way is lost when the server stops,
+and is not shared between nodes, for the day there are several: the client
+is answered *Invalid Correlation Value* and begins again.
 
 ## `log_level`
 
@@ -358,6 +386,7 @@ with it.
 
 ## What it does not do yet
 
+- A *Deactivated* or *Compromised* key does not decrypt: it is so today, and still to be confirmed ([0026](decisions/0026-encrypt-and-decrypt.md)).
 - **No time limit for a whole request.** A client that sends a request a
   little at a time, never silent for `idle_timeout_seconds`, keeps its
   connection. It is one of the client's own, within

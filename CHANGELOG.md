@@ -229,3 +229,22 @@ released yet.
 - *Usage Limits* are no longer changed nor deleted once some are used.
 - The software plugin takes a tag of 12 to 16 bytes with
   ChaCha20-Poly1305, and not of 16 alone.
+- **The lab.** `kmipkit-server lab <lab file> <folder>` makes test
+  certificates, four clients and a test master key, and serves with the
+  software plugin: it needs a PostgreSQL and nothing else. It says that it
+  is a lab each time it starts, listens on this machine unless told
+  otherwise, and its catalogue is of no other server.
+  `deploy/compose.yaml` starts it with its PostgreSQL, from an image built
+  from the sources (`deploy/Dockerfile`) that has no shell, no root and no
+  secret. No image is published.
+  [`docs/installation.md`](docs/installation.md) is the guide (decision
+  0027).
+- `kmipkit-server health <address>` says whether a server attends there.
+  A connection from the machine itself that ends without a word is now
+  logged at `debug`, and not at `info`.
+- [`docs/conformance.md`](docs/conformance.md): which mandatory OASIS cases
+  pass, case by case, and why the others do not (48 of 49 in KMIP 2.0, 49 of
+  49 in 2.1, 51 of 58 in 3.0), and what the battery of KMIPKit says. `cargo
+  xtask conformance` writes it, and the continuous integration checks it
+  against the image. KMIPKit is taken at a later commit, whose player
+  compares *Get Attribute List* in any order: SKFF-M-9 of KMIP 3.0 passes.

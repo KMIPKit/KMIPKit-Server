@@ -6,9 +6,8 @@ the catalogue of objects, their states and the audit trail; the plugin keeps
 the keys and does the cryptography.
 
 > **Not for production.** Do not put production keys behind it. It is a
-> laboratory server, with no external audit and one maintainer. Today it
-> makes, keeps, gives and destroys keys, and encrypts and decrypts with the
-> symmetric ones; it does not sign, and it is not packaged yet.
+> laboratory server, with no external audit and one maintainer. Nothing of
+> it is released.
 
 Read this first:
 
@@ -24,6 +23,44 @@ Read this first:
 - **It is AGPL-3.0, with a commercial licence for those who need one**
   ([Licences](#licences)).
 
+## Try it
+
+With Docker, from the root of the repository:
+
+```bash
+(umask 077; echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)" > deploy/.env)
+docker compose --file deploy/compose.yaml up --build --detach --wait
+docker compose --file deploy/compose.yaml cp server:/home/nonroot/lab/clients lab-clients
+```
+
+A server listens on `127.0.0.1:5696`, for this machine alone, with its
+PostgreSQL. `lab-clients` has the certificates of four clients. **They are
+test certificates, made on the spot, and so is the master key: never give
+it a real key.** [`docs/installation.md`](docs/installation.md) is the
+guide, with Docker and without it.
+
+## What it does
+
+| | Today |
+|---|---|
+| Operations | *Create* of a symmetric key, *Register*, *Get*, *Locate*, *Check*, *Activate*, *Revoke*, *Destroy*, *Obliterate* (3.0), those that read and change attributes, *Encrypt*, *Decrypt*, *Query*, *Discover Versions*, *Interop* and *Log* |
+| Objects | Symmetric keys (AES, 3DES, ChaCha20), secret data, opaque objects, certificates, public keys, and RSA and DSA private keys |
+| Ciphers, with the software plugin | AES in ECB, CBC and GCM; 3DES in ECB and CBC; ChaCha20 and ChaCha20-Poly1305 |
+| Clients | Each is a certificate, enrolled, with the operations it may ask for. What is not written is denied |
+| Audit trail | A line for each operation. What cannot be written there is not done |
+| Transport | TTLV over TLS 1.2 or later |
+
+**What it does not do**, among others: it makes no key pair, does not sign,
+does not wrap keys and does not make a key again (*Re-key*); it has no
+users nor passwords, no JSON, XML nor HTTPS; it runs as one node,
+with no other to take its place; and it has one plugin, which keeps the keys in
+the server and is not an HSM. It claims no KMIP profile yet.
+
+**What it was tried with** is in
+[`docs/conformance.md`](docs/conformance.md), which a program writes on
+every change: the mandatory OASIS test cases of four server profiles, with
+the reason of each that fails, and the battery of KMIPKit.
+
 ## Licences
 
 Each folder has one licence, and each package states it in its `Cargo.toml`.
@@ -33,7 +70,7 @@ Each folder has one licence, and each package states it in its `Cargo.toml`.
 | `server/` | The core: the server as a library, its catalogue on PostgreSQL, the executable | AGPL-3.0-only |
 | `plugins/` | The plugins of this project: software now; PKCS#11, a bridge to another KMIP server and ESKM later | AGPL-3.0-only |
 | `contract/` | What the author of a plugin builds on: the contract (a Rust trait and its types), the checker a plugin must pass, a fake backend for tests; later the plugin's side of the gRPC adapter and an example plugin | Apache-2.0 |
-| Everything else | The rules of the repository (`xtask/`), the documentation, the workflows | AGPL-3.0-only |
+| Everything else | The image and the lab (`deploy/`), the cases expected to fail (`conformance/`), the rules of the repository (`xtask/`), the documentation, the workflows | AGPL-3.0-only |
 
 The texts are [`LICENSE`](LICENSE) (the GNU Affero General Public License,
 version 3) and [`contract/LICENSE`](contract/LICENSE) (the Apache License,
@@ -74,7 +111,8 @@ The decisions behind the design, each with its reasons, are in
 [`docs/decisions/`](docs/decisions/README.md). What changes is in
 [`CHANGELOG.md`](CHANGELOG.md).
 
-How to run the server, and every setting of its configuration file, is in
+How to start it is in [`docs/installation.md`](docs/installation.md), and
+every setting of its configuration file in
 [`docs/configuration.md`](docs/configuration.md).
 
 The contract a plugin is written against is the package `kmipkit-plugin`.

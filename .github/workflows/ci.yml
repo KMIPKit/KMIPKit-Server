@@ -53,28 +53,86 @@ jobs:
           echo "KMIPKIT_SERVER_TEST_POSTGRES=$KMIPKIT_SERVER_TEST_POSTGRES" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace --locked
-      # The OASIS test cases, played against the program with the software
-      # plugin: those of the Baseline Server, SKFF-M, SKLC-M and CS-BC-M,
-      # of KMIP 2.0, 2.1 and 3.0 (the test `the_oasis_cases_pass` has the
-      # list, and says which two are left out and why). The player and the
-      # cases are of KMIPKit and are not copied here (decision 0017): they
-      # are taken at this commit, after every step that looks at the whole
-      # folder.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: garaguv/KMIPKit
-          ref: 85ffa4a002427e46c67b95148f6dd0f6a6d44e35
-          path: kmipkit
-          persist-credentials: false
-      - name: The OASIS cases
-        run: |
-          cargo build --manifest-path kmipkit/Cargo.toml -p kmipkit-oasis-player --locked
-          export KMIPKIT_OASIS_PLAYER="$GITHUB_WORKSPACE/kmipkit/target/debug/kmipkit-oasis-player"
-          export KMIPKIT_OASIS_CASES="$GITHUB_WORKSPACE/kmipkit/tests/vectors/oasis"
-          cargo test -p kmipkit-server --locked --test server -- --ignored --nocapture
       - name: The log of PostgreSQL
         if: failure()
         run: docker logs kmipkit-server-test-postgres 2>&1 | tail -200
+
+  # The server as a stranger meets it: the image and the PostgreSQL of
+  # deploy/compose.yaml, started as docs/installation.md says. Against it are
+  # played the OASIS cases and the battery of KMIPKit, and what they say
+  # must be docs/conformance.md. The image is built here and stays here:
+  # nothing is pushed anywhere (decision 0027).
+  conformance:
+    name: conformance
+    # By its number: with an OpenSSL older than 3.5 the battery has a check
+    # less, and the page would be another.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    env:
+      COMPOSE_FILE: deploy/compose.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The player, the cases and the battery are of KMIPKit and are not
+      # copied here (decision 0017): they are taken at this commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: garaguv/KMIPKit
+          ref: f5005f2412ee3b2ad98fcba6b331c5e2b922baf6
+          path: kmipkit
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Start the lab
+        run: |
+          (umask 077; echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)" > deploy/.env)
+          docker compose up --build --detach --wait
+          docker compose cp server:/home/nonroot/lab/clients lab-clients
+      # What the image must be, looked at and not supposed.
+      - name: "The image: no root, no shell, no secret"
+        run: |
+          image=kmipkit-server:lab
+          test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 65532:65532
+          for shell in sh bash busybox; do
+            if docker run --rm --entrypoint "$shell" "$image" -c true 2>/dev/null; then
+              echo "::error::the image has $shell"
+              exit 1
+            fi
+          done
+          container="$(docker create "$image")"
+          docker export "$container" | tar --list > "$RUNNER_TEMP/files"
+          docker rm "$container" >/dev/null
+          if grep -E '\.key$|\.env$|(^|/)test-|home/nonroot/.' "$RUNNER_TEMP/files"; then
+            echo "::error::the image has a file it must not have"
+            exit 1
+          fi
+          docker image ls "$image"
+      - name: The OASIS cases and the battery
+        run: cargo xtask conformance kmipkit lab-clients
+      - name: The page is what they said
+        run: |
+          git diff --exit-code docs/conformance.md || {
+            echo "::error::docs/conformance.md is not what the cases and the battery say: cargo xtask conformance"
+            exit 1
+          }
+      - name: Nothing was left half done, and nothing went wrong
+        run: |
+          docker compose logs --no-log-prefix server > "$RUNNER_TEMP/server.log"
+          grep --quiet '^THIS IS A LAB' "$RUNNER_TEMP/server.log"
+          if grep '^ERROR' "$RUNNER_TEMP/server.log"; then exit 1; fi
+          open="$(docker compose exec -T postgres sh -c '
+            PGPASSWORD="$(cat /run/secrets/postgres-password)" psql --username kmipkit \
+              --tuples-only --no-align \
+              --command "SELECT count(*) FROM kmipkit.journal WHERE phase = '"'open'"'"')"
+          test "$open" = 0
+      - name: The logs
+        if: failure()
+        run: |
+          docker compose ps --all
+          docker compose logs --tail 200
 
   # The Developer Certificate of Origin (CONTRIBUTING.md): every commit of
   # a pull request carries `Signed-off-by:` with the address of its author.
@@ -220,7 +278,7 @@ jobs:
   # job skipped (the sign-off outside a pull request) counts as passed.
   passed:
     name: CI passed
-    needs: [checks, sign-off, deny, msrv, cosmian, softhsm]
+    needs: [checks, conformance, sign-off, deny, msrv, cosmian, softhsm]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

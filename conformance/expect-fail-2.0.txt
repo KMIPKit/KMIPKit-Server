@@ -1,0 +1,7 @@
+# The mandatory cases of KMIP 2.0 the server is played with
+# (docs/conformance.md) that do not pass, each with its reason: what
+# `--expect-fail` of kmipkit-oasis-player reads. One that passes fails the
+# run until its line is taken out. A new line cites the specification and
+# has a decision record (docs/decisions/0027-the-lab-and-its-image.md).
+
+CS-BC-M-13-20 The player, not the server. The case asks for a random IV and has as the answer the IV and the data of one run. The profiles let both vary, where "the operation inherently contains variable output" (KMIP Profiles 2.0, section 4.1.1), and the player lets them vary only for a key the server made. The same case of 2.1 and 3.0 has symbols in their place, and passes (decision 0026)

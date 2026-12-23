@@ -98,21 +98,24 @@ container, and sets the variable they read
 ([`docs/catalogue.md`](docs/catalogue.md), "Running the tests"). The other
 tests need no database.
 
-One test plays test cases of OASIS against the server, and is ignored
-unless asked for. Neither the cases nor the program that plays them are
-in this repository: both are in [KMIPKit](https://github.com/garaguv/KMIPKit),
-at the commit `.github/workflows/ci.yml` names.
+### The page of conformance
+
+[`docs/conformance.md`](docs/conformance.md) is written by a program and
+never by hand. CI makes it again on every change, and fails if it is not
+the one that was committed. A change that makes a test case or a check
+pass, or fail, commits the page it makes. It takes a lab with an empty
+catalogue ([`docs/installation.md`](docs/installation.md)) and a checkout
+of [KMIPKit](https://github.com/garaguv/KMIPKit), where the cases and the
+programs that play them are, at the commit `.github/workflows/ci.yml`
+names:
 
 ```bash
-cargo build --manifest-path ../KMIPKit/Cargo.toml -p kmipkit-oasis-player --locked
-export KMIPKIT_OASIS_PLAYER="$PWD/../KMIPKit/target/debug/kmipkit-oasis-player"
-export KMIPKIT_OASIS_CASES="$PWD/../KMIPKit/tests/vectors/oasis"
-cargo test -p kmipkit-server --locked --test server -- --ignored --nocapture
+cargo xtask conformance ../KMIPKit lab-clients
 ```
 
-A second one, ignored too, plays every mandatory case of the first stage
-and prints which pass: it fails for nothing, and is the table to look at
-before and after a piece that should pass more of them.
+It fails if a case fails that is not in `conformance/expect-fail-*.txt`,
+or if one passes that is. A line is added to those files with a reason that
+cites the specification, and a decision record.
 
 `git config core.hooksPath .githooks` turns on a hook that runs the first
 two before each push.

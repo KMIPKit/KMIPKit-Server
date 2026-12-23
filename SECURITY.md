@@ -2,7 +2,9 @@
 
 KMIPKit-Server is **not for production**: it is a laboratory server, with
 no external audit and one maintainer, and nothing of it is released yet.
-Do not put production keys behind it.
+Do not put production keys behind it. What `kmipkit-server lab` starts has
+test certificates and a test master key, and is not for a real key at all
+([`docs/installation.md`](docs/installation.md)).
 
 ## Reporting a vulnerability
 

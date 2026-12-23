@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 kmipkit.workspace = true
-kmipkit-server-core = { path = "../kmipkit-server-core" }
+kmipkit-server-core = { path = "../kmipkit-server-core", features = ["lab"] }
 kmipkit-server-postgres = { path = "../kmipkit-server-postgres" }
 # The contract, and the plugins this program is built with
 # (docs/decisions/0007-one-server-one-plugin.md).
