@@ -183,10 +183,13 @@ fn settled(
         hashing_algorithm: Some(hash),
         ..CryptographicParameters::default()
     };
-    // KMIP 3.0 alone: what no signature of these is made with.
-    if said.deterministic == Some(true) || said.context_string.is_some() {
+    // KMIP 3.0 has these for the algorithms this server does not sign with.
+    // Asked and not done is refused, and never passed over.
+    let flags = [said.deterministic, said.internal, said.external_mu];
+    if flags.contains(&Some(true)) || said.context_string.is_some() || said.random.is_some() {
         return Err(unsupported(
-            "this server signs with no Context String, and not deterministically",
+            "this server signs with no Deterministic, Internal, External Mu, Context String or \
+             Random",
         ));
     }
     if key != CryptographicAlgorithm::Rsa {
@@ -535,5 +538,182 @@ fn not_done(
         // the reference: the backend forgot the data before us.
         (Some(_), ErrorKind::BadParameters) => no_such_stream(),
         _ => backend_refusal(error, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use CryptographicAlgorithm as A;
+    use DigitalSignatureAlgorithm as S;
+    use HashingAlgorithm as H;
+    use PaddingMethod as P;
+    use ResultReason as R;
+
+    use super::*;
+
+    type Parameters = CryptographicParameters;
+
+    fn key(algorithm: A, length: i32) -> Vec<Given> {
+        vec![
+            Given::CryptographicAlgorithm(algorithm.into()),
+            Given::CryptographicLength(length),
+        ]
+    }
+
+    /// The algorithm, the hash and the padding, by their names.
+    fn told(algorithm: A, hash: H, padding: Option<P>) -> Parameters {
+        Parameters {
+            cryptographic_algorithm: Some(algorithm.into()),
+            hashing_algorithm: Some(hash.into()),
+            padding_method: padding.map(Into::into),
+            ..Parameters::default()
+        }
+    }
+
+    fn named(signature: S) -> Parameters {
+        Parameters {
+            digital_signature_algorithm: Some(signature.into()),
+            ..Parameters::default()
+        }
+    }
+
+    fn sign(said: &Parameters, key: &[Given]) -> Result<Parameters, R> {
+        settled(said, key, true, true).map_err(|refused| refused.reason)
+    }
+
+    fn verify(said: &Parameters, key: &[Given]) -> Result<Parameters, R> {
+        settled(said, key, false, true).map_err(|refused| refused.reason)
+    }
+
+    /// However a client writes it, a plugin is told it in one way.
+    #[test]
+    fn the_same_signature_is_told_in_one_way() {
+        let (rsa, ec) = (key(A::Rsa, 2048), key(A::Ec, 256));
+        let pkcs1 = told(A::Rsa, H::Sha256, Some(P::Pkcs1V1_5));
+        let no_algorithm = |mut said: Parameters| {
+            said.cryptographic_algorithm = None;
+            said
+        };
+        let both = Parameters {
+            digital_signature_algorithm: Some(S::Sha256WithRsaEncryption.into()),
+            ..pkcs1.clone()
+        };
+        for said in [
+            pkcs1.clone(),
+            no_algorithm(pkcs1.clone()),
+            named(S::Sha256WithRsaEncryption),
+            both,
+        ] {
+            assert_eq!(sign(&said, &rsa), Ok(pkcs1.clone()), "{said:?}");
+            assert_eq!(verify(&said, &rsa), Ok(pkcs1.clone()), "{said:?}");
+        }
+
+        let ecdsa = told(A::Ec, H::Sha384, None);
+        for said in [
+            ecdsa.clone(),
+            no_algorithm(ecdsa.clone()),
+            told(A::Ecdsa, H::Sha384, None),
+            named(S::EcdsaWithSha384),
+        ] {
+            assert_eq!(sign(&said, &ec), Ok(ecdsa.clone()), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn what_pss_does_not_say_is_written_to_sign_and_left_to_verify() {
+        let rsa = key(A::Rsa, 2048);
+        let pss = told(A::Rsa, H::Sha384, Some(P::Pss));
+        let of = |mask: Option<H>, salt| Parameters {
+            mask_generator: Some(MaskGenerator::Mgf1.into()),
+            mask_generator_hashing_algorithm: mask.map(Into::into),
+            salt_length: salt,
+            ..pss.clone()
+        };
+        assert_eq!(sign(&pss, &rsa), Ok(of(Some(H::Sha384), Some(48))));
+        assert_eq!(verify(&pss, &rsa), Ok(of(None, None)));
+        let by_name = Parameters {
+            hashing_algorithm: Some(H::Sha384.into()),
+            ..named(S::RsassaPss)
+        };
+        assert_eq!(sign(&by_name, &rsa), Ok(of(Some(H::Sha384), Some(48))));
+        // What is said is what is done.
+        let said = of(Some(H::Sha256), Some(222));
+        assert_eq!(sign(&said, &rsa), Ok(said.clone()));
+        assert_eq!(verify(&said, &rsa), Ok(said.clone()));
+        let other_field = Parameters {
+            trailer_field: Some(2),
+            ..pss.clone()
+        };
+        let refused = Err(R::UnsupportedCryptographicParameters);
+        assert_eq!(sign(&other_field, &rsa), refused);
+        // The mask is held to the same hashes.
+        assert_eq!(sign(&of(Some(H::Sha1), Some(20)), &rsa), refused);
+    }
+
+    #[test]
+    fn what_is_missing_or_contradicts_is_bad_and_what_is_weak_is_not_done() {
+        let (rsa, ec) = (key(A::Rsa, 2048), key(A::Ec, 256));
+        let pkcs1 = told(A::Rsa, H::Sha256, Some(P::Pkcs1V1_5));
+        let bad = Err(R::BadCryptographicParameters);
+        for (said, key) in [
+            (Parameters::default(), &rsa),
+            // No padding, no hash, and those of another key.
+            (told(A::Rsa, H::Sha256, None), &rsa),
+            (named(S::RsassaPss), &rsa),
+            (pkcs1.clone(), &ec),
+            (named(S::EcdsaWithSha256), &rsa),
+            (
+                Parameters {
+                    hashing_algorithm: Some(H::Sha512.into()),
+                    ..named(S::Sha256WithRsaEncryption)
+                },
+                &rsa,
+            ),
+            (
+                Parameters {
+                    padding_method: Some(P::Pss.into()),
+                    ..named(S::Sha256WithRsaEncryption)
+                },
+                &rsa,
+            ),
+        ] {
+            assert_eq!(sign(&said, key), bad, "{said:?}");
+            assert_eq!(verify(&said, key), bad, "{said:?}");
+        }
+
+        let not_done = Err(R::UnsupportedCryptographicParameters);
+        let with = |hash| told(A::Rsa, hash, Some(P::Pkcs1V1_5));
+        for hash in [H::Md5, H::Ripemd160, H::Md2] {
+            assert_eq!(sign(&with(hash), &rsa), not_done, "{hash:?}");
+            assert_eq!(verify(&with(hash), &rsa), not_done, "{hash:?}");
+        }
+        assert_eq!(sign(&named(S::DsaWithSha256), &rsa), not_done);
+        // SHA-1 is only verified, and only where the setting has it.
+        for said in [with(H::Sha1), named(S::Sha1WithRsaEncryption)] {
+            assert_eq!(sign(&said, &rsa), not_done);
+            assert_eq!(verify(&said, &rsa), Ok(with(H::Sha1)));
+            assert!(settled(&said, &rsa, false, false).is_err());
+        }
+        // And so is a short key.
+        let short = key(A::Rsa, 1024);
+        assert_eq!(sign(&pkcs1, &short), not_done);
+        assert_eq!(verify(&pkcs1, &short), Ok(pkcs1.clone()));
+        // What KMIP 3.0 added, for other algorithms.
+        for said in [
+            Parameters {
+                deterministic: Some(true),
+                ..pkcs1.clone()
+            },
+            Parameters {
+                context_string: Some(b"for".to_vec()),
+                ..pkcs1.clone()
+            },
+            Parameters {
+                random: Some(Secret::new(vec![0; 32])),
+                ..pkcs1.clone()
+            },
+        ] {
+            assert_eq!(sign(&said, &rsa), not_done);
+        }
     }
 }

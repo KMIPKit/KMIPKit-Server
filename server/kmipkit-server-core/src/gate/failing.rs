@@ -31,6 +31,9 @@ pub enum Cut {
     Late(Duration),
     /// The plugin panics.
     Panic,
+    /// The backend makes the pair and does not say its public key: a
+    /// plugin that is wrong. For `create_key_pair`; any other call is made.
+    NoPublicKey,
 }
 
 /// A [`Backend`] around another one, which cuts the calls it is told to.
@@ -92,7 +95,7 @@ impl FailingBackend {
         work: impl FnOnce() -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
         match cut {
-            None => work(),
+            None | Some(Cut::NoPublicKey) => work(),
             Some(Cut::Refused(kind)) => Err(BackendError::new(kind, "refused on purpose")),
             Some(Cut::RequestLost | Cut::Late(_)) => Err(unknown()),
             Some(Cut::AnswerLost) => {
@@ -200,7 +203,13 @@ impl Backend for FailingBackend {
     }
 
     fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
-        self.cut("create_key_pair", || self.inner.create_key_pair(ctx, req))
+        let cut = self.cuts.take("create_key_pair");
+        let silent = matches!(cut, Some(Cut::NoPublicKey));
+        let mut created = Self::apply(cut, || self.inner.create_key_pair(ctx, req))?;
+        if silent {
+            created.facts.public_key = None;
+        }
+        Ok(created)
     }
 
     fn sign(

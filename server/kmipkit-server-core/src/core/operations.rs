@@ -120,8 +120,14 @@ pub(super) fn made_here(wanted: &mut Wanted) -> Result<(), Refusal> {
         let why = "this server does not choose the random number generator of its backend";
         return Err(refusal(ResultReason::FeatureNotSupported, why));
     }
-    let generator = Tag::RandomNumberGenerator.name();
-    wanted.rows.retain(|row| row.name != generator);
+    // The server writes these two, with what was made.
+    let written = [
+        Tag::RandomNumberGenerator.name(),
+        Tag::CryptographicDomainParameters.name(),
+    ];
+    wanted
+        .rows
+        .retain(|row| !written.contains(&row.name.as_str()));
     Ok(())
 }
 
@@ -749,6 +755,13 @@ impl Core {
             first!(said, CryptographicAlgorithm).or(first!(given, CryptographicAlgorithm));
         let length = first!(said, CryptographicLength).or(first!(given, CryptographicLength));
         let usage = first!(given, CryptographicUsageMask);
+        if first!(given, CryptographicDomainParameters).is_some()
+            && (brought.object_type == ObjectType::SymmetricKey
+                || algorithm.is_some_and(|named| named == CryptographicAlgorithm::Rsa))
+        {
+            let why = "this key has no Cryptographic Domain Parameters";
+            return Err(refusal(ResultReason::InvalidAttribute, why));
+        }
         // Section 6.1.43, table 293: a key is registered with the three;
         // the first two may be in its Key Block. The request says them
         // even where the server reads them in the key.
