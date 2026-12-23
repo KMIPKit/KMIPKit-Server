@@ -485,8 +485,32 @@ fn a_name_is_of_one_object_whoever_asks() {
     lab.settled();
 }
 
+/// What the server logged as a warning or an error, for a test to say
+/// when it fails: the answer of a client never has the cause.
+struct Logged(std::sync::Mutex<Vec<String>>);
+
+static LOGGED: Logged = Logged(std::sync::Mutex::new(Vec::new()));
+
+impl log::Log for Logged {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let mut logged = self.0.lock().unwrap();
+            logged.push(format!("{} {}", record.level(), record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 #[test]
 fn of_two_requests_that_take_a_name_at_once_one_is_refused() {
+    if log::set_logger(&LOGGED).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
     let lab = lab();
     let version = Version::V2_1;
     let name = |text: &str| Attribute::Name(Name::new(text));
@@ -512,7 +536,10 @@ fn of_two_requests_that_take_a_name_at_once_one_is_refused() {
         let refused = Err(ResultReason::NonUniqueNameAttribute);
         assert!(
             outcomes == [Ok(()), refused] || outcomes == [refused, Ok(())],
-            "{outcomes:?}"
+            "{outcomes:?}: the audit trail {:?}, the journal {:?}, the log {:?}",
+            lab.audit().iter().rev().take(6).collect::<Vec<_>>(),
+            lab.rows().iter().rev().take(3).collect::<Vec<_>>(),
+            LOGGED.0.lock().unwrap()
         );
     };
     for round in 0..6 {

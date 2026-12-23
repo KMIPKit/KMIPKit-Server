@@ -136,7 +136,12 @@ The test cases SKFF-M-9 to SKFF-M-12, SKLC-M-3, BL-M-3, 5, 6, 8, 10 and
     transaction, and the constraint refuses the second: of two requests
     at once one commits and the other is answered *Non Unique Name
     Attribute*. `StoreError::NameTaken` is how the core hears it, and
-    the battery of every `Store` asks for it.
+    the battery of every `Store` asks for it. PostgreSQL may tell the
+    loser of a conflict first, and of the name only when it tries again
+    once the winner has finished: so a transaction that lost waits a
+    moment before each new try, or it used up its tries in a few
+    milliseconds and the client was told *General Failure* (seen once in
+    continuous integration, and then at will on a slow database).
 16. ***Create* and *Register* look first**, `Transaction::name_taken`, so
     that no key is made in the backend for an object that will not be
     kept. It is a look and no more: if another request takes the name in

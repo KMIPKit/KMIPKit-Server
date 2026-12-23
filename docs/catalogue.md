@@ -34,7 +34,10 @@ The exact text of the interface is in the code:
    the object changed since. Transactions are serializable: two that
    check a rule and then write cannot both commit
    ([decision 0012](decisions/0012-serializable-transactions-and-a-version-per-object.md)).
-   `Conflict` is ordinary: the transaction is tried again.
+   `Conflict` is ordinary: the transaction is tried again, after a wait
+   that grows from a millisecond. The wait matters: while the
+   transaction that won is finishing its commit, PostgreSQL answers the
+   one that lost with a serialization failure as many times as it asks.
 4. **A query names its tenant.** It is the first argument of every
    method. The one exception is `journal_due_all_tenants`, for the
    server's own task. What belongs to another tenant is not there.
