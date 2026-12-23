@@ -6,12 +6,19 @@
 //! file, says whether it is valid, and starts nothing.
 //! `kmipkit-server create-master-key <file>` makes a master key for the
 //! software plugin. `docs/configuration.md` describes the file.
+//!
+//! `kmipkit-server lab <file> <folder>` runs a laboratory: a server whose
+//! certificates and master key are test ones, made by it.
+//! `kmipkit-server health <address>` says whether a server attends there,
+//! for whatever watches it. `docs/installation.md` has both.
 
+use std::io::Read;
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kmipkit_plugin::Health;
 use kmipkit_server_core::core::Core;
@@ -19,7 +26,11 @@ use kmipkit_server_core::door::Door;
 use kmipkit_server_core::gate::Gate;
 use kmipkit_server_postgres::PgStore;
 
+use crate::config::Config;
+use crate::lab::Lab;
+
 mod config;
+mod lab;
 mod plugin;
 
 /// What the server says each time it starts, whatever the level of its log.
@@ -32,14 +43,22 @@ fn main() -> ExitCode {
     let done = match arguments.as_slice() {
         ["run", file] => {
             eprintln!("{NOTICE}");
-            run(Path::new(file))
+            config::load(Path::new(file)).and_then(|config| run(config, false))
         }
+        ["lab", file, folder] => {
+            eprintln!("{NOTICE}");
+            eprintln!("{}", lab::NOTICE);
+            lab(Path::new(file), Path::new(folder))
+        }
+        ["health", address] => health(address),
         ["validate", file] => config::load(Path::new(file)).map(|_| println!("{file}: valid")),
         ["create-master-key", file] => create_master_key(file),
         _ => {
             eprintln!("usage: kmipkit-server run <configuration file>");
             eprintln!("       kmipkit-server validate <configuration file>");
             eprintln!("       kmipkit-server create-master-key <new file>");
+            eprintln!("       kmipkit-server lab <lab file> <folder>");
+            eprintln!("       kmipkit-server health <address and port>");
             return ExitCode::from(2);
         }
     };
@@ -52,8 +71,33 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(file: &Path) -> Result<(), String> {
-    let config = config::load(file)?;
+/// A laboratory: what is not in its folder is made, and it serves.
+fn lab(file: &Path, folder: &Path) -> Result<(), String> {
+    let config = config::load_lab(file, &Lab::make(folder)?)?;
+    run(config, true)
+}
+
+/// Whether a server attends at `address`. It says nothing to it and closes
+/// its side: a server that attends closes the other, and one that hangs,
+/// though its port is open, does not. It needs no certificate, asks for
+/// nothing and leaves no line in the audit trail.
+fn health(address: &str) -> Result<(), String> {
+    let wait = Duration::from_secs(5);
+    let at: SocketAddr = address
+        .parse()
+        .map_err(|_| format!("{address}: not an address and a port, as 127.0.0.1:5696"))?;
+    let attended = TcpStream::connect_timeout(&at, wait).and_then(|mut server| {
+        server.set_read_timeout(Some(wait))?;
+        server.shutdown(Shutdown::Write)?;
+        server.read(&mut [0])
+    });
+    attended.map_err(|error| format!("{address}: nobody attends: {error}"))?;
+    println!("{address}: a server attends");
+    Ok(())
+}
+
+/// Serves until it is told to stop.
+fn run(config: Config, in_lab: bool) -> Result<(), String> {
     log::set_logger(&Stderr).map_err(|error| error.to_string())?;
     log::set_max_level(config.log_level);
 
@@ -66,7 +110,13 @@ fn run(file: &Path) -> Result<(), String> {
     // The catalogue first: one that was made with another plugin stops
     // the server here, before the backend is touched.
     let name = &config.plugin;
-    let catalogue = PgStore::open(&config.catalogue, name)
+    // The catalogue of a lab is of a lab: neither does a server open it
+    // with `run`, nor a lab that of a server.
+    let owner = match in_lab {
+        true => format!("{name}, in a lab"),
+        false => name.clone(),
+    };
+    let catalogue = PgStore::open(&config.catalogue, &owner)
         .map_err(|error| format!("the catalogue: {error}"))?;
     let backend = plugin::open(name, &config.plugin_settings)
         .map_err(|error| format!("the plugin {name}: {error}"))?;
@@ -84,7 +134,11 @@ fn run(file: &Path) -> Result<(), String> {
     let permissions = Box::new(config.permissions);
     let operations = Box::new(Arc::clone(&core));
     let door = Door::open(&config.door, config.clients, permissions, operations)?;
-    log::info!("listening on {}", door.address()?);
+    let address = door.address()?;
+    if in_lab && !address.ip().is_loopback() {
+        log::warn!("the lab was asked to listen beyond this machine: {address}");
+    }
+    log::info!("listening on {address}");
     std::thread::scope(|scope| {
         // The task of the journal: what an earlier run left half done is
         // settled now, and what this one leaves, every few seconds.

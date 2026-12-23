@@ -1,0 +1,15 @@
+# What the image is built from, and nothing else: no history, no
+# environment file, no key somebody left in a folder.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!contract
+!plugins
+!server
+!spikes
+!xtask
+**/target
+**/*.key
+**/*.pem
+**/.env

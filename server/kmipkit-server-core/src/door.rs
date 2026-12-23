@@ -17,6 +17,8 @@ use kmipkit::Secret;
 use kmipkit::transport::listener::{Incoming, Listener, ListenerConfig, is_accept_timeout};
 use kmipkit::transport::{Error as Transport, Responder as _};
 
+#[cfg(feature = "lab")]
+pub mod certificates;
 pub mod clients;
 pub mod request;
 #[cfg(feature = "testing")]
@@ -243,14 +245,24 @@ impl Place {
     /// The life of a connection, on its thread.
     fn serve(mut self, incoming: Incoming) {
         let shared = Arc::clone(&self.shared);
-        let peer = incoming
-            .peer_addr()
-            .map_or_else(|| "an unknown address".to_owned(), |peer| peer.to_string());
+        let address = incoming.peer_addr();
+        let peer = address.map_or_else(|| "an unknown address".to_owned(), |peer| peer.to_string());
         // A certificate no authority of the listener signed, or one that
         // has expired, ends here.
         let mut connection = match incoming.handshake() {
             Ok(connection) => connection,
-            Err(error) => return log::info!("{peer}: {error}"),
+            Err(error) => {
+                // One from this machine that says nothing is a probe of its
+                // health, every few seconds: not worth a line each.
+                let probe = says_nothing(&error)
+                    && address.is_some_and(|peer| peer.ip().to_canonical().is_loopback());
+                let level = if probe {
+                    log::Level::Debug
+                } else {
+                    log::Level::Info
+                };
+                return log::log!(level, "{peer}: {error}");
+            }
         };
         let certificate = connection.peer_certificate().unwrap_or_default();
         let (identity, fingerprint) = shared.clients.of_certificate(&certificate);
@@ -299,6 +311,13 @@ impl Place {
         }
         log::debug!("{peer}: {client:?} is gone");
     }
+}
+
+/// Whether a handshake failed because the other end closed the connection
+/// before it had said a word. The listener of `kmipkit` tells it in its text
+/// alone; were the text another, such a connection would have its line.
+fn says_nothing(error: &Transport) -> bool {
+    matches!(error, Transport::Handshake(why) if why.contains("unexpected EOF"))
 }
 
 /// A request being answered: what a server that stops waits for.

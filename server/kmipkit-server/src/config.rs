@@ -15,6 +15,8 @@ use kmipkit_server_core::door::{Clients, Enrolment, Limits, Settings, WrittenPer
 use kmipkit_server_postgres::PostgresConfig;
 use saphyr_parser::{Event, Parser, ScalarStyle};
 
+use crate::lab::{self, Lab};
+
 /// What the file says.
 pub struct Config {
     /// Where the server listens, as whom, and its limits.
@@ -38,16 +40,83 @@ pub struct Config {
 
 /// Reads the file. An error says the file, the key and what is wrong.
 pub fn load(path: &Path) -> Result<Config, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()));
-    let folder = path.parent().unwrap_or(Path::new("."));
-    text.and_then(|text| {
-        read(&text, folder).map_err(|error| format!("{}: {error}", path.display()))
-    })
+    load_with(path, Ok)
 }
 
-fn read(text: &str, folder: &Path) -> Result<Config, String> {
-    let mut file = Section::of(String::new(), parse(text)?)?;
+/// Reads the file of a lab: that of a server, without what the lab makes.
+pub fn load_lab(path: &Path, lab: &Lab) -> Result<Config, String> {
+    load_with(path, |file| with_lab(file, lab))
+}
+
+fn load_with(path: &Path, change: impl Fn(Node) -> Result<Node, String>) -> Result<Config, String> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string());
+    text.and_then(|text| read(change(parse(&text)?)?, folder))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The file of a lab with what the lab makes written in it: where its
+/// certificates are, its clients, who may ask for anything, and the
+/// software plugin.
+fn with_lab(file: Node, lab: &Lab) -> Result<Node, String> {
+    let mut file = Section::of(String::new(), file)?;
+    for made in ["clients", "plugin"] {
+        if file.take(made).is_some() {
+            return Err(format!("{made}: a lab makes its own: take it out"));
+        }
+    }
+    let mut address = lab::ADDRESS.to_owned();
+    if let Some(mut listen) = file.section("listen")? {
+        address = listen.text("address")?.unwrap_or(address);
+        listen.end()?;
+    }
+
+    let text = |text: &str| Node::Text(text.to_owned(), false);
+    let number = |number: &str| Node::Text(number.to_owned(), true);
+    let map = |fields: Vec<(&str, Node)>| {
+        let fields = fields.into_iter();
+        Node::Map(fields.map(|(key, node)| (key.to_owned(), node)).collect())
+    };
+    let path = |path: PathBuf| match path.into_os_string().into_string() {
+        Ok(path) => Ok(Node::Text(path, false)),
+        Err(_) => Err("the folder of the lab: its path is not text in UTF-8"),
+    };
+    let listen = map(vec![
+        ("address", text(&address)),
+        ("certificate_file", path(lab.certificate())?),
+        ("key_file", path(lab.key())?),
+        ("client_ca_file", path(lab.authority())?),
+    ]);
+    let mut clients = Vec::new();
+    for name in lab::CLIENTS {
+        let operations = Operation::ENTRIES.iter().map(|entry| text(entry.wire_name));
+        clients.push(map(vec![
+            ("name", text(name)),
+            ("issuer_and_subject_of", path(lab.client(name))?),
+            ("operations", Node::List(operations.collect())),
+        ]));
+    }
+    let master_key = map(vec![
+        ("number", number("1")),
+        ("file", path(lab.master_key())?),
+    ]);
+    let settings = map(vec![
+        ("master_keys", Node::List(vec![master_key])),
+        ("seal_with", number("1")),
+    ]);
+    let plugin = map(vec![("name", text("software")), ("settings", settings)]);
+    for (key, node) in [
+        ("listen", listen),
+        ("clients", Node::List(clients)),
+        ("plugin", plugin),
+    ] {
+        file.fields.push((key.to_owned(), node));
+    }
+    Ok(Node::Map(file.fields))
+}
+
+fn read(file: Node, folder: &Path) -> Result<Config, String> {
+    let mut file = Section::of(String::new(), file)?;
 
     let mut listen = file.section("listen")?.ok_or("listen: is missing")?;
     let key_file = listen.file("key_file", folder)?;

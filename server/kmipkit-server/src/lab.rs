@@ -1,0 +1,97 @@
+//! What `kmipkit-server lab` makes, so that a person can try the server
+//! with nothing but a PostgreSQL: test certificates and a test master key,
+//! in a folder of their own. `docs/installation.md` has the guide.
+//!
+//! None of it may be taken for the real thing. Every name says `test`, the
+//! files' and the certificates' own; the key of the authority is written
+//! nowhere, so nothing else is ever signed with it; the certificates end
+//! in a few weeks.
+
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+use kmipkit_server_core::door::certificates::{Identity, is_valid_in};
+
+/// What the lab says each time it starts, after what every server says.
+pub const NOTICE: &str = "THIS IS A LAB. Its certificates and its master key are TEST ONES, made by \
+                          this program: whoever can read its folder has every key of this server. \
+                          NEVER GIVE IT A REAL KEY.";
+
+/// Where the lab listens unless its file says where: on this machine, and
+/// for nobody else.
+pub const ADDRESS: &str = "127.0.0.1:5696";
+
+/// The clients of the lab. Several, to see that one does not see the
+/// objects of another; and because the OASIS cases of each version of KMIP
+/// want a server with no other's objects (`cargo xtask conformance`).
+pub const CLIENTS: [&str; 4] = ["client-1", "client-2", "client-3", "client-4"];
+
+/// For how many days the certificates are valid.
+const DAYS: i64 = 60;
+
+/// The folder of a lab, with everything made.
+pub struct Lab(PathBuf);
+
+impl Lab {
+    /// Makes in `folder` what is not there yet. Certificates that end
+    /// today are made again, all of them. A master key is never made
+    /// again: the catalogue of the lab opens with that one alone.
+    pub fn make(folder: &Path) -> Result<Lab, String> {
+        let wrong = |error: std::io::Error| format!("{}: {error}", folder.display());
+        let mut owner_only = DirBuilder::new();
+        owner_only.recursive(true).mode(0o700);
+        owner_only.create(folder.join("clients")).map_err(wrong)?;
+        let lab = Lab(folder.canonicalize().map_err(wrong)?);
+        if !lab.master_key().try_exists().map_err(wrong)? {
+            kmipkit_plugin_software::create_master_key_file(&lab.master_key()).map_err(wrong)?;
+        }
+        // Written the last: with it, the rest is there.
+        let made = match std::fs::read(lab.authority()) {
+            Ok(pem) => is_valid_in(&pem, 1).unwrap_or(false),
+            Err(_) => false,
+        };
+        if !made {
+            lab.make_certificates().map_err(wrong)?;
+        }
+        Ok(lab)
+    }
+
+    fn make_certificates(&self) -> std::io::Result<()> {
+        let days = (-1, DAYS);
+        let authority = Identity::authority("TEST authority of a KMIPKit-Server lab", days)?;
+        let issue =
+            |name: &str| authority.issue(&format!("TEST {name} of a KMIPKit-Server lab"), days);
+        issue("server")?.write(&self.0, "test-server")?;
+        for client in CLIENTS {
+            issue(client)?.write(&self.0.join("clients"), &format!("test-{client}"))?;
+        }
+        std::fs::write(self.authority(), authority.certificate_pem()?)
+    }
+
+    /// The certificate of the server.
+    pub fn certificate(&self) -> PathBuf {
+        self.0.join("test-server.pem")
+    }
+
+    /// Its private key.
+    pub fn key(&self) -> PathBuf {
+        self.0.join("test-server.key")
+    }
+
+    /// The master key of the software plugin.
+    pub fn master_key(&self) -> PathBuf {
+        self.0.join("test-master.key")
+    }
+
+    /// The authority that signed every certificate. It is among the files
+    /// of the clients, which are all a client needs.
+    pub fn authority(&self) -> PathBuf {
+        self.0.join("clients/test-ca.pem")
+    }
+
+    /// The certificate of a client.
+    pub fn client(&self, name: &str) -> PathBuf {
+        self.0.join(format!("clients/test-{name}.pem"))
+    }
+}

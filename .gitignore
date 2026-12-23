@@ -1,2 +1,7 @@
 # What Cargo builds.
 target
+# The password of the lab's PostgreSQL (deploy/.env.example), and what
+# `kmipkit-server lab` makes in the folders the guides name.
+/deploy/.env
+/lab/
+/lab-clients/

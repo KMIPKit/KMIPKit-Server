@@ -1,0 +1,77 @@
+# A laboratory: KMIPKit-Server and its PostgreSQL. NOT FOR PRODUCTION, and
+# not for a real key: the certificates and the master key are test ones,
+# made by the server the first time it starts. The guide, with the commands,
+# is docs/installation.md.
+#
+# It listens on this machine and nowhere else. PostgreSQL has no network at
+# all: the server reaches it through its Unix socket, in a volume the two
+# share.
+name: kmipkit-server-lab
+
+services:
+  server:
+    image: kmipkit-server:lab
+    # Built here: there is no such image to download.
+    pull_policy: build
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: [lab, /etc/kmipkit-server/lab.yaml, /home/nonroot/lab]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${KMIP_PORT:-5696}:5696"
+    volumes:
+      - ./lab.yaml:/etc/kmipkit-server/lab.yaml:ro
+      - lab:/home/nonroot
+      - postgres-socket:/var/run/postgresql
+    secrets:
+      # The server refuses a password that others than its user can read.
+      - source: postgres-password
+        uid: "65532"
+        gid: "65532"
+        mode: 0400
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # A core dump would hold keys.
+    ulimits:
+      core: 0
+
+  postgres:
+    # postgres:18.7, the one of scripts/test-postgres.sh.
+    image: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    network_mode: none
+    command: [postgres, -c, "listen_addresses="]
+    environment:
+      POSTGRES_USER: kmipkit
+      POSTGRES_DB: kmipkit
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+      # Unless told, the image lets in whoever reaches the socket.
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - postgres-socket:/var/run/postgresql
+    secrets: [postgres-password]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # While the image prepares the database another PostgreSQL listens on
+      # the same socket: the one that stays is the first process.
+      test: ["CMD-SHELL", "grep --quiet '^postgres$$' /proc/1/comm && pg_isready --quiet --username kmipkit"]
+      interval: 5s
+      timeout: 5s
+      start_period: 60s
+      start_interval: 1s
+
+volumes:
+  # What the lab made: its certificates and its master key. It goes with
+  # postgres-data: neither is of any use without the other.
+  lab:
+  postgres-data:
+  postgres-socket:
+
+secrets:
+  postgres-password:
+    # Of deploy/.env, which is not committed: deploy/.env.example.
+    environment: POSTGRES_PASSWORD

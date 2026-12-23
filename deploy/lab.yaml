@@ -1,0 +1,18 @@
+# The lab file of deploy/compose.yaml: a configuration file without what
+# the lab makes, which is its certificates, its clients and its plugin
+# (docs/installation.md). Any other setting of docs/configuration.md can be
+# written here.
+
+listen:
+  # Every address of the container. compose.yaml publishes the port on
+  # 127.0.0.1 of the machine alone.
+  address: 0.0.0.0:5696
+
+catalogue:
+  # The folder of the Unix socket of PostgreSQL.
+  host: /var/run/postgresql
+  database: kmipkit
+  user: kmipkit
+  password_file: /run/secrets/postgres-password
+  # As many as requests are expected at once (docs/performance.md).
+  idle_connections: 32
