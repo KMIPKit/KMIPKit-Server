@@ -30,3 +30,4 @@ record supersedes the old one and both stay.
 | [0022](0022-the-attributes-one-at-a-time.md) | The attributes, one at a time | Accepted |
 | [0023](0023-an-attribute-the-backend-keeps.md) | An attribute the backend keeps | Accepted |
 | [0024](0024-the-undo-of-a-batch.md) | The undo of a batch | Accepted |
+| [0025](0025-the-formats-of-a-key.md) | The formats of a key | Accepted |

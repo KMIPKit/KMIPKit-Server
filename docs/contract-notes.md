@@ -647,6 +647,44 @@ contract is closed, so none of this changed it.
   *Protection Storage Mask* of every key is that one. A backend with
   keys in more than one kind of storage cannot say which.
 
+### A private key, when the core came to register one
+
+Written with the formats of a key
+([decision 0025](decisions/0025-the-formats-of-a-key.md)). The contract
+is closed, so none of this changed it.
+
+- **The fake backend keeps no private key, and the checker makes none.**
+  `import_key` of the class `Private` is `UnsupportedParameters` in the
+  fake, so the core cannot be tried with a private key against it: its
+  tests with the fake stop where the key reaches the backend, and a
+  private key is tried whole through the program, with the software
+  plugin. **For contract 0.2:** the fake imports a private key, and the
+  checker has a check that imports one, exports it and compares
+  `KeyFacts::public_key`.
+- **PKCS#8 is the one format of a private key, and the contract does not
+  say which PKCS#8.** The core gives the one OpenSSL writes: version 0,
+  no attributes, DER. What a client registered besides its key (the
+  attributes of its PKCS#8, the public key of a version 1) cannot be
+  kept by any backend, and does not come back. **For contract 0.2:** the
+  contract says so, as it says "PKCS#8 DER".
+- **`KeySpec::length_bits` of a private key** is taken as the bits of
+  the modulus of an RSA key and of the prime `p` of a DSA key, which is
+  the *Cryptographic Length* of KMIP. The contract says "bits" and no
+  more; the software plugin checks it against what OpenSSL calls the
+  bits of the key, which is the same number for both.
+- **`KeyFacts::public_key` is not used after `import_key`.** The core
+  had the key in its hands, and keeps nothing of its public half
+  (decision 0025, point 10). An operation that needs it asks
+  `describe_key`.
+- **`KeyFacts::digests` is not used either**, as for any imported key:
+  the core hashes the key in the formats of KMIP, and the plugin knows
+  one.
+- **A backend that imports no private key of an algorithm** answers
+  `UnsupportedParameters`, which a client reads as *Unsupported
+  Cryptographic Parameters*. The capabilities say which algorithms a
+  backend imports, and the core does not read them before it calls: the
+  answer would be the same.
+
 ### Different from the design
 
 - **A registered object is kept in two parts, and the catalogue has the
@@ -678,6 +716,15 @@ contract is closed, so none of this changed it.
 - **The journal has no column for a reference**, so the row "the backend
   has no labels" of section 5.4 is as the design said: it is in the
   journal for a person to look at, and nothing more can be done.
+- **The public half of a registered private key is not in the
+  catalogue.** Section 3.5 says "the public part is kept in the
+  catalogue", from `KeyFacts::public_key`. Nothing reads it yet, and a
+  client that wants the public key as an object registers it. It is
+  kept when an operation needs it, or when a key pair is made.
+- **What is not converted in a *Register* is *Feature Not Supported*,
+  not *Key Format Type Not Supported*** as section 12.1 said: the
+  specification has that reason for a *Get* alone (decision 0025, point
+  6).
 - **The audit line of what the door answers** arrives here: the door was
   written before there was a catalogue to write it in.
 - **Health has no endpoint yet.** It is asked at every pass of the task,

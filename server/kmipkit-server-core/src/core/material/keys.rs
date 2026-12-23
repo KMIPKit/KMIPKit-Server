@@ -705,38 +705,27 @@ mod tests {
                 assert_eq!(back, material, "{came:?}");
             }
 
-            let key = public(&key);
+            let half = public(&key);
             let of_public = formats(algorithm, false);
             for came in of_public {
-                let material = public_material(&key, (*came).into()).unwrap();
+                let material = public_material(&half, (*came).into()).unwrap();
                 let read = public_key((*came).into(), &material).unwrap().unwrap();
                 assert_eq!(bits_of(&read), bits_of(&key));
                 assert!(read.public_eq(&key), "{came:?}");
                 for given in of_public {
                     let given = (*given).into();
-                    let (back, first) =
-                        (public_material(&read, given), public_material(&key, given));
-                    assert_eq!(back.unwrap(), first.unwrap(), "{came:?} as {given}");
+                    let back = public_material(&read, given).unwrap();
+                    assert_eq!(back, public_material(&half, given).unwrap(), "{came:?}");
                 }
             }
-            // A format of the other half, and of the other algorithm.
+            // No half in a format of the other, nor of another kind of key.
             for other in [of_public[of_public.len() - 1], KeyFormatType::Raw] {
-                let refused = reason(private_material(
-                    &PKey::from(key_of(algorithm)),
-                    other.into(),
-                ));
+                let refused = reason(private_material(&key, other.into()));
                 assert_eq!(refused, ResultReason::KeyFormatTypeNotSupported);
             }
             let other = of_private[of_private.len() - 1];
-            let refused = reason(public_material(&key, other.into()));
+            let refused = reason(public_material(&half, other.into()));
             assert_eq!(refused, ResultReason::KeyFormatTypeNotSupported);
-        }
-    }
-
-    fn key_of(algorithm: CryptographicAlgorithm) -> PKey<Private> {
-        match algorithm {
-            RSA => rsa(),
-            _ => dsa(),
         }
     }
 
