@@ -521,7 +521,8 @@ create.
 11. The backend takes `max_concurrent` calls at the same time.
 12. A key pair signs, and its signatures verify and no others do. The
     checker looks at each signature with OpenSSL and the public key of the
-    pair, and gives the backend right and wrong ones. A private key that is
+    pair, and gives the backend right and wrong ones. A digest that has not
+    the length of its hash is not signed. A private key that is
     imported comes back the same when it is exported.
 13. A MAC is the right one, and no other verifies.
 
