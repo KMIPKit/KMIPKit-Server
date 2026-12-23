@@ -969,36 +969,37 @@ pub(crate) fn read_verify_mac(message: Option<proto::VerifyMac>) -> Result<Owned
 }
 
 /// The answers of a call that takes long data: a result, or how to go on.
-/// One with neither says nothing, and is not read.
 macro_rules! in_pieces {
-    ($($answer:ident.$result:ident ($to:expr, $from:expr))*) => {$(
+    ($($answer:ident $module:ident ($field:ident $variant:ident $to:expr, $from:expr))*) => {$(
         impl Carried for $answer {
             type Message = proto::$answer;
             fn write(self) -> Result<proto::$answer> {
-                Ok(proto::$answer {
-                    $result: self.$result.map($to),
-                    stream: self.stream.map(StreamRef::write).transpose()?,
-                })
+                use proto::$module::Outcome;
+                let outcome = match (self.$field, self.stream) {
+                    (Some(result), None) => Outcome::$variant($to(result)),
+                    (None, Some(stream)) => Outcome::Stream(stream.write()?),
+                    _ => return Err(WireError::new(concat!(
+                        "a ", stringify!($answer), " has a result or a stream, and one of the two"
+                    ))),
+                };
+                Ok(proto::$answer { outcome: Some(outcome) })
             }
             fn read(message: proto::$answer) -> Result<Self> {
-                let stream = message.stream.map(StreamRef::read).transpose()?;
-                match (message.$result, stream) {
-                    (Some(result), None) => Ok($answer::new($from(result))),
-                    (None, Some(stream)) => Ok($answer::more(stream)),
-                    _ => Err(WireError::new(concat!(
-                        stringify!($answer),
-                        " has neither a result nor a reference to go on, or both"
-                    ))),
-                }
+                use proto::$module::Outcome;
+                let outcome = need(message.outcome, concat!(stringify!($answer), ".outcome"))?;
+                Ok(match outcome {
+                    Outcome::$variant(result) => $answer::new($from(result)),
+                    Outcome::Stream(stream) => $answer::more(StreamRef::read(stream)?),
+                })
             }
         }
     )*};
 }
 
 in_pieces! {
-    Signed.signature(|signature| signature, |signature| signature)
-    Verified.valid(|valid| valid, |valid| valid)
-    Maced.mac(proto::Secret, |mac: proto::Secret| mac.0)
+    Signed signed (signature Signature std::convert::identity, std::convert::identity::<Vec<u8>>)
+    Verified verified (valid Valid std::convert::identity, std::convert::identity)
+    Maced maced (mac Mac proto::Secret, |mac: proto::Secret| mac.0)
 }
 
 // --- Listing --------------------------------------------------------------------

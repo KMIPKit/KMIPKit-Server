@@ -927,11 +927,14 @@ message SignReply {
 
 // What signing gave. Since 0.2.
 message Signed {
-  // The signature. Absent: there is more data to come.
-  optional bytes signature = 1;
-  // The reference to give with the next piece. Absent: there is no next
-  // piece.
-  Secret stream = 2;
+  // One of the two.
+  oneof outcome {
+    // The signature.
+    bytes signature = 1;
+    // There is more data to come: the reference to give with the next
+    // piece.
+    Secret stream = 2;
+  }
 }
 
 // Verifies a signature with a public key. Since 0.2. It is about no key of
@@ -972,11 +975,14 @@ message VerifyReply {
 
 // What verifying a signature or a MAC gave. Since 0.2.
 message Verified {
-  // Whether it is right. Absent: there is more data to come.
-  optional bool valid = 1;
-  // The reference to give with the next piece. Absent: there is no next
-  // piece.
-  Secret stream = 2;
+  // One of the two.
+  oneof outcome {
+    // Whether it is right.
+    bool valid = 1;
+    // There is more data to come: the reference to give with the next
+    // piece.
+    Secret stream = 2;
+  }
 }
 
 // Makes a MAC. Since 0.2.
@@ -1014,11 +1020,14 @@ message MacReply {
 
 // What making a MAC gave. Since 0.2.
 message Maced {
-  // The MAC. Absent: there is more data to come.
-  Secret mac = 1;
-  // The reference to give with the next piece. Absent: there is no next
-  // piece.
-  Secret stream = 2;
+  // One of the two.
+  oneof outcome {
+    // The MAC.
+    Secret mac = 1;
+    // There is more data to come: the reference to give with the next
+    // piece.
+    Secret stream = 2;
+  }
 }
 
 // Verifies a MAC. Since 0.2.

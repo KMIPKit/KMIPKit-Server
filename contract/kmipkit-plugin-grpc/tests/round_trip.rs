@@ -21,10 +21,12 @@ use kmipkit_plugin::{
     AttributeChange, BackendError, CONTRACT, Call, Capabilities, Client, Config, Context,
     ContractVersion, CreateKey, Created, Crypt, Crypted, Cursor, DestroyKind, Destroyed, Direction,
     ErrorKind, Feature, Found, Health, ImportKey, KeyClass, KeyFacts, KeyPage, KeyRef, KeySpec,
-    Listing, LoadedLibrary, Material, ObjectId, PluginInfo, RequestId, StateChange, Step, Storage,
-    StreamRef, Support,
+    Listing, LoadedLibrary, Mac, Maced, Material, ObjectId, PluginInfo, RequestId, Sign, Signed,
+    StateChange, Step, Storage, StreamRef, Support, ToSign, Verified, Verify, VerifyMac,
 };
-use kmipkit_plugin_grpc::{LARGEST, OwnedContext, ROOM, WireError, agree, largest_message, proto};
+use kmipkit_plugin_grpc::{
+    LARGEST, OwnedContext, ROOM, SPOKEN, WireError, agree, largest_message, proto,
+};
 use prost::Message;
 use protox::prost_reflect::{self, DescriptorPool, DynamicMessage, ReflectMessage};
 
@@ -374,6 +376,12 @@ fn every_field_of_every_request_travels() {
             |m| m.read().map(|(ctx, create)| (back(ctx), create)),
             (owned.clone(), create.clone()),
         );
+        whole(
+            "CreateKeyPairRequest",
+            proto::CreateKeyPairRequest::new(ctx, &create),
+            |m| m.read().map(|(ctx, create)| (back(ctx), create)),
+            (owned.clone(), create.clone()),
+        );
         let material = Material::clear(KeyClass::Private, HIDDEN[..].to_vec());
         let import = ImportKey::new(id(), spec(), CryptographicUsageMask::SIGN, true, material);
         whole(
@@ -423,8 +431,55 @@ fn every_field_of_every_request_travels() {
                 m.read()
                     .map(|(ctx, id, key, crypt)| (back(ctx), id, key, crypt))
             },
-            (owned, id(), key(), there),
+            (owned.clone(), id(), key(), there),
         );
+
+        let finish = || Step::Finish(StreamRef(HIDDEN.to_vec()));
+        // The request there, which shows nothing of what is hidden.
+        macro_rules! with_data {
+            ($name:ident, $message:expr, $asked:expr, $as:ident) => {{
+                let message = $message;
+                let there = sent(message.as_ref().unwrap()).read().unwrap().3;
+                assert_eq!(there.$as(), $asked);
+                assert!(!shows_what_is_hidden(&format!("{there:?}")));
+                whole(
+                    stringify!($name),
+                    message,
+                    |m| {
+                        m.read()
+                            .map(|(ctx, id, key, asked)| (back(ctx), id, key, asked))
+                    },
+                    (owned.clone(), id(), key(), there),
+                );
+            }};
+        }
+        for input in [ToSign::Data(&HIDDEN), ToSign::Digest(&HIDDEN)] {
+            let mut sign = Sign::new(&parameters, input);
+            sign.step = finish();
+            let message = proto::SignRequest::new(ctx, &id(), &key(), &sign);
+            with_data!(SignRequest, message, sign, as_sign);
+
+            let mut verify = Verify::new(b"public", &parameters, input, b"signature");
+            verify.step = finish();
+            let message = proto::VerifyRequest::new(ctx, &verify);
+            let (_, there) = sent(message.as_ref().unwrap()).read().unwrap();
+            assert_eq!(there.as_verify(), verify);
+            assert!(!shows_what_is_hidden(&format!("{there:?}")));
+            whole(
+                "VerifyRequest",
+                message,
+                |m| m.read().map(|(ctx, verify)| (back(ctx), verify)),
+                (owned.clone(), there),
+            );
+        }
+        let mut mac = Mac::new(&parameters, &HIDDEN);
+        mac.step = finish();
+        let message = proto::MacRequest::new(ctx, &id(), &key(), &mac);
+        with_data!(MacRequest, message, mac, as_mac);
+        let mut verify = VerifyMac::new(&parameters, &HIDDEN, &HIDDEN);
+        verify.step = finish();
+        let message = proto::VerifyMacRequest::new(ctx, &id(), &key(), &verify);
+        with_data!(VerifyMacRequest, message, verify, as_verify_mac);
     });
 }
 
@@ -448,6 +503,16 @@ fn every_field_of_every_answer_travels() {
         SetStateReply: ();
         SetAttributesReply: ();
         CryptReply: crypted();
+        CreateKeyPairReply: Created::new(key(), facts());
+        SignReply: Signed::new(vec![0x30, 0x45]);
+        SignReply: Signed::more(StreamRef(HIDDEN.to_vec()));
+        VerifyReply: Verified::new(true);
+        VerifyReply: Verified::new(false);
+        VerifyReply: Verified::more(StreamRef(HIDDEN.to_vec()));
+        MacReply: Maced::new(HIDDEN[..].to_vec());
+        MacReply: Maced::more(StreamRef(HIDDEN.to_vec()));
+        VerifyMacReply: Verified::new(false);
+        VerifyMacReply: Verified::more(StreamRef(HIDDEN.to_vec()));
         RandomReply: Secret::from(HIDDEN);
         ListKeysReply: KeyPage::new(vec![found(), found()], Some(Cursor(HIDDEN.to_vec())));
         FindKeyReply: vec![found(), found()];
@@ -461,7 +526,7 @@ fn every_field_of_the_greeting_and_of_the_opening_travels() {
         "GreetRequest",
         proto::GreetRequest::new(),
         |m| m.read(),
-        vec![CONTRACT],
+        SPOKEN.to_vec(),
     );
     whole(
         "GreetReply",
@@ -522,6 +587,19 @@ fn what_is_optional_may_be_absent_and_what_is_empty_is_not_absent() {
     crypt.tag = Some(&[]);
     assert_eq!(there(&crypt).as_crypt(), crypt);
 
+    // A first piece has no signature and no MAC to look at yet, and an
+    // empty one is a wrong one.
+    for proof in [None, Some(&[][..])] {
+        let mut verify = Verify::new(&[], &nothing, ToSign::Data(&[]), &[]);
+        verify.signature = proof;
+        let message = proto::VerifyRequest::new(&ctx, &verify).unwrap();
+        assert_eq!(sent(&message).read().unwrap().1.as_verify(), verify);
+        let mut verify = VerifyMac::new(&nothing, &[], &[]);
+        verify.mac = proof;
+        let message = proto::VerifyMacRequest::new(&ctx, &id, &key, &verify).unwrap();
+        assert_eq!(sent(&message).read().unwrap().3.as_verify_mac(), verify);
+    }
+
     let message = proto::ListKeysRequest::new(&ctx, None, 0).unwrap();
     assert_eq!(sent(&message).read().unwrap().1, None);
     let message = proto::ListKeysRequest::new(&ctx, Some(&Cursor(Vec::new())), 0).unwrap();
@@ -578,7 +656,7 @@ fn every_value_of_every_enumeration_travels() {
     for (number, kind) in (1..).zip(kinds) {
         let message = proto::OpenReply::new(Err(BackendError::new(kind, ""))).unwrap();
         assert_eq!(sent(&message).read(), Ok(Err(BackendError::new(kind, ""))));
-        // The numbers never change: these are the ones of contract 0.1.
+        // The numbers never change: contract 0.2 has those of 0.1.
         let error = proto::BackendError {
             kind: Some(number),
             detail: Some(String::new()),
@@ -604,6 +682,11 @@ fn every_value_of_every_enumeration_travels() {
         L::ListKeys,
         L::FindKey,
         L::RefreshRef,
+        L::CreateKeyPair,
+        L::Sign,
+        L::Verify,
+        L::Mac,
+        L::VerifyMac,
     ]
     .map(Support::new)
     .to_vec();
@@ -656,6 +739,35 @@ fn every_value_of_every_enumeration_travels() {
             assert_eq!(sent(&message).read().unwrap().3.as_crypt(), crypt);
         }
     }
+}
+
+/// The calls as 0.1 numbered them, and those of 0.2 after them: a server
+/// reads the capabilities of a plugin of either with the same numbers.
+#[test]
+fn the_calls_keep_their_numbers() {
+    use Call as L;
+    let calls = [
+        L::CreateKey,
+        L::ImportKey,
+        L::ExportKey,
+        L::Crypt,
+        L::Random,
+        L::ListKeys,
+        L::FindKey,
+        L::RefreshRef,
+        L::CreateKeyPair,
+        L::Sign,
+        L::Verify,
+        L::Mac,
+        L::VerifyMac,
+    ];
+    let mut capabilities = capabilities();
+    capabilities.supports = calls.map(Support::new).to_vec();
+    let message = proto::CapabilitiesReply::new(capabilities).unwrap();
+    let supports = message.capabilities.unwrap().supports;
+    let numbers: Vec<_> = supports.iter().map(|support| support.call).collect();
+    let expected: Vec<_> = (1..=13).map(Some).collect();
+    assert_eq!(numbers, expected);
 }
 
 #[test]
@@ -737,8 +849,8 @@ fn a_value_that_is_not_known_is_an_error() {
         wrong(message.read())
     };
     assert_eq!(
-        with(|c| c.supports[0].call = Some(9)),
-        "Call 9 is not known"
+        with(|c| c.supports[0].call = Some(14)),
+        "Call 14 is not known"
     );
     assert_eq!(
         with(|c| c.supports[0].class = Some(0)),
@@ -769,6 +881,12 @@ fn an_answer_of_a_newer_kind_is_not_taken_for_a_success() {
         wrong(proto::DestroyKeyReply::default().read()),
         "result is missing"
     );
+    // A signature that is neither right nor wrong.
+    let verified = proto::Verified { outcome: None };
+    let message = proto::VerifyReply {
+        result: Some(proto::verify_reply::Result::Verified(verified)),
+    };
+    assert_eq!(wrong(message.read()), "Verified.outcome is missing");
 }
 
 #[test]
@@ -816,7 +934,7 @@ fn a_secret_that_is_cut_or_repeated() {
 #[test]
 fn two_versions_meet_in_the_greeting_and_nowhere_else() {
     let version = |major, minor| ContractVersion { major, minor };
-    let (now, next, one) = (version(0, 1), version(0, 2), version(1, 0));
+    let (now, next, one) = (version(0, 2), version(0, 3), version(1, 0));
     assert_eq!(now, CONTRACT);
     // The newest of both, whatever the order.
     assert_eq!(agree(&[now, next], &[one, next, now]), Ok(next));
@@ -834,22 +952,22 @@ fn two_versions_meet_in_the_greeting_and_nowhere_else() {
         assert!(error.ends_with(&format!("the other {other}")), "{error}");
     }
 
-    // A server and a plugin of 0.2 alone, seen by one of 0.1.
-    let bytes = {
-        let version = proto::ContractVersion {
-            major: Some(0),
-            minor: Some(2),
-        };
-        proto::GreetRequest {
-            contract: vec![version],
-        }
-        .encode_to_vec()
-    };
-    let theirs = proto::GreetRequest::decode(&bytes[..])
-        .unwrap()
-        .read()
-        .unwrap();
-    assert!(agree(&[CONTRACT], &theirs).is_err());
+    // The bytes a server or a plugin of 0.1 sends: field 1, with a 0 in
+    // its field 1 and a 1 in its field 2.
+    let before = version(0, 1);
+    let theirs = proto::GreetRequest::decode(&[0x0A, 4, 0x08, 0, 0x10, 1][..]);
+    let theirs = theirs.unwrap().read().unwrap();
+    assert_eq!(theirs, [before]);
+    // This server speaks with that plugin, in 0.1. This plugin does not
+    // speak with that server.
+    assert_eq!(agree(&SPOKEN, &theirs), Ok(before));
+    assert_eq!(agree(&SPOKEN, &info().contract), Ok(CONTRACT));
+    let ours = PluginInfo::new("vault", "Example Corp", "1").contract;
+    let error = agree(&theirs, &ours).unwrap_err().to_string();
+    assert!(
+        error.ends_with("this side speaks 0.1 and the other 0.2"),
+        "{error}"
+    );
 
     let huge = proto::ContractVersion {
         major: Some(65536),
@@ -867,8 +985,8 @@ fn two_versions_meet_in_the_greeting_and_nowhere_else() {
 /// The messages were written from this version. Another one has other types:
 /// it changes `proto/plugin.proto`, the conversion, and then this.
 #[test]
-fn the_messages_are_those_of_contract_0_1() {
-    assert_eq!(CONTRACT.to_string(), "0.1");
+fn the_messages_are_those_of_contract_0_2() {
+    assert_eq!(CONTRACT.to_string(), "0.2");
 }
 
 // --- Sizes ------------------------------------------------------------------------
@@ -900,6 +1018,27 @@ fn the_largest_of_each_message_fits_in_the_largest_message() {
         crypt.step = Step::Continue(StreamRef(vec![1; KeyRef::MAX_BYTES]));
         let message = proto::CryptRequest::new(ctx, &id(), &largest_ref(), &crypt).unwrap();
         fits("CryptRequest", message.encoded_len());
+
+        // So do the public key, the data and the signature, and the data
+        // and the MAC.
+        let stream = || Step::Finish(StreamRef(vec![1; StreamRef::MAX_BYTES]));
+        let input = ToSign::Data(rest);
+        let mut sign = Sign::new(&parameters, ToSign::Data(&data));
+        sign.step = stream();
+        let message = proto::SignRequest::new(ctx, &id(), &largest_ref(), &sign).unwrap();
+        fits("SignRequest", message.encoded_len());
+        let mut verify = Verify::new(aad, &parameters, input, iv);
+        verify.step = stream();
+        let message = proto::VerifyRequest::new(ctx, &verify).unwrap();
+        fits("VerifyRequest", message.encoded_len());
+        let mut mac = Mac::new(&parameters, &data);
+        mac.step = stream();
+        let message = proto::MacRequest::new(ctx, &id(), &largest_ref(), &mac).unwrap();
+        fits("MacRequest", message.encoded_len());
+        let mut verify = VerifyMac::new(&parameters, rest, tag);
+        verify.step = stream();
+        let message = proto::VerifyMacRequest::new(ctx, &id(), &largest_ref(), &verify).unwrap();
+        fits("VerifyMacRequest", message.encoded_len());
     });
     let mut crypted = Crypted::new(data.clone());
     crypted.stream = Some(StreamRef(vec![1; KeyRef::MAX_BYTES]));

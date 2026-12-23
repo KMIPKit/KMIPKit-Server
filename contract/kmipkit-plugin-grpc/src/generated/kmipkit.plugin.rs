@@ -964,13 +964,23 @@ pub mod sign_reply {
 /// What signing gave. Since 0.2.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Signed {
-    /// The signature. Absent: there is more data to come.
-    #[prost(bytes = "vec", optional, tag = "1")]
-    pub signature: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    /// The reference to give with the next piece. Absent: there is no next
-    /// piece.
-    #[prost(message, optional, tag = "2")]
-    pub stream: ::core::option::Option<crate::secret::Secret>,
+    /// One of the two.
+    #[prost(oneof = "signed::Outcome", tags = "1, 2")]
+    pub outcome: ::core::option::Option<signed::Outcome>,
+}
+/// Nested message and enum types in `Signed`.
+pub mod signed {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Outcome {
+        /// The signature.
+        #[prost(bytes, tag = "1")]
+        Signature(::prost::alloc::vec::Vec<u8>),
+        /// There is more data to come: the reference to give with the next
+        /// piece.
+        #[prost(message, tag = "2")]
+        Stream(crate::secret::Secret),
+    }
 }
 /// Verifies a signature with a public key. Since 0.2. It is about no key of
 /// the backend.
@@ -1026,13 +1036,23 @@ pub mod verify_reply {
 /// What verifying a signature or a MAC gave. Since 0.2.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Verified {
-    /// Whether it is right. Absent: there is more data to come.
-    #[prost(bool, optional, tag = "1")]
-    pub valid: ::core::option::Option<bool>,
-    /// The reference to give with the next piece. Absent: there is no next
-    /// piece.
-    #[prost(message, optional, tag = "2")]
-    pub stream: ::core::option::Option<crate::secret::Secret>,
+    /// One of the two.
+    #[prost(oneof = "verified::Outcome", tags = "1, 2")]
+    pub outcome: ::core::option::Option<verified::Outcome>,
+}
+/// Nested message and enum types in `Verified`.
+pub mod verified {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Outcome {
+        /// Whether it is right.
+        #[prost(bool, tag = "1")]
+        Valid(bool),
+        /// There is more data to come: the reference to give with the next
+        /// piece.
+        #[prost(message, tag = "2")]
+        Stream(crate::secret::Secret),
+    }
 }
 /// Makes a MAC. Since 0.2.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1086,13 +1106,23 @@ pub mod mac_reply {
 /// What making a MAC gave. Since 0.2.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Maced {
-    /// The MAC. Absent: there is more data to come.
-    #[prost(message, optional, tag = "1")]
-    pub mac: ::core::option::Option<crate::secret::Secret>,
-    /// The reference to give with the next piece. Absent: there is no next
-    /// piece.
-    #[prost(message, optional, tag = "2")]
-    pub stream: ::core::option::Option<crate::secret::Secret>,
+    /// One of the two.
+    #[prost(oneof = "maced::Outcome", tags = "1, 2")]
+    pub outcome: ::core::option::Option<maced::Outcome>,
+}
+/// Nested message and enum types in `Maced`.
+pub mod maced {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Outcome {
+        /// The MAC.
+        #[prost(message, tag = "1")]
+        Mac(crate::secret::Secret),
+        /// There is more data to come: the reference to give with the next
+        /// piece.
+        #[prost(message, tag = "2")]
+        Stream(crate::secret::Secret),
+    }
 }
 /// Verifies a MAC. Since 0.2.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
