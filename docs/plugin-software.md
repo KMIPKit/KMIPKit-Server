@@ -159,12 +159,16 @@ key before.
 |---|---|
 | Creates and imports symmetric keys | AES of 128, 192 and 256 bits; 3DES of 168 bits (three keys, 24 bytes); ChaCha20 and ChaCha20-Poly1305 of 256 bits |
 | Imports | Secret data and opaque objects, of at most 65493 bytes |
+| Imports private keys | RSA and DSA, as PKCS#8, which is the format of the contract. It answers the public key of each. It makes none, and does nothing with one |
 | Exports | Any of them, in the clear, if it was made to leave |
 | Encrypts and decrypts | See the table below. Whole data, or long data in pieces |
 | Gives random bytes | From the generator of OpenSSL |
 | Makes a reference again | After the master key was replaced |
 
-It does not hold private keys, so it does not sign. It keeps no labels, no
+It keeps a private key and gives it back, and that is all: it does not
+sign and does not decrypt with one. A PKCS#8 is opened with OpenSSL when
+it is imported, and must be a key of the algorithm and the size the
+server says: what is not is refused, `BadParameters`. It keeps no labels, no
 states and no list of its keys: it stores nothing, and the catalogue is
 the only place where a key is.
 
