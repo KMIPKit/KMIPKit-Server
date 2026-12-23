@@ -124,6 +124,9 @@ pub enum Fault {
     OneCallAtATime,
     /// A signature on a curve is `r` and `s` alone, not in DER (12).
     SignsWithoutDer,
+    /// A digest of any length is signed, as if it had been filled up to
+    /// that of its hash (12).
+    SignsAnyDigest,
     /// Any signature is right (12).
     AnySignatureIsValid,
     /// Any MAC is right (13).
@@ -1093,6 +1096,11 @@ impl Backend for FakeBackend {
         prepare(&mut signer, &private, req.parameters, mask)?;
         let of = (Call::Sign, number.to_be_bytes().to_vec());
         let digest = match req.input {
+            ToSign::Digest(given) if self.has(Fault::SignsAnyDigest) => {
+                let mut filled = given.to_vec();
+                filled.resize(32, 0);
+                filled
+            }
             ToSign::Digest(_) => digest(req.input)?,
             ToSign::Data(data) => match self.hold(of, &req.step, data)? {
                 Piece::More(stream) => return Ok(Signed::more(stream)),

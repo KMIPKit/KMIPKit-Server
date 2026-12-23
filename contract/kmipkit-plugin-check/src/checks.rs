@@ -1580,6 +1580,11 @@ fn sign_with(
                 sign(Step::Whole, ToSign::Digest(&digest)),
             )?;
             right("a digest", signed.signature)?;
+            refused(
+                &format!("sign, with {name}, a digest of 20 bytes that is said to be SHA-256,"),
+                sign(Step::Whole, ToSign::Digest(&digest[..20])),
+                &[ErrorKind::BadParameters],
+            )?;
         }
 
         let first = format!("sign, the first piece of long data with {name},");
