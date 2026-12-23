@@ -4,8 +4,9 @@ What the server keeps of an object, what a client may give and read, and
 what state an object is in. The reasons are in decisions
 [0018](decisions/0018-attributes-in-one-form-and-a-state-that-is-counted.md),
 [0019](decisions/0019-a-change-of-state-and-the-backend.md),
-[0020](decisions/0020-an-object-in-two-parts-and-obliterate.md) and
-[0022](decisions/0022-the-attributes-one-at-a-time.md).
+[0020](decisions/0020-an-object-in-two-parts-and-obliterate.md),
+[0022](decisions/0022-the-attributes-one-at-a-time.md) and
+[0025](decisions/0025-the-formats-of-a-key.md).
 Where the attributes are kept is in [`catalogue.md`](catalogue.md).
 
 Section numbers are those of the KMIP 2.1 specification unless another
@@ -17,8 +18,8 @@ attributes; where they differ, this page says so.
 | Operation | What it does | Versions |
 |---|---|---|
 | *Create* | A new symmetric key in the backend, with the attributes the client gives | 2.0, 2.1, 3.0 |
-| *Register* | An object made elsewhere: a symmetric key, a secret datum, an opaque object, a public key, a certificate | 2.0, 2.1, 3.0 |
-| *Get* | The object, with its secret if it has one and it may leave | 2.0, 2.1, 3.0 |
+| *Register* | An object made elsewhere: a symmetric key, a private key, a public key, a secret datum, an opaque object, a certificate | 2.0, 2.1, 3.0 |
+| *Get* | The object, with its secret if it has one and it may leave, in the format it came in or in another the request asks for | 2.0, 2.1, 3.0 |
 | *Get Attributes* | The attributes a client names, or all of them when it names none | 2.0, 2.1, 3.0 |
 | *Get Attribute List* | The names of the attributes the object has, each once | 2.0, 2.1, 3.0 |
 | *Add Attribute* | One more attribute, or one more value of an attribute that may have several | 2.0, 2.1, 3.0 |
@@ -53,7 +54,7 @@ An object is kept in two parts
 
 - **What is secret is in the backend**, given to the plugin in the one
   format of its class: the bytes of a symmetric key, of a secret datum,
-  of an opaque object.
+  of an opaque object; the PKCS#8 of a private key.
 - **The rest is in the catalogue**: the object as KMIP 2.1 writes it,
   without its secret. A certificate and a public key have nothing secret,
   and are whole in the catalogue: no call to the backend is made for
@@ -64,9 +65,10 @@ An object is kept in two parts
 | A symmetric key | *Raw*, *Transparent Symmetric Key* | The key in the backend |
 | A secret datum | *Raw*, *Opaque* | Its bytes in the backend; its *Secret Data Type* in the catalogue |
 | An opaque object | — | Its bytes in the backend; its *Opaque Data Type* in the catalogue |
+| A private key | Of RSA: *PKCS#1*, *PKCS#8*, *Transparent RSA Private Key*. Of DSA: *Transparent DSA Private Key*, *PKCS#8* | The key in the backend, as its PKCS#8 |
 | A public key | *PKCS#1*, *X.509*, and the four *Transparent* public formats (RSA, DSA, DH, EC) | The catalogue |
 | A certificate | X.509 | The catalogue |
-| A private key, and any other object | — | Not yet: *Feature Not Supported* |
+| Any other object | — | Not yet: *Feature Not Supported* |
 
 - **What cannot be seen to be public is not kept as a public key.** A
   key in *PKCS#1* or *X.509* is opened, and one that is not a public key
@@ -76,16 +78,17 @@ An object is kept in two parts
   Value*, are answered *Feature Not Supported*.
 - A key is registered with its *Cryptographic Algorithm*, its
   *Cryptographic Length* and its *Cryptographic Usage Mask* (section
-  6.1.43). The first two may be in the *Key Block* alone. A secret datum,
-  an opaque object and a certificate need none: the test cases of the
-  Baseline Server register them so.
+  6.1.43, table 293). The first two may be in the *Key Block* alone, and
+  the request says them even where the server reads them in the key. A
+  secret datum, an opaque object and a certificate need none: the test
+  cases of the Baseline Server register them so.
 - **What a request says twice it says alike.** An attribute the object
   itself gives (the algorithm of a *Key Block*, the *Certificate Type*)
   may also be among the attributes of the request, with the same value.
   With another it is answered *Invalid Attribute Value*.
-- The server converts nothing yet. *Get* gives a key in the format it was
-  registered in, which is what section 6.1.19 asks; a symmetric key also
-  as *Raw* or as *Transparent Symmetric Key*, which are the same bytes.
+- *Get* gives a key in the format it was registered in, which is what
+  section 6.1.19 asks, or in another the request names: "The formats of
+  a key" has which.
 
 | *Get* of | The answer |
 |---|---|
@@ -93,16 +96,77 @@ An object is kept in two parts
 | A destroyed object | *Object Destroyed* (section 11.46) |
 | An object whose *Sensitive* is true | *Sensitive*: "sensitive keys may not be retrieved unwrapped", and this server wraps nothing yet |
 | An object whose *Extractable* is false, or a key the backend does not give | *Not Extractable* |
-| A *Key Format Type* the object is not kept in | *Key Format Type Not Supported* |
+| A *Key Format Type* this server does not give that object in | *Key Format Type Not Supported*, before the backend is asked for the key |
 | A *Key Wrapping Specification* | *Feature Not Supported* |
 | A *Key Wrap Type* other than *Not Wrapped* | *Key Wrap Type Not Supported* |
-| A *Key Compression Type* | *Key Compression Type Not Supported* |
+| A *Key Compression Type* | *Key Compression Type Not Supported*, unless the object is a public key whose *Key Block* says that same one: it is given as it came |
 
 - *Sensitive* and *Extractable* are obeyed for every object, a public key
   and a certificate too: the test cases BL-M-12 expect it.
+- A key the backend does not give (it is not extractable there, or it is
+  kept in an HSM) is answered *Not Extractable* whatever format is asked
+  for, and any other refusal of the backend as the table of
+  [`contract.md`](contract.md) says.
 - The first *Get* that gives an object sets its *Fresh* to false, in the
   transaction that writes the line of the audit trail (section 4.24). If
   that is not saved, nothing is given.
+
+### The formats of a key
+
+The server reads an RSA and a DSA key, private or public, and gives it
+in any format of its algorithm
+([decision 0025](decisions/0025-the-formats-of-a-key.md)). OpenSSL reads
+it and writes it: the server parses no key by hand. The first format of
+each row is the default one of KMIP for that key (section 4.26, table
+81; KMIP 3.0, section 4.29).
+
+| Key | Registered as, and given as | Kept | What does not come back |
+|---|---|---|---|
+| RSA private | *PKCS#1*, *PKCS#8*, *Transparent RSA Private Key* | Its PKCS#8, as OpenSSL writes it, in the backend | The attributes of a *PKCS#8* and the public key of its second version (RFC 5958); an encoding that is not DER; bytes after the key; which numbers a *Transparent RSA Private Key* came with: it comes back with its eight |
+| DSA private | *Transparent DSA Private Key*, *PKCS#8* | The same | The same of a *PKCS#8*. The public number is computed, and is not in the transparent format |
+| RSA public | *PKCS#1*, *X.509*, *Transparent RSA Public Key* | As it came, in the catalogue | Nothing in the format it came in. In another it is as OpenSSL writes it |
+| DSA public | *Transparent DSA Public Key*, *X.509* | The same | The same |
+| Symmetric | *Raw*, *Transparent Symmetric Key* | Its bytes, in the backend | Nothing: both are the same bytes |
+| Any other public key (EC, DH, an *X.509* of another algorithm) | The format it came in, and no other | As it came, in the catalogue | Nothing |
+
+- **"The same key" is the same numbers.** A key registered in one format
+  and read in another is the key OpenSSL writes from those numbers, and
+  a number comes back as the fewest bytes that hold it, which the
+  encoding pads (section 10.1.2). A private key registered and read in
+  the same format comes back with the same bytes if it came in DER with
+  nothing added.
+- **A private key comes back with its algorithm and its length** in its
+  *Key Block*, whether the block it came in had them or only the
+  attributes of the request.
+- **What is not a key is refused**, *Invalid Field*: bytes OpenSSL does
+  not read as that format, a *PKCS#8* that is encrypted, a number that is
+  negative, an RSA key that does not pass the check of OpenSSL
+  (`RSA_check_key`) or has more than two primes, a DSA key whose
+  parameters make no group (`p` and `q` prime, `q` a divisor of `p - 1`,
+  `g` of order `q`) or whose numbers are not of it, a public key that is
+  in fact a private one.
+- **What the request says of the key is what the key is.** A *Key Block*
+  with another algorithm or another length than its key has is *Invalid
+  Field*; an attribute of the request with another, *Invalid Attribute
+  Value*. The length of an RSA key is that of its modulus, and of a DSA
+  key that of its prime `p`.
+- **A size the server takes**: an RSA key of 512 to 8192 bits and a DSA
+  key of 512 to 3072. A key in DER has at most 6 KiB, and a number 1032
+  bytes. A larger one is *Invalid Field*, before it is read: checking a
+  key costs the test of its primes.
+- **A *Transparent RSA Private Key* has its two exponents and its two
+  primes.** Section 3.7 lets a client leave some out; without them the
+  key cannot be written as a PKCS#8, and it is answered *Feature Not
+  Supported*. The three values of the Chinese remainder theorem may be
+  missing: they are computed.
+- **What this server does not register** is answered *Feature Not
+  Supported*: a private key of another algorithm (EC, DH, the algorithms
+  of KMIP 3.0), a format of another kind of key, *PKCS#12*. *Register*
+  has no *Key Format Type Not Supported* among its errors (section
+  6.1.43.1): that one is of a *Get*.
+- **The two halves of a pair are not matched.** A *Link* from a private
+  key to its public key is kept as the client gives it, and nothing is
+  looked for: the specification asks for no check (section 4.31).
 
 ***Obliterate*** (KMIP 3.0, section 6.1.41) removes the object: its key
 in the backend, if it still has one, through the journal as *Destroy*
@@ -141,7 +205,7 @@ attribute".
 | Compromise Date | 4.10 | Server | One | When a *Revoke* compromised it |
 | Compromise Occurrence Date | 4.11 | Server | One | The one of the *Revoke*, or else the *Initial Date* |
 | Contact Information | 4.12 | Client | One | |
-| Cryptographic Algorithm | 4.13 | Client | One | Needed by *Create*. Kept as the backend says it made the key. In a *Register*, the one of the *Key Block* |
+| Cryptographic Algorithm | 4.13 | Client | One | Needed by *Create*. Kept as the backend says it made the key. In a *Register*, the one of the *Key Block*, which is the one of the key where the server reads it (RSA, DSA) |
 | Cryptographic Length | 4.15 | Client | One | The same |
 | Cryptographic Parameters | 4.16 | Client | Many | Kept. No operation uses a key yet |
 | Cryptographic Usage Mask | 4.17 | Client | One | Needed by *Create*, and given to the backend |
@@ -252,14 +316,17 @@ SHA-256 of the material, in the format the attribute names (section
 
 | The object | Who | Which |
 |---|---|---|
-| Registered | The server: the material passes through it | Of a symmetric key, the one of *Raw*, which is its default format, and the one of the format it came in if that is another. Of a secret datum and of a public key, the one of the format it came in. Of an opaque object and of a certificate, the one of its bytes, with no format |
+| Registered | The server: the material passes through it | Of a key the server converts (symmetric, RSA, DSA), the one of its default format and the one of the format it came in if that is another (section 4.26). Of a secret datum and of any other public key, the one of the format it came in. Of an opaque object and of a certificate, the one of its bytes, with no format |
 | Made by the backend, which gives its digest | The plugin | What it gives: the software plugin, the one of *Raw* |
 | Made by the backend, which gives none | Nobody | The object has no *Digest*: "if the server has access to the Digest Value or the Key Material" |
 
 - A material that is a structure is hashed as that structure in TTLV:
   the *Key Material* item, tag and length included.
-- A public key has no digest in the default format of its algorithm
-  unless it came in it: the server does not convert yet.
+- **Each digest is of the key as a *Get* gives it in that format.** For
+  a private key that is the key as OpenSSL writes it, not the bytes that
+  came, when the two differ ("The formats of a key").
+- A public key the server does not read has no digest in the default
+  format of its algorithm unless it came in it.
 
 | The request gives | The answer |
 |---|---|
@@ -393,14 +460,17 @@ the request names, the most recently created first
 - *Delete Attribute* of a link of KMIP 3.0 by a reference to its kind:
   it is deleted by its value.
 - No lease: *Obtain Lease* is not there, and *Lease Time* is only read.
-- No private key is registered, no key pair is made, and no key is given
-  in a format it is not kept in.
+- No key pair is made. No key on a curve is converted, and no private
+  key but of RSA and of DSA is registered.
+- The public half of a registered private key is not an object: a client
+  registers it too, if it wants it.
 - No key is wrapped, to register it or to give it. So an object whose
   *Sensitive* is true cannot be read by any client: it can be used, when
   the operations that use a key arrive.
 - A certificate is not checked: its dates, its chain and its signature
-  are not looked at. Nor is a public key matched with its algorithm and
-  its length.
+  are not looked at. Nor is a public key that is not of RSA or of DSA
+  matched with its algorithm and its length, nor a private key with the
+  public key a *Link* names.
 - A search by a part of a structure, such as a *Link* without its type,
   and a search by *Usage Limits*.
 - The 3.0 transitions to Deactivated by a *Usage Limit* and by the

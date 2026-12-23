@@ -196,3 +196,18 @@ released yet.
   *Query* says *Batch Undo Capability* true with a backend that lets a
   change be undone, as the software plugin does (decision 0024). The
   case BL-M-2 of the three versions passes, in continuous integration.
+- *Register* of a private key of RSA (*PKCS#1*, *PKCS#8*, *Transparent
+  RSA Private Key*) and of DSA (*Transparent DSA Private Key*,
+  *PKCS#8*), and *Get* of an RSA or a DSA key, private or public, in
+  the format it came in or in another of its algorithm. OpenSSL reads
+  and writes them. A key is checked before it is kept: what is not a
+  key, a key above 8192 bits (RSA) or 3072 (DSA), and a *Key Block* or
+  an attribute that says another algorithm or length than the key has,
+  are refused. An RSA or a DSA public key now has its *Digest* in the
+  default format of its algorithm too. A *Get* in a format the object
+  is not given in is refused before the backend is asked for the key
+  (decision 0025, and "The formats of a key" in
+  [`docs/objects.md`](docs/objects.md)). The software plugin keeps RSA
+  and DSA private keys, and does nothing with them yet. The cases
+  BL-M-7, 9, 11 and 13 of the three versions pass, in continuous
+  integration: the Baseline Server of KMIP 2.0 and 2.1 is whole.

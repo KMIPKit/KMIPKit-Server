@@ -19,11 +19,11 @@
 //! The record, before it is encrypted:
 //!
 //! ```text
-//! byte  0       the class: 1 symmetric, 3 secret data, 4 opaque
+//! byte  0       the class: 1 symmetric, 2 private, 3 secret data, 4 opaque
 //! byte  1       flags: 1, the key may leave; 2, the key has an algorithm
 //! bytes 2..6    the algorithm, as its KMIP number, or zero
 //! bytes 6..10   the size of the key in bits
-//! bytes 10..    the material
+//! bytes 10..    the material: of a private key, its PKCS#8 in DER
 //! ```
 
 use kmipkit_plugin::kmipkit::Secret;
@@ -48,10 +48,10 @@ pub(crate) const MOST_MATERIAL: usize = KeyRef::MAX_BYTES - HEAD - NONCE - TAG -
 const EXTRACTABLE: u8 = 1;
 const HAS_ALGORITHM: u8 = 2;
 
-/// The classes of the record. 2 is kept for a private key, which the
-/// plugin does not hold yet.
-const CLASSES: [(u8, KeyClass); 3] = [
+/// The classes of the record.
+const CLASSES: [(u8, KeyClass); 4] = [
     (1, KeyClass::Symmetric),
+    (2, KeyClass::Private),
     (3, KeyClass::SecretData),
     (4, KeyClass::Opaque),
 ];

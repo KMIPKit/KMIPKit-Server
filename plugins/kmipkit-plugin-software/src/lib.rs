@@ -38,8 +38,9 @@
 //! It creates and imports symmetric keys (AES, 3DES, ChaCha20 and
 //! ChaCha20-Poly1305), imports secret data and opaque objects, exports
 //! what may leave, encrypts and decrypts, whole or in pieces, and gives
-//! random bytes. **All the cryptography is OpenSSL's**; none is written
-//! here.
+//! random bytes. It keeps RSA and DSA private keys that are imported, and
+//! gives them back: it does not make one, and does nothing with one.
+//! **All the cryptography is OpenSSL's**; none is written here.
 //!
 //! 3DES and ECB are here because the KMIP profiles ask for them. Neither
 //! is a cipher to choose today: 3DES has a block of 64 bits, and ECB shows
@@ -83,12 +84,15 @@ use std::time::Instant;
 
 use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::kmipkit::protocol::attributes::Digest;
-use kmipkit_plugin::kmipkit::spec::{HashingAlgorithm, KeyFormatType, ProtectionStorageMask};
+use kmipkit_plugin::kmipkit::spec::{
+    CryptographicAlgorithm, HashingAlgorithm, KeyFormatType, ProtectionStorageMask,
+};
 use kmipkit_plugin::{
     Backend, BackendError, Call, Capabilities, Config, Context, CreateKey, Created, Crypt, Crypted,
     Destroyed, ErrorKind, Health, ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Material,
     MaterialForm, ObjectId, Plugin, PluginInfo, Step, Storage, StreamRef, Support, checked,
 };
+use openssl::pkey::{Id, PKey};
 use zeroize::Zeroizing;
 
 use cipher::Work;
@@ -147,6 +151,23 @@ fn error(kind: ErrorKind, detail: impl Into<String>) -> BackendError {
 /// nobody continues the long data of another.
 const STREAM_REF: usize = 16;
 
+/// The private keys the plugin keeps: those the server converts to and
+/// from the formats of KMIP.
+const PRIVATE: [(CryptographicAlgorithm, Id); 2] = [
+    (CryptographicAlgorithm::Rsa, Id::RSA),
+    (CryptographicAlgorithm::Dsa, Id::DSA),
+];
+
+/// What a PKCS#8 holds, read by OpenSSL: the algorithm of the key, its
+/// size in bits and its public key, as a SubjectPublicKeyInfo. `None` for
+/// what is not a PKCS#8 in the clear, or is a key the plugin does not
+/// keep.
+fn private_key(pkcs8: &[u8]) -> Option<(CryptographicAlgorithm, u32, Vec<u8>)> {
+    let key = PKey::private_key_from_pkcs8(pkcs8).ok()?;
+    let (algorithm, _) = PRIVATE.iter().find(|(_, id)| *id == key.id())?;
+    Some((*algorithm, key.bits(), key.public_key_to_der().ok()?))
+}
+
 /// Long data between two of its pieces.
 struct Stream {
     work: Work,
@@ -175,13 +196,20 @@ impl SoftwareBackend {
         let mut facts = KeyFacts::new(spec, extractable);
         // A symmetric key in the contract is its bytes, which is the Raw
         // format of KMIP. Secret data and opaque objects arrive through the
-        // server, which hashes them in the format they came in.
-        if facts.spec.class == KeyClass::Symmetric {
-            facts.digests = vec![Digest {
-                hashing_algorithm: HashingAlgorithm::Sha256.into(),
-                digest_value: Some(openssl::sha::sha256(material).to_vec()),
-                key_format_type: Some(KeyFormatType::Raw.into()),
-            }];
+        // server, which hashes them in the format they came in; and so
+        // does a private key, whose public key the contract asks for.
+        match facts.spec.class {
+            KeyClass::Symmetric => {
+                facts.digests = vec![Digest {
+                    hashing_algorithm: HashingAlgorithm::Sha256.into(),
+                    digest_value: Some(openssl::sha::sha256(material).to_vec()),
+                    key_format_type: Some(KeyFormatType::Raw.into()),
+                }];
+            }
+            KeyClass::Private => {
+                facts.public_key = private_key(material).map(|(_, _, public)| public);
+            }
+            _ => {}
         }
         facts
     }
@@ -260,6 +288,11 @@ impl Backend for SoftwareBackend {
                 capabilities.supports.push(keys);
             }
         }
+        for (algorithm, _) in PRIVATE {
+            let algorithm = Some(algorithm.into());
+            let keys = Support::keys(Call::ImportKey, KeyClass::Private, algorithm, &[]);
+            capabilities.supports.push(keys);
+        }
         capabilities.supports.extend([
             Support::keys(Call::ImportKey, KeyClass::SecretData, None, &[]),
             Support::keys(Call::ImportKey, KeyClass::Opaque, None, &[]),
@@ -326,26 +359,43 @@ impl Backend for SoftwareBackend {
                 "the plugin takes material in the clear",
             ));
         }
-        // A symmetric key has the bytes of its size. Secret data and
-        // opaque objects have any size, in whole bytes.
-        let bytes = match spec.class {
-            KeyClass::Symmetric => cipher::key_bytes(spec),
-            KeyClass::SecretData | KeyClass::Opaque
-                if spec.algorithm.is_none()
-                    && spec.curve.is_none()
-                    && spec.length_bits.is_multiple_of(8) =>
-            {
-                usize::try_from(spec.length_bits / 8).ok()
-            }
-            _ => None,
-        };
-        let bytes = bytes.filter(|bytes| *bytes > 0).ok_or_else(|| {
+        let unsupported = || {
             error(
                 ErrorKind::UnsupportedParameters,
                 format!("the plugin keeps no key like {spec:?}"),
             )
-        })?;
-        if material.class != spec.class || material.bytes.len() != bytes {
+        };
+        // A symmetric key has the bytes of its size. Secret data and
+        // opaque objects have any size, in whole bytes. A private key is
+        // the PKCS#8 of a key of the algorithm and the size the request
+        // says.
+        let is_what_it_says = match spec.class {
+            KeyClass::Symmetric => {
+                let bytes = cipher::key_bytes(spec).ok_or_else(unsupported)?;
+                material.bytes.len() == bytes
+            }
+            KeyClass::Private => {
+                let named = |algorithm: CryptographicAlgorithm| {
+                    spec.algorithm == Some(algorithm.into()) && spec.curve.is_none()
+                };
+                if !PRIVATE.iter().any(|(algorithm, _)| named(*algorithm)) {
+                    return Err(unsupported());
+                }
+                private_key(&material.bytes).is_some_and(|(algorithm, bits, _)| {
+                    named(algorithm) && bits == spec.length_bits
+                })
+            }
+            KeyClass::SecretData | KeyClass::Opaque
+                if spec.algorithm.is_none()
+                    && spec.curve.is_none()
+                    && spec.length_bits.is_multiple_of(8)
+                    && spec.length_bits > 0 =>
+            {
+                usize::try_from(spec.length_bits / 8).ok() == Some(material.bytes.len())
+            }
+            _ => return Err(unsupported()),
+        };
+        if material.class != spec.class || !is_what_it_says {
             return Err(error(
                 ErrorKind::BadParameters,
                 "the material is not what the request says",

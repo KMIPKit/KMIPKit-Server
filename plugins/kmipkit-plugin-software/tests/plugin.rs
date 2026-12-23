@@ -748,17 +748,106 @@ fn what_is_imported_is_what_is_exported() {
     let answer = import(spec(most + 1), KeyClass::Opaque, &large);
     assert_eq!(kind(answer), ErrorKind::NoSpace);
 
-    // A private key, and a symmetric key the plugin does not have.
-    let rsa = KeySpec::new(
-        KeyClass::Private,
-        Some(CryptographicAlgorithm::Rsa.into()),
-        2048,
-    );
-    let answer = import(rsa, KeyClass::Private, &[0x30; 64]);
-    assert_eq!(kind(answer), ErrorKind::UnsupportedParameters);
+    // A symmetric key the plugin does not have.
     let hmac = symmetric(CryptographicAlgorithm::HmacSha256, 256);
     let answer = import(hmac, KeyClass::Symmetric, &[1; 32]);
     assert_eq!(kind(answer), ErrorKind::UnsupportedParameters);
+}
+
+#[test]
+fn a_private_key_is_kept_as_its_pkcs8_and_says_its_public_key() {
+    use openssl::pkey::PKey;
+
+    let backend = common::backend("private", "");
+    let object = id("object");
+    let private = |algorithm: CryptographicAlgorithm, bits: u32| {
+        KeySpec::new(KeyClass::Private, Some(algorithm.into()), bits)
+    };
+    let import = |spec: KeySpec, extractable: bool, bytes: &[u8]| {
+        let material = Material::clear(KeyClass::Private, bytes);
+        let request = ImportKey::new(object.clone(), spec, usage(), extractable, material);
+        backend.import_key(&ctx(), &request)
+    };
+    let rsa = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+    let dsa = PKey::from_dsa(openssl::dsa::Dsa::generate(2048).unwrap()).unwrap();
+    let keys = [
+        (CryptographicAlgorithm::Rsa, &rsa),
+        (CryptographicAlgorithm::Dsa, &dsa),
+    ];
+    for (algorithm, key) in keys {
+        let pkcs8 = key.private_key_to_pkcs8().unwrap();
+        let created = import(private(algorithm, 2048), true, &pkcs8).unwrap();
+        // Its public key, for the server; no digest: the server hashes
+        // the format a client registered.
+        let facts = &created.facts;
+        assert_eq!(facts.spec, private(algorithm, 2048));
+        assert_eq!(facts.public_key, Some(key.public_key_to_der().unwrap()));
+        assert!(facts.digests.is_empty() && facts.extractable);
+        let described = backend.describe_key(&ctx(), &object, &created.key).unwrap();
+        assert_eq!(&described, facts);
+        let exported = backend.export_key(&ctx(), &object, &created.key).unwrap();
+        assert_eq!(
+            (exported.class, &exported.bytes[..]),
+            (KeyClass::Private, &pkcs8[..])
+        );
+        // The key is sealed: nothing of it is in its reference.
+        let (reference, middle) = (&created.key.0, &pkcs8[pkcs8.len() / 2..][..32]);
+        assert!(!reference.windows(32).any(|window| window == middle));
+
+        // One made to stay does not leave, and still says its public key.
+        let kept = import(private(algorithm, 2048), false, &pkcs8).unwrap();
+        assert!(!kept.facts.extractable && kept.facts.public_key.is_some());
+        let answer = backend.export_key(&ctx(), &object, &kept.key);
+        assert_eq!(kind(answer), ErrorKind::NotExtractable);
+        // Nothing is done with a private key.
+        let parameters = mode(BlockCipherMode::Ecb);
+        let answer = Ask::encrypt(&parameters, &[0; 16]).of(&*backend, &object, &created.key);
+        assert_eq!(kind(answer), ErrorKind::UnsupportedParameters);
+
+        // Another size or another algorithm than the request says, what
+        // is no PKCS#8, and a PKCS#8 cut short.
+        let other = match algorithm {
+            CryptographicAlgorithm::Rsa => CryptographicAlgorithm::Dsa,
+            _ => CryptographicAlgorithm::Rsa,
+        };
+        for (spec, bytes) in [
+            (private(algorithm, 1024), &pkcs8[..]),
+            (private(other, 2048), &pkcs8[..]),
+            (private(algorithm, 2048), &[0x30; 64][..]),
+            (private(algorithm, 2048), &pkcs8[..pkcs8.len() - 1]),
+            (private(algorithm, 2048), &[][..]),
+        ] {
+            assert_eq!(kind(import(spec, true, bytes)), ErrorKind::BadParameters);
+        }
+        // An RSA key as PKCS#1 is not the format of the contract.
+        if let Ok(rsa) = key.rsa() {
+            let pkcs1 = rsa.private_key_to_der().unwrap();
+            let answer = import(private(algorithm, 2048), true, &pkcs1);
+            assert_eq!(kind(answer), ErrorKind::BadParameters);
+        }
+    }
+
+    // A key of an algorithm the plugin does not keep, and one on a curve.
+    let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
+    let ec = PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap();
+    let ec = ec.private_key_to_pkcs8().unwrap();
+    let answer = import(private(CryptographicAlgorithm::Ec, 256), true, &ec);
+    assert_eq!(kind(answer), ErrorKind::UnsupportedParameters);
+    let mut curved = private(CryptographicAlgorithm::Rsa, 2048);
+    curved.curve = Some(kmipkit_plugin::kmipkit::spec::RecommendedCurve::P256.into());
+    let answer = import(curved, true, &rsa.private_key_to_pkcs8().unwrap());
+    assert_eq!(kind(answer), ErrorKind::UnsupportedParameters);
+    // And no private key is made here.
+    let request = CreateKey::new(
+        object.clone(),
+        private(CryptographicAlgorithm::Rsa, 2048),
+        usage(),
+        true,
+    );
+    assert_eq!(
+        kind(backend.create_key(&ctx(), &request)),
+        ErrorKind::UnsupportedParameters
+    );
 }
 
 #[test]

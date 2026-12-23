@@ -7,8 +7,11 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kmipkit::protocol::attributes::WithAttributes;
-use kmipkit::spec::{CryptographicAlgorithm, CryptographicUsageMask, QueryFunction, ResultReason};
+use kmipkit::protocol::attributes::{Attribute, WithAttributes};
+use kmipkit::protocol::objects::{KeyBlock, KeyMaterial, KeyValue, ManagedObject};
+use kmipkit::spec::{
+    CryptographicAlgorithm, CryptographicUsageMask, KeyFormatType, QueryFunction, ResultReason,
+};
 use kmipkit::transport::tls::TlsConfig;
 use kmipkit::{Client, Error};
 use kmipkit_server_core::door::testing::{Authority, Identity};
@@ -544,11 +547,233 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
 }
 
+/// A number of a key as a client may write it, with a zero byte before it.
+fn number(number: &openssl::bn::BigNumRef) -> Vec<u8> {
+    [&[0][..], &number.to_vec()].concat()
+}
+
+/// A private key in each format of its algorithm, its default first.
+fn private_forms(
+    key: &openssl::pkey::PKey<openssl::pkey::Private>,
+) -> Vec<(KeyFormatType, KeyMaterial)> {
+    let pkcs8 = KeyMaterial::Bytes(key.private_key_to_pkcs8().unwrap().into());
+    let pkcs8 = (KeyFormatType::Pkcs8, pkcs8);
+    if let Ok(rsa) = key.rsa() {
+        let secret = |number: Option<&openssl::bn::BigNumRef>| Some(self::number(number?).into());
+        let transparent = KeyMaterial::TransparentRsaPrivateKey {
+            modulus: number(rsa.n()),
+            private_exponent: secret(Some(rsa.d())),
+            public_exponent: Some(number(rsa.e())),
+            p: secret(rsa.p()),
+            q: secret(rsa.q()),
+            prime_exponent_p: secret(rsa.dmp1()),
+            prime_exponent_q: secret(rsa.dmq1()),
+            crt_coefficient: secret(rsa.iqmp()),
+        };
+        let pkcs1 = KeyMaterial::Bytes(rsa.private_key_to_der().unwrap().into());
+        return vec![
+            (KeyFormatType::Pkcs1, pkcs1),
+            pkcs8,
+            (KeyFormatType::TransparentRsaPrivateKey, transparent),
+        ];
+    }
+    let dsa = key.dsa().unwrap();
+    let transparent = KeyMaterial::TransparentDsaPrivateKey {
+        p: number(dsa.p()),
+        q: number(dsa.q()),
+        g: number(dsa.g()),
+        x: number(dsa.priv_key()).into(),
+    };
+    vec![
+        (KeyFormatType::TransparentDsaPrivateKey, transparent),
+        pkcs8,
+    ]
+}
+
+/// The numbers of a key in a format, or its bytes: two keys that are the
+/// same are the same here, however long each number was written.
+fn same_key(material: &KeyMaterial) -> Vec<Vec<u8>> {
+    let trimmed = |number: &[u8]| -> Vec<u8> {
+        number
+            .iter()
+            .copied()
+            .skip_while(|byte| *byte == 0)
+            .collect()
+    };
+    let secret = |number: &Option<kmipkit::Secret<Vec<u8>>>| trimmed(number.as_ref().unwrap());
+    match material {
+        KeyMaterial::Bytes(bytes) => vec![bytes.to_vec()],
+        KeyMaterial::TransparentDsaPrivateKey { p, q, g, x } => {
+            vec![trimmed(p), trimmed(q), trimmed(g), trimmed(x)]
+        }
+        KeyMaterial::TransparentRsaPrivateKey {
+            modulus,
+            private_exponent,
+            public_exponent,
+            p,
+            q,
+            prime_exponent_p,
+            prime_exponent_q,
+            crt_coefficient,
+        } => {
+            let mut numbers = vec![trimmed(modulus), trimmed(public_exponent.as_ref().unwrap())];
+            let secrets = [private_exponent, p, q, prime_exponent_p, prime_exponent_q];
+            numbers.extend(secrets.map(secret));
+            numbers.push(secret(crt_coefficient));
+            numbers
+        }
+        other => panic!("not a private key of the test: {other:?}"),
+    }
+}
+
+/// A private key goes to the plugin as its PKCS#8 and comes back in any
+/// format of its algorithm, the same key; one that is not extractable
+/// comes back in none; and nothing of it is in the catalogue or in the
+/// log.
+#[test]
+fn a_private_key_is_registered_and_given_in_every_format_of_its_algorithm() {
+    use openssl::pkey::PKey;
+
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let (server, said, mut log, port) = folder.start(&folder.served(&catalogue));
+    let mut client = connect(&folder, port);
+    let reason = |error| match error {
+        Error::Server { reason, .. } => reason.and_then(|reason| reason.known()),
+        other => panic!("{other}"),
+    };
+    let private = |format: KeyFormatType, material: &KeyMaterial| {
+        let mut block = KeyBlock::new(format, Vec::new());
+        block.key_value = Some(KeyValue::Plain {
+            key_material: material.clone(),
+            attributes: Vec::new(),
+        });
+        ManagedObject::PrivateKey(block)
+    };
+    let material_of = |object: &ManagedObject| match &object.key_block().unwrap().key_value {
+        Some(KeyValue::Plain { key_material, .. }) => key_material.clone(),
+        _ => panic!("no key"),
+    };
+
+    let rsa = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+    let dsa = PKey::from_dsa(openssl::dsa::Dsa::generate(1024).unwrap()).unwrap();
+    let mut secrets = Vec::new();
+    for (key, algorithm, bits) in [
+        (rsa, CryptographicAlgorithm::Rsa, 2048),
+        (dsa, CryptographicAlgorithm::Dsa, 1024),
+    ] {
+        let forms = private_forms(&key);
+        let default = forms[0].0;
+        // What must be nowhere: the PKCS#8 the plugin keeps, and the
+        // numbers of the key that are secret.
+        let pkcs8 = forms.iter().find(|form| form.0 == KeyFormatType::Pkcs8);
+        secrets.extend(same_key(&pkcs8.unwrap().1));
+        if key.rsa().is_ok() {
+            secrets.extend(same_key(&forms[2].1).split_off(2));
+        }
+        if let Ok(dsa) = key.dsa() {
+            secrets.push(dsa.priv_key().to_vec());
+        }
+        for (format, came) in &forms {
+            let format = *format;
+            let register = |client: &mut Client, extractable: bool| {
+                let call = client
+                    .register(private(format, came))
+                    .cryptographic_usage_mask(CryptographicUsageMask::SIGN)
+                    .attribute(Attribute::CryptographicAlgorithm(algorithm.into()))
+                    .attribute(Attribute::CryptographicLength(bits))
+                    .attribute(Attribute::Extractable(extractable));
+                call.send().unwrap().unique_identifier
+            };
+            let id = register(&mut client, true);
+            // In the format it came in, when none is asked for.
+            let given = client.get(id.clone()).send().unwrap().object;
+            let block = given.key_block().unwrap();
+            assert_eq!(block.key_format_type, format);
+            assert_eq!(block.cryptographic_algorithm, Some(algorithm.into()));
+            assert_eq!(block.cryptographic_length, Some(bits));
+            assert_eq!(same_key(&material_of(&given)), same_key(came));
+            // The same key in each format of its algorithm.
+            for (format, asked) in &forms {
+                let format = *format;
+                let given = client.get(id.clone()).key_format(format).send().unwrap();
+                assert_eq!(given.object.key_block().unwrap().key_format_type, format);
+                assert_eq!(same_key(&material_of(&given.object)), same_key(asked));
+            }
+            // And in no other, of its public half or of another key.
+            for other in [KeyFormatType::X509, KeyFormatType::Raw] {
+                let refused = client.get(id.clone()).key_format(other).send();
+                assert_eq!(
+                    refused.map(drop).map_err(reason),
+                    Err(Some(ResultReason::KeyFormatTypeNotSupported))
+                );
+            }
+            // The Digest in the default format, and in the one it came in.
+            let said = client.get_attributes(id.clone()).send().unwrap();
+            let digests: Vec<_> = said
+                .attributes
+                .iter()
+                .filter_map(|attribute| match attribute {
+                    Attribute::Digest(digest) => digest.key_format_type,
+                    _ => None,
+                })
+                .collect();
+            match format == default {
+                true => assert_eq!(digests, [default]),
+                false => assert_eq!(digests, [default, format]),
+            }
+            assert!(
+                said.attributes
+                    .contains(&Attribute::CryptographicLength(bits))
+            );
+
+            // A key that must not leave the backend leaves it in no format.
+            let id = register(&mut client, false);
+            for (asked, _) in &forms {
+                let mut get = client.get(id.clone());
+                if let Some(format) = Some(*asked).filter(|asked| *asked != format) {
+                    get = get.key_format(format);
+                }
+                assert_eq!(
+                    get.send().map(drop).map_err(reason),
+                    Err(Some(ResultReason::NotExtractable))
+                );
+            }
+        }
+    }
+    stop(server, said, &mut log);
+
+    let mut sql = catalogue.client();
+    let mut count = |query: &str| -> i64 { sql.query_one(query, &[]).unwrap().get(0) };
+    // Five formats, each registered twice.
+    let private =
+        "SELECT count(*) FROM objects WHERE key_class = 'private' AND key_ref IS NOT NULL";
+    assert_eq!(count(private), 10);
+    assert_eq!(
+        count("SELECT count(*) FROM journal WHERE phase <> 'done'"),
+        0
+    );
+    // Everything the catalogue has, and everything the server said with
+    // its log at its most.
+    let kept = "SELECT coalesce(string_agg(encode(public_part, 'hex') || encode(key_ref, 'hex'), \
+                ' '), '') || (SELECT coalesce(string_agg(encode(value, 'hex') || \
+                coalesce(text_key, ''), ' '), '') FROM attributes) || (SELECT \
+                coalesce(string_agg(coalesce(last_error, ''), ' '), '') FROM journal) FROM objects";
+    let kept: String = sql.query_one(kept, &[]).unwrap().get(0);
+    assert!(kept.len() > 10_000);
+    let said = log.to_lowercase();
+    for secret in secrets {
+        assert!(secret.len() >= 20);
+        let hex: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(!kept.contains(&hex));
+        assert!(!said.contains(&hex) && !said.contains(&hex[..32]));
+    }
+    assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
+}
+
 /// The OASIS cases the server passes, of the profiles of KMIP 2.0, 2.1 and
 /// 3.0, played by `kmipkit-oasis-player` against the server with the
-/// software plugin: the Baseline Server but what registers a private key
-/// (BL-M-7, 9, 11 and 13); the twelve formats of a symmetric key, SKFF-M;
-/// and its life, SKLC-M.
+/// software plugin: the Baseline Server, BL-M; the twelve formats of a
+/// symmetric key, SKFF-M; and its life, SKLC-M.
 ///
 /// A name that ends in `{}` is played in each version, and another in its
 /// own. **SKFF-M-9-30 is not here**: it expects the answer of *Get
@@ -560,16 +785,20 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
 /// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
 /// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
 /// of the continuous integration sets both (`CONTRIBUTING.md`).
-const CASES: [&str; 26] = [
+const CASES: [&str; 30] = [
     "BL-M-1-{}",
     "BL-M-2-{}",
     "BL-M-3-{}",
     "BL-M-4-{}",
     "BL-M-5-{}",
     "BL-M-6-{}",
+    "BL-M-7-{}",
     "BL-M-8-{}",
+    "BL-M-9-{}",
     "BL-M-10-{}",
+    "BL-M-11-{}",
     "BL-M-12-{}",
+    "BL-M-13-{}",
     "BL-M-14-30",
     "SKFF-M-1-{}",
     "SKFF-M-2-{}",
@@ -655,7 +884,7 @@ fn played(only: &[String]) -> (Vec<String>, TestCatalogue, String) {
 
 #[test]
 #[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
-fn the_oasis_cases_of_a_symmetric_key_pass() {
+fn the_oasis_cases_pass() {
     let (reports, catalogue, log) = played(&CASES.map(str::to_owned));
     for (report, version) in reports.iter().zip(["20", "21", "30"]) {
         println!("{report}");
