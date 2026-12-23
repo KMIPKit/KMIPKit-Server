@@ -16,6 +16,7 @@ What works today: the server listens, knows its clients, opens its
 catalogue and its plugin, and answers *Discover Versions*, *Query*,
 *Interop*, *Log*, *Create* of a symmetric key, *Register*, *Get*, *Get
 Attributes*, *Activate*, *Revoke* and *Destroy* in KMIP 2.0, 2.1 and 3.0,
+*Encrypt* and *Decrypt* with a symmetric key ([`crypt.md`](crypt.md)),
 and *Obliterate* in KMIP 3.0. Any other operation is answered *Operation
 Not Supported*. [`objects.md`](objects.md) has what an object is made of,
 its attributes and its states.
@@ -94,6 +95,11 @@ locate:
 
 objects:
   lease_time_seconds: 3600
+
+streams:
+  max_bytes: 16777216
+  idle_timeout_seconds: 60
+  max_per_client: 16
 
 log_level: info
 ```
@@ -291,6 +297,23 @@ The block is optional.
 | Setting | Default | What it is |
 |---|---|---|
 | `lease_time_seconds` | 3600 | The *Lease Time* of every object made from then on: the longest lease the server would give for it, which a *Check* is held to. The server grants no lease yet (*Obtain Lease*), so today it is what a client reads and no more. From 1 to 4294967295 |
+
+## `streams`: data in several requests
+
+An *Encrypt* or a *Decrypt* whose data comes in several requests
+([`crypt.md`](crypt.md)) is kept in memory between them. The block is
+optional.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `max_bytes` | 16777216 (16 MiB) | The most data of one of them, in all its requests. More is *Server Limit Exceeded*, and ends it. From 1 to 4294967295 |
+| `idle_timeout_seconds` | 60 | How long it waits for its next request. Then the server forgets it and erases what it kept, at most `journal.interval_seconds` later. The plugin forgets by itself too: with a longer time here, give the software plugin a longer `stream_idle_seconds`. From 1 to 86400 |
+| `max_per_client` | 16 | How many of them one client may have half way. One more is *Server Limit Exceeded*. From 1 to 65536 |
+
+**What it takes of memory:** a *Decrypt* with a tag keeps its clear data
+until the tag has verified. The most a client makes the server keep is
+`max_bytes` times `max_per_client`: 256 MiB with the defaults. Data that
+comes in one request is held to `limits.max_request_bytes` instead.
 
 ## `log_level`
 

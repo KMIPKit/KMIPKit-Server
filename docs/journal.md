@@ -258,9 +258,16 @@ Every call to the plugin goes through `Gate`:
   result, in the transaction of step 3. A compromise writes one, its
   result, in its first transaction. A change of the catalogue alone
   writes one, in its only transaction.
+- An *Encrypt* or a *Decrypt* changes nothing and writes one line, its
+  result, before the client is answered. An *Encrypt* that takes *Usage
+  Limits* writes the intention too, in the transaction that takes them.
 - Every other item of a batch writes one line: the four operations the
   door answers itself, and every refusal. **What cannot be audited is
   refused**, with *General Failure*.
+- **The lines that change nothing are written in groups.** While one
+  thread writes, the lines of the others wait; the next takes them all in
+  one transaction (`core/trail.rs`). Each waits for its own to be saved.
+  If the group is not saved, every request in it is refused.
 - A line says who, what, on which object and how it went: `success`,
   `failed: ` and the name of the result reason, or `unknown: left to the
   journal`. Never the message of an error, a value or a reference.
@@ -333,5 +340,3 @@ follows the backend.** The tests are in
 - A statement of the catalogue has no deadline. Waiting for a commit that
   was cut takes as long as PostgreSQL takes to give up the connection
   that died.
-- The audit lines of the operations that only use a key are written one
-  transaction each.
