@@ -88,8 +88,7 @@ in [decision 0002](docs/decisions/0002-licences-the-apache-boundary-and-outside-
 None of this is legal advice.
 
 **A commercial licence**, for those who cannot use the core under the AGPL,
-is available from the maintainers: write to vgarciaaguilar97@gmail.com, or
-see the organisation's page, <https://github.com/KMIPKit>.
+is available from the maintainers: write to vgarciaaguilar97@gmail.com.
 
 ## Contributing
 

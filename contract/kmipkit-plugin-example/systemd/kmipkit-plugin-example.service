@@ -9,7 +9,7 @@
 
 [Unit]
 Description=The example plugin of KMIPKit-Server (NOT FOR PRODUCTION)
-Documentation=https://github.com/KMIPKit/KMIPKit-Server/blob/main/docs/plugin-author.md
+Documentation=https://github.com/garaguv/KMIPKit-Server/blob/main/docs/plugin-author.md
 
 [Service]
 # It says when it listens. The server is started after that.

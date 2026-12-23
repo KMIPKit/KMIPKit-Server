@@ -11,7 +11,7 @@ test certificates and a test master key, and is not for a real key at all
 **Do not open a public issue.** Report it privately with GitHub's
 [private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability):
 on the repository's page, *Security*, then *Report a vulnerability*
-(<https://github.com/KMIPKit/KMIPKit-Server/security/advisories/new>).
+(<https://github.com/garaguv/KMIPKit-Server/security/advisories/new>).
 
 Say what you found, how to reproduce it, which commit you used, and what
 you think an attacker gains.

@@ -5,7 +5,7 @@
 
 [Unit]
 Description=KMIPKit-Server (NOT FOR PRODUCTION)
-Documentation=https://github.com/KMIPKit/KMIPKit-Server/blob/main/docs/installation.md
+Documentation=https://github.com/garaguv/KMIPKit-Server/blob/main/docs/installation.md
 # The plugin, whichever it is, takes this name (its `Alias=`). It is wanted
 # and not required: the server lives through a plugin that falls, and what it
 # can answer alone it goes on answering. A name that is not there is no
