@@ -38,8 +38,9 @@
 //! It creates and imports symmetric keys (AES, 3DES, ChaCha20 and
 //! ChaCha20-Poly1305), imports secret data and opaque objects, exports
 //! what may leave, encrypts and decrypts, whole or in pieces, and gives
-//! random bytes. It keeps RSA and DSA private keys that are imported, and
-//! gives them back: it does not make one, and does nothing with one.
+//! random bytes. It makes and imports RSA and elliptic-curve private keys,
+//! signs with them, and verifies with a public key. It keeps DSA private
+//! keys that are imported, and gives them back.
 //! **All the cryptography is OpenSSL's**; none is written here.
 //!
 //! 3DES and ECB are here because the KMIP profiles ask for them. Neither
@@ -77,6 +78,7 @@ mod cipher;
 mod master;
 mod seal;
 mod settings;
+mod signature;
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -90,14 +92,15 @@ use kmipkit_plugin::kmipkit::spec::{
 use kmipkit_plugin::{
     Backend, BackendError, Call, Capabilities, Config, Context, CreateKey, Created, Crypt, Crypted,
     Destroyed, ErrorKind, Health, ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Material,
-    MaterialForm, ObjectId, Plugin, PluginInfo, Step, Storage, StreamRef, Support, checked,
+    MaterialForm, ObjectId, Plugin, PluginInfo, Sign, Signed, Step, Storage, StreamRef, Support,
+    ToSign, Verified, Verify, checked,
 };
-use openssl::pkey::{Id, PKey};
+use openssl::hash::Hasher;
 use zeroize::Zeroizing;
 
-use cipher::Work;
 use master::MasterKeys;
 use seal::Opened;
+use signature::{Plan, PrivateKey};
 
 pub use master::create_master_key_file;
 pub use settings::{MasterKeyFile, Settings};
@@ -153,28 +156,34 @@ const STREAM_REF: usize = 16;
 
 /// The private keys the plugin keeps: those the server converts to and
 /// from the formats of KMIP.
-const PRIVATE: [(CryptographicAlgorithm, Id); 2] = [
-    (CryptographicAlgorithm::Rsa, Id::RSA),
-    (CryptographicAlgorithm::Dsa, Id::DSA),
+const PRIVATE: [CryptographicAlgorithm; 3] = [
+    CryptographicAlgorithm::Rsa,
+    CryptographicAlgorithm::Ec,
+    CryptographicAlgorithm::Dsa,
 ];
-
-/// What a PKCS#8 holds, read by OpenSSL: the algorithm of the key, its
-/// size in bits and its public key, as a SubjectPublicKeyInfo. `None` for
-/// what is not a PKCS#8 in the clear, or is a key the plugin does not
-/// keep.
-fn private_key(pkcs8: &[u8]) -> Option<(CryptographicAlgorithm, u32, Vec<u8>)> {
-    let key = PKey::private_key_from_pkcs8(pkcs8).ok()?;
-    let (algorithm, _) = PRIVATE.iter().find(|(_, id)| *id == key.id())?;
-    Some((*algorithm, key.bits(), key.public_key_to_der().ok()?))
-}
 
 /// Long data between two of its pieces.
 struct Stream {
     work: Work,
-    /// The object whose key it began with.
-    id: ObjectId,
+    /// The key it began with: the identifier of its object, or the public
+    /// key itself of a signature that is verified.
+    of: Vec<u8>,
     /// When its last piece came.
     touched: Instant,
+}
+
+/// What is done with long data.
+enum Work {
+    Crypt(cipher::Work),
+    Sign(Plan, Hasher),
+    Verify(Plan, Hasher),
+}
+
+/// How far a piece of what is signed takes it.
+enum Hashed {
+    More(StreamRef),
+    /// The digest, at the end.
+    All(Plan, Vec<u8>),
 }
 
 struct SoftwareBackend {
@@ -192,12 +201,13 @@ impl SoftwareBackend {
         Ok(())
     }
 
-    fn facts(spec: KeySpec, extractable: bool, material: &[u8]) -> KeyFacts {
+    /// What the plugin says of a key it opened: with the curve of a private
+    /// key, which its reference does not say and its PKCS#8 does.
+    fn facts(spec: KeySpec, extractable: bool, material: &[u8]) -> Result<KeyFacts, BackendError> {
         let mut facts = KeyFacts::new(spec, extractable);
         // A symmetric key in the contract is its bytes, which is the Raw
         // format of KMIP. Secret data and opaque objects arrive through the
-        // server, which hashes them in the format they came in; and so
-        // does a private key, whose public key the contract asks for.
+        // server, which hashes them in the format they came in.
         match facts.spec.class {
             KeyClass::Symmetric => {
                 facts.digests = vec![Digest {
@@ -207,11 +217,14 @@ impl SoftwareBackend {
                 }];
             }
             KeyClass::Private => {
-                facts.public_key = private_key(material).map(|(_, _, public)| public);
+                let said = private_key(material)?.said()?;
+                facts.spec = said.spec;
+                facts.public_key = Some(said.public_key);
+                facts.digests.extend(said.digest);
             }
             _ => {}
         }
-        facts
+        Ok(facts)
     }
 
     fn keep(
@@ -224,7 +237,7 @@ impl SoftwareBackend {
         let key = seal::seal(&self.keys, id, spec, extractable, material)?;
         // The size and the class, and nothing the request said besides.
         let spec = KeySpec::new(spec.class, spec.algorithm, spec.length_bits);
-        Ok(Created::new(key, Self::facts(spec, extractable, material)))
+        Ok(Created::new(key, Self::facts(spec, extractable, material)?))
     }
 
     fn open(&self, id: &ObjectId, key: &KeyRef) -> Result<Opened, BackendError> {
@@ -242,12 +255,12 @@ impl SoftwareBackend {
 
     /// Takes long data out of the table, to go on with it. It is put back
     /// if its piece ends well: a piece that is refused ends the long data.
+    /// Its caller looks at what was being done with it ([`other_use`]).
     fn take(
         &self,
         stream: &StreamRef,
-        id: &ObjectId,
-        req: &Crypt<'_>,
-    ) -> Result<([u8; STREAM_REF], Stream), BackendError> {
+        of: &[u8],
+    ) -> Result<([u8; STREAM_REF], Work), BackendError> {
         let gone = || {
             error(
                 ErrorKind::BadParameters,
@@ -256,20 +269,98 @@ impl SoftwareBackend {
         };
         let name = <[u8; STREAM_REF]>::try_from(stream.0.as_slice()).map_err(|_| gone())?;
         let stream = self.streams().remove(&name).ok_or_else(gone)?;
-        if stream.id != *id || stream.work.direction != req.direction {
-            return Err(error(
-                ErrorKind::BadParameters,
-                "the long data began with another key, or in the other direction",
-            ));
+        match stream.of == of {
+            true => Ok((name, stream.work)),
+            false => Err(other_use()),
         }
-        if req.iv.is_some() || req.aad.is_some() {
-            return Err(error(
-                ErrorKind::BadParameters,
-                "the IV and the additional data come with the first piece only",
-            ));
-        }
-        Ok((name, stream))
     }
+
+    /// Puts long data in the table, under a new name if it has none.
+    fn put(
+        &self,
+        name: Option<[u8; STREAM_REF]>,
+        of: &[u8],
+        work: Work,
+    ) -> Result<StreamRef, BackendError> {
+        let mut streams = self.streams();
+        let name = match name {
+            Some(name) => name,
+            None if streams.len() >= self.settings.max_streams as usize => {
+                return Err(error(
+                    ErrorKind::NoSpace,
+                    format!(
+                        "{} long data are half way already, the most the settings allow",
+                        streams.len()
+                    ),
+                ));
+            }
+            None => {
+                let mut name = [0; STREAM_REF];
+                openssl::rand::rand_bytes(&mut name)
+                    .map_err(|_| error(ErrorKind::Internal, "OpenSSL gave no random bytes"))?;
+                name
+            }
+        };
+        let stream = Stream {
+            work,
+            of: of.to_vec(),
+            touched: Instant::now(),
+        };
+        streams.insert(name, stream);
+        Ok(StreamRef(name.to_vec()))
+    }
+
+    /// Hashes what is signed, or what a signature is of. `plan` is how the
+    /// parameters of the request say it, for a request that begins: long
+    /// data goes on as it began.
+    fn hashed(
+        &self,
+        of: &[u8],
+        signs: bool,
+        step: &Step,
+        input: ToSign<'_>,
+        plan: Plan,
+    ) -> Result<Hashed, BackendError> {
+        let (name, plan, mut hasher) = match step {
+            Step::Whole => return Ok(Hashed::All(plan, plan.digest(input)?)),
+            Step::Begin => (None, plan, plan.hasher()?),
+            Step::Continue(stream) | Step::Finish(stream) => {
+                let (name, work) = self.take(stream, of)?;
+                match (work, signs) {
+                    (Work::Sign(plan, hasher), true) | (Work::Verify(plan, hasher), false) => {
+                        (Some(name), plan, hasher)
+                    }
+                    _ => return Err(other_use()),
+                }
+            }
+        };
+        let failed = |_| error(ErrorKind::Internal, "OpenSSL did not hash the data");
+        // `checked` has seen that long data is not a digest.
+        hasher.update(input.bytes()).map_err(failed)?;
+        if matches!(step, Step::Finish(_)) {
+            let digest = hasher.finish().map_err(failed)?;
+            return Ok(Hashed::All(plan, digest.to_vec()));
+        }
+        let work = match signs {
+            true => Work::Sign(plan, hasher),
+            false => Work::Verify(plan, hasher),
+        };
+        self.put(name, of, work).map(Hashed::More)
+    }
+}
+
+fn other_use() -> BackendError {
+    error(
+        ErrorKind::BadParameters,
+        "the long data began with another key, or to do something else",
+    )
+}
+
+/// The private key of a reference, which this plugin read before it kept
+/// it.
+fn private_key(material: &[u8]) -> Result<PrivateKey, BackendError> {
+    let why = "a private key that does not read";
+    PrivateKey::read(material).ok_or_else(|| error(ErrorKind::Internal, why))
 }
 
 impl Backend for SoftwareBackend {
@@ -288,10 +379,24 @@ impl Backend for SoftwareBackend {
                 capabilities.supports.push(keys);
             }
         }
-        for (algorithm, _) in PRIVATE {
+        let mut private = |call, algorithm: CryptographicAlgorithm, bits: &[u32]| {
             let algorithm = Some(algorithm.into());
-            let keys = Support::keys(Call::ImportKey, KeyClass::Private, algorithm, &[]);
+            let keys = Support::keys(call, KeyClass::Private, algorithm, bits);
             capabilities.supports.push(keys);
+        };
+        for algorithm in PRIVATE {
+            private(Call::ImportKey, algorithm, &[]);
+        }
+        let curves = signature::CURVES.map(|(_, _, bits)| bits);
+        private(
+            Call::CreateKeyPair,
+            CryptographicAlgorithm::Rsa,
+            &signature::RSA_MADE,
+        );
+        private(Call::CreateKeyPair, CryptographicAlgorithm::Ec, &curves);
+        for call in [Call::Sign, Call::Verify] {
+            private(call, CryptographicAlgorithm::Rsa, &[]);
+            private(call, CryptographicAlgorithm::Ec, &curves);
         }
         capabilities.supports.extend([
             Support::keys(Call::ImportKey, KeyClass::SecretData, None, &[]),
@@ -316,11 +421,7 @@ impl Backend for SoftwareBackend {
     ) -> Result<KeyFacts, BackendError> {
         self.enter(ctx)?;
         let opened = self.open(id, key)?;
-        Ok(Self::facts(
-            opened.spec,
-            opened.extractable,
-            &opened.material,
-        ))
+        Self::facts(opened.spec, opened.extractable, &opened.material)
     }
 
     /// The plugin holds nothing to erase: the server forgets the reference,
@@ -350,6 +451,18 @@ impl Backend for SoftwareBackend {
         self.keep(&req.id, &req.spec, req.extractable, &material)
     }
 
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        self.enter(ctx)?;
+        if req.spec.class != KeyClass::Private {
+            return Err(error(
+                ErrorKind::BadParameters,
+                "the request of a pair is of its private key",
+            ));
+        }
+        let pair = PrivateKey::new(&req.spec)?;
+        self.keep(&req.id, &req.spec, req.extractable, &pair.pkcs8()?)
+    }
+
     fn import_key(&self, ctx: &Context<'_>, req: &ImportKey) -> Result<Created, BackendError> {
         self.enter(ctx)?;
         let (spec, material) = (&req.spec, &req.material);
@@ -375,15 +488,19 @@ impl Backend for SoftwareBackend {
                 material.bytes.len() == bytes
             }
             KeyClass::Private => {
-                let named = |algorithm: CryptographicAlgorithm| {
-                    spec.algorithm == Some(algorithm.into()) && spec.curve.is_none()
+                let known = PRIVATE
+                    .iter()
+                    .find(|it| spec.algorithm == Some((**it).into()));
+                let curve = |curve| signature::CURVES.iter().any(|(known, ..)| curve == *known);
+                let keeps = match known {
+                    Some(CryptographicAlgorithm::Ec) => spec.curve.is_some_and(curve),
+                    Some(_) => spec.curve.is_none(),
+                    None => false,
                 };
-                if !PRIVATE.iter().any(|(algorithm, _)| named(*algorithm)) {
+                if !keeps {
                     return Err(unsupported());
                 }
-                private_key(&material.bytes).is_some_and(|(algorithm, bits, _)| {
-                    named(algorithm) && bits == spec.length_bits
-                })
+                PrivateKey::read(&material.bytes).is_some_and(|key| key.spec == *spec)
             }
             KeyClass::SecretData | KeyClass::Opaque
                 if spec.algorithm.is_none()
@@ -429,10 +546,27 @@ impl Backend for SoftwareBackend {
         // Every piece opens the reference: a piece is not taken with a
         // reference that is not the object's.
         let opened = self.open(id, key)?;
+        let of = id.0.as_bytes();
         let begin = || {
             let plan = cipher::plan(&opened.spec, req)?;
-            let work = Work::begin(&plan, &opened.material, req.direction, req.aad)?;
+            let work = cipher::Work::begin(&plan, &opened.material, req.direction, req.aad)?;
             Ok::<_, BackendError>((work, plan.chosen))
+        };
+        let go_on = |stream| {
+            let (name, work) = self.take(stream, of)?;
+            let Work::Crypt(work) = work else {
+                return Err(other_use());
+            };
+            if work.direction != req.direction {
+                return Err(other_use());
+            }
+            if req.iv.is_some() || req.aad.is_some() {
+                return Err(error(
+                    ErrorKind::BadParameters,
+                    "the IV and the additional data come with the first piece only",
+                ));
+            }
+            Ok((name, work))
         };
         match &req.step {
             Step::Whole => {
@@ -445,42 +579,59 @@ impl Backend for SoftwareBackend {
             Step::Begin => {
                 let (mut work, chosen) = begin()?;
                 let mut crypted = Crypted::new(work.piece(req)?);
-                let mut name = [0; STREAM_REF];
-                openssl::rand::rand_bytes(&mut name)
-                    .map_err(|_| error(ErrorKind::Internal, "OpenSSL gave no random bytes"))?;
-                let mut streams = self.streams();
-                if streams.len() >= self.settings.max_streams as usize {
-                    return Err(error(
-                        ErrorKind::NoSpace,
-                        format!(
-                            "{} long data are half way already, the most the settings allow",
-                            streams.len()
-                        ),
-                    ));
-                }
-                let stream = Stream {
-                    work,
-                    id: id.clone(),
-                    touched: Instant::now(),
-                };
-                streams.insert(name, stream);
-                (crypted.iv, crypted.stream) = (chosen, Some(StreamRef(name.to_vec())));
+                crypted.iv = chosen;
+                crypted.stream = Some(self.put(None, of, Work::Crypt(work))?);
                 Ok(crypted)
             }
             Step::Continue(stream) => {
-                let (name, mut stream) = self.take(stream, id, req)?;
-                let mut crypted = Crypted::new(stream.work.piece(req)?);
-                stream.touched = Instant::now();
-                self.streams().insert(name, stream);
-                crypted.stream = Some(StreamRef(name.to_vec()));
+                let (name, mut work) = go_on(stream)?;
+                let mut crypted = Crypted::new(work.piece(req)?);
+                crypted.stream = Some(self.put(Some(name), of, Work::Crypt(work))?);
                 Ok(crypted)
             }
             Step::Finish(stream) => {
-                let (_, stream) = self.take(stream, id, req)?;
-                let (data, tag) = stream.work.end(req)?;
+                let (_, work) = go_on(stream)?;
+                let (data, tag) = work.end(req)?;
                 let mut crypted = Crypted::new(data);
                 crypted.tag = tag;
                 Ok(crypted)
+            }
+        }
+    }
+
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        self.enter(ctx)?;
+        let opened = self.open(id, key)?;
+        if opened.spec.class != KeyClass::Private {
+            return Err(error(
+                ErrorKind::UnsupportedParameters,
+                "the plugin signs with a private key",
+            ));
+        }
+        let key = private_key(&opened.material)?;
+        let plan = key.plan(req.parameters)?;
+        match self.hashed(id.0.as_bytes(), true, &req.step, req.input, plan)? {
+            Hashed::More(stream) => Ok(Signed::more(stream)),
+            Hashed::All(plan, digest) => Ok(Signed::new(plan.sign(&key, &digest)?)),
+        }
+    }
+
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        self.enter(ctx)?;
+        let key = signature::public_key(req.public_key)?;
+        let plan = Plan::of(&key, req.parameters, false)?;
+        match self.hashed(req.public_key, false, &req.step, req.input, plan)? {
+            Hashed::More(stream) => Ok(Verified::more(stream)),
+            Hashed::All(plan, digest) => {
+                // `checked` has seen that it is there.
+                let signature = req.signature.unwrap_or_default();
+                Ok(Verified::new(plan.verify(&key, &digest, signature)?))
             }
         }
     }
