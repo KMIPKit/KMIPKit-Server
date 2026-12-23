@@ -1,6 +1,7 @@
 # 0009. Contract 0.1 is closed
 
-**Status:** Accepted · 2026-12-22
+**Status:** Accepted · 2026-12-22. [0032](0032-contract-0-2.md) makes version 0.2
+by its rules.
 
 ## Context
 

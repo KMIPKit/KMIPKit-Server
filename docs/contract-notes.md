@@ -2,11 +2,12 @@
 
 The contract is the package `kmipkit-plugin`
 ([decision 0004](decisions/0004-the-trait-is-the-contract.md)), and
-[`contract.md`](contract.md) describes it. Version 0.1 is closed: two
-plugins written against real backends have met it
+[`contract.md`](contract.md) describes it. Version 0.1 was closed when two
+plugins written against real backends had met it
 ([decision 0009](decisions/0009-contract-0-1-is-closed.md)). This page
-notes each change made on the way, and why. From here on, a change takes a
-decision record.
+notes each change made on the way, and why. A change takes a decision
+record. What was noted against 0.1 and what 0.2 did with it is
+[at the end](#contract-02).
 
 ## The first version, against the design
 
@@ -856,3 +857,70 @@ Nothing changed in the contract.
   key out of the server and for the continuous integration.
 - **`check-plugin`** is not in the design: the checker is a library, and an
   author needs it through the socket.
+
+## Contract 0.2
+
+[Decision 0032](decisions/0032-contract-0-2.md) opened the contract once,
+for key pairs, signatures and MACs. Each point noted above against 0.1 was
+looked at then.
+
+### What went in
+
+| Noted above | In 0.2 |
+|---|---|
+| The fake keeps no private key, and the checker makes none | Both do. Check 12 imports one, exports it and compares its public key |
+| Which PKCS#8 | `PrivateKeyInfo` of version 0, with no attributes, as OpenSSL writes it |
+| `length_bits` of a private key | The modulus of RSA, the prime `p` of DSA, the size of the curve |
+| `AttributeChange::set` and the several values of an attribute | It replaces every value of each tag it names. The server still answers *Feature Not Supported* for an attribute with several values: that is its own to change |
+| `Debug` of `Crypt` and `Crypted` shows the IV and the tag | It shows their lengths |
+| The checker does not hold a plugin to `kept` having what `keeps` names | It does for the usage mask, after a creation, as it already did after a change; and for the state, after each change of it |
+| No limit for a `StreamRef` nor for a `Cursor` | 4 KiB each. The checker looks |
+| For how long a `StreamRef` is good | Until the backend is closed, and for the call that gave it |
+| Whether capabilities may change when a backend is opened again | They may not, but for `loaded` |
+
+### What did not, and why
+
+**It would break what is there.** A new minor version only adds.
+
+- *Revoke* that names the state it wants. A plugin of 0.1 would not see the
+  new field and would leave the key *Deactivated*. The server says *Key
+  Compromise* for it, and the key ends in the right state.
+- An identifier of the object in every answer.
+
+**It can be added later, and nothing needs it yet.**
+
+- An answer "it is already so" of `set_state` and `set_attributes`:
+  `describe_key` says it.
+- A token in `Context` that says the answer is not wanted any more. Only a
+  backend that waits in pieces could look at it, and the project has none: a
+  call into a PKCS#11 library cannot be left half way. `deadline` already says
+  until when to wait.
+- A deadline for `open`. The backends there are open at once. One that waits
+  for a network needs a limit of its own, shorter than the
+  `plugin.timeout_seconds` of the server ([`contract.md`](contract.md)); the
+  first that cannot do with that brings the field.
+- What generated a key, in `KeyFacts`. *Unspecified* is true meanwhile.
+- A use with a special permission, for a backend that keeps *State*. No
+  plugin of the project keeps it yet: the KMIP bridge is the first that
+  will, and says then what it needs.
+- Wrapped material, and a key that leaves only wrapped.
+- A capability for long data, and a call to abandon it. A backend that does
+  not take pieces says so to the first one, and forgets by itself.
+- A kind of error for long data that is not known, and one for a master key
+  that is not loaded. The server gives the client the right reason without
+  the first, and the operator reads the detail of the second in the log.
+- The protection of each key, a page of `find_key`, a limit of a page in
+  bytes, the tenant in a call, the end of a round of `refresh_ref`, and the
+  least size of an opaque object.
+- `n / 8` bytes for a symmetric key of `n` bits, in the checker. It is right
+  for AES, which is what it tries.
+
+**It is not the contract's.**
+
+- Labels in every backend that keeps its keys, or a creation in two calls.
+  PKCS#11 and KMIP have no creation in two calls, and both have labels.
+- For how long to look for a key after an outcome nobody knows: a setting
+  of the journal.
+- Whether *Destroy* takes `Destroyed::Scheduled`: a setting of the server,
+  which is not there yet.
+- *Fresh*, and what the server changes by itself.

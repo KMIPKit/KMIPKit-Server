@@ -8,11 +8,12 @@ use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, CONTRACT, Capabilities, Config, Context, CreateKey,
     Created, Crypt, Crypted, Cursor, Destroyed, Found, Health, ImportKey, KeyFacts, KeyPage,
-    KeyRef, Material, ObjectId, Plugin, PluginInfo, StateChange,
+    KeyRef, Mac, Maced, Material, ObjectId, Plugin, PluginInfo, Sign, Signed, StateChange,
+    Verified, Verify, VerifyMac,
 };
 use kmipkit_plugin_check::{Outcome, check};
 use kmipkit_plugin_fake::{FakePlugin, Fault};
-use kmipkit_plugin_grpc::{WireError, agree, proto};
+use kmipkit_plugin_grpc::{SPOKEN, WireError, agree, proto};
 use prost::Message;
 
 /// A message as the other side receives it.
@@ -33,7 +34,7 @@ impl Plugin for Far {
         let theirs = read(sent(proto::GreetRequest::new()).read());
         assert_eq!(agree(&self.0.info().contract, &theirs), Ok(CONTRACT));
         let info = read(sent(proto::GreetReply::new(self.0.info())).read());
-        assert_eq!(agree(&[CONTRACT], &info.contract), Ok(CONTRACT));
+        assert_eq!(agree(&SPOKEN, &info.contract), Ok(CONTRACT));
         info
     }
 
@@ -126,6 +127,49 @@ impl Backend for FarBackend {
         let answer = self.0.crypt(&ctx.as_context(), &id, &key, &req.as_crypt());
         read(sent(proto::CryptReply::new(answer)).read())
     }
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        call!(self.create_key_pair(ctx, req) CreateKeyPairRequest CreateKeyPairReply)
+    }
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        let (ctx, id, key, req) = read(sent(proto::SignRequest::new(ctx, id, key, req)).read());
+        let answer = self.0.sign(&ctx.as_context(), &id, &key, &req.as_sign());
+        read(sent(proto::SignReply::new(answer)).read())
+    }
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        let (ctx, req) = read(sent(proto::VerifyRequest::new(ctx, req)).read());
+        let answer = self.0.verify(&ctx.as_context(), &req.as_verify());
+        read(sent(proto::VerifyReply::new(answer)).read())
+    }
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        let (ctx, id, key, req) = read(sent(proto::MacRequest::new(ctx, id, key, req)).read());
+        let answer = self.0.mac(&ctx.as_context(), &id, &key, &req.as_mac());
+        read(sent(proto::MacReply::new(answer)).read())
+    }
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        let request = proto::VerifyMacRequest::new(ctx, id, key, req);
+        let (ctx, id, key, req) = read(sent(request).read());
+        let ctx = ctx.as_context();
+        let answer = self.0.verify_mac(&ctx, &id, &key, &req.as_verify_mac());
+        read(sent(proto::VerifyMacReply::new(answer)).read())
+    }
     fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
         let (ctx, bytes) = read(sent(proto::RandomRequest::new(ctx, bytes)).read());
         let answer = self.0.random(&ctx.as_context(), bytes);
@@ -158,7 +202,7 @@ impl Backend for FarBackend {
 #[test]
 fn the_fake_passes_the_checker_through_the_messages() {
     let report = check(&Far(FakePlugin::new()), &Config::new("{}"));
-    assert_eq!(report.checks.len(), 11);
+    assert_eq!(report.checks.len(), 13);
     for check in &report.checks {
         assert_eq!(check.outcome, Outcome::Passed, "{report}");
         assert_eq!(check.notes, Vec::<String>::new(), "{report}");
@@ -186,6 +230,10 @@ fn a_faulty_plugin_fails_the_same_checks_through_the_messages() {
         Fault::AnyStateChange,
         Fault::ListStopsEarly,
         Fault::OneCallAtATime,
+        Fault::SignsWithoutDer,
+        Fault::SignsAnyDigest,
+        Fault::AnySignatureIsValid,
+        Fault::AnyMacIsValid,
     ] {
         let near = outcomes(&FakePlugin::new().with_fault(fault));
         assert!(near.contains(&true), "{fault:?}");

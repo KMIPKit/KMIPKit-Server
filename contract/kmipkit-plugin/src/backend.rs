@@ -7,8 +7,8 @@ use kmipkit::Secret;
 use crate::error::{BackendError, ErrorKind};
 use crate::types::{
     AttributeChange, Capabilities, Config, Context, CreateKey, Created, Crypt, Crypted, Cursor,
-    Destroyed, Found, Health, ImportKey, KeyFacts, KeyPage, KeyRef, Material, ObjectId, PluginInfo,
-    StateChange,
+    Destroyed, Found, Health, ImportKey, KeyFacts, KeyPage, KeyRef, Mac, Maced, Material, ObjectId,
+    PluginInfo, Sign, Signed, StateChange, Verified, Verify, VerifyMac,
 };
 
 /// The code that knows how to speak to one kind of backend. A server has
@@ -66,8 +66,8 @@ fn not_supported<T>(call: &str) -> Result<T, BackendError> {
 ///   changed in the backend.
 /// - **At the same time.** The server sends at most
 ///   [`Capabilities::max_concurrent`] calls at once, and never two changes
-///   of the same key at once. Uses of one key ([`crypt`](Backend::crypt))
-///   may come together.
+///   of the same key at once. Uses of one key ([`crypt`](Backend::crypt),
+///   [`sign`](Backend::sign), [`mac`](Backend::mac)) may come together.
 /// - **The identifier.** Each call about a key gives the [`KeyRef`] the
 ///   backend made for it and the [`ObjectId`] the server knows it by. A
 ///   backend that only needs the reference ignores the identifier. A plugin
@@ -217,6 +217,96 @@ pub trait Backend: Send + Sync {
     ) -> Result<Crypted, BackendError> {
         let _ = (ctx, id, key, req);
         not_supported("crypt")
+    }
+
+    /// Creates a key pair. Declared with
+    /// [`Call::CreateKeyPair`](crate::Call::CreateKeyPair). Since 0.2.
+    ///
+    /// **For the server a pair is one key of the backend: the private
+    /// one.** The request describes it, with the class
+    /// [`KeyClass::Private`](crate::KeyClass::Private), and the rules of
+    /// [`create_key`](Backend::create_key) hold for it. The answer is its
+    /// reference and its facts, and the public key is
+    /// [`KeyFacts::public_key`], without which there is no pair.
+    ///
+    /// The server keeps the public key in its catalogue and never asks the
+    /// backend for it by a reference. If the backend keeps an object for
+    /// it, as a token or another KMIP server does, that is its own affair:
+    /// it goes with the private key in
+    /// [`destroy_key`](Backend::destroy_key), and neither
+    /// [`find_key`](Backend::find_key) nor
+    /// [`list_keys`](Backend::list_keys) shows it. So a creation leaves
+    /// either the pair or nothing, and is undone by destroying one key.
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        let _ = (ctx, req);
+        not_supported("create_key_pair")
+    }
+
+    /// Signs with a private key. Declared with
+    /// [`Call::Sign`](crate::Call::Sign). Since 0.2.
+    ///
+    /// The errors are those of [`crypt`](Backend::crypt). A digest whose
+    /// length is not that of its hash is
+    /// [`BadParameters`](ErrorKind::BadParameters).
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        let _ = (ctx, id, key, req);
+        not_supported("sign")
+    }
+
+    /// Verifies a signature with a public key. Declared with
+    /// [`Call::Verify`](crate::Call::Verify). Since 0.2.
+    ///
+    /// The public key comes in the request, and there is no reference: it
+    /// may be of a pair of this backend, of one it destroyed, or of nobody
+    /// here. It is not a secret, so a backend that cannot do it well may do
+    /// it in the plugin.
+    ///
+    /// A signature that is wrong is
+    /// [`Verified::valid`](crate::Verified::valid) `false`, never an error.
+    /// An error is a call that could not be answered: a key or parameters
+    /// the backend does not have.
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        let _ = (ctx, req);
+        not_supported("verify")
+    }
+
+    /// Makes a MAC with a symmetric key. Declared with
+    /// [`Call::Mac`](crate::Call::Mac). Since 0.2.
+    ///
+    /// The errors are those of [`crypt`](Backend::crypt).
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        let _ = (ctx, id, key, req);
+        not_supported("mac")
+    }
+
+    /// Verifies a MAC with a symmetric key. Declared with
+    /// [`Call::VerifyMac`](crate::Call::VerifyMac). Since 0.2.
+    ///
+    /// The backend compares in constant time: how long it takes says
+    /// nothing of where two MACs differ. A MAC that is wrong, or that is
+    /// not whole, is [`Verified::valid`](crate::Verified::valid) `false`,
+    /// never an error.
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        let _ = (ctx, id, key, req);
+        not_supported("verify_mac")
     }
 
     /// Gives random bytes from the backend: exactly `bytes` of them.

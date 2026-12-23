@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Contract 0.1 between KMIPKit-Server and a plugin, as the messages of a
+// Contract 0.2 between KMIPKit-Server and a plugin, as the messages of a
 // plugin that runs in a process of its own.
 //
 // The contract is the Rust package `kmipkit-plugin`: these messages say it
@@ -80,6 +80,16 @@ service Plugin {
   rpc SetAttributes(SetAttributesRequest) returns (SetAttributesReply);
   // Encrypts or decrypts with a key.
   rpc Crypt(CryptRequest) returns (CryptReply);
+  // Creates a key pair. Since 0.2.
+  rpc CreateKeyPair(CreateKeyPairRequest) returns (CreateKeyPairReply);
+  // Signs with a private key. Since 0.2.
+  rpc Sign(SignRequest) returns (SignReply);
+  // Verifies a signature with a public key. Since 0.2.
+  rpc Verify(VerifyRequest) returns (VerifyReply);
+  // Makes a MAC. Since 0.2.
+  rpc Mac(MacRequest) returns (MacReply);
+  // Verifies a MAC. Since 0.2.
+  rpc VerifyMac(VerifyMacRequest) returns (VerifyMacReply);
   // Gives random bytes from the backend.
   rpc Random(RandomRequest) returns (RandomReply);
   // Lists what is in the backend, a page at a time.
@@ -356,6 +366,16 @@ enum Call {
   CALL_FIND_KEY = 7;
   // `RefreshRef`.
   CALL_REFRESH_REF = 8;
+  // `CreateKeyPair`. Since 0.2, as those below.
+  CALL_CREATE_KEY_PAIR = 9;
+  // `Sign`.
+  CALL_SIGN = 10;
+  // `Verify`.
+  CALL_VERIFY = 11;
+  // `Mac`.
+  CALL_MAC = 12;
+  // `VerifyMac`.
+  CALL_VERIFY_MAC = 13;
 }
 
 // A library of somebody else that a plugin has loaded.
@@ -567,6 +587,27 @@ message CreateKeyReply {
   }
 }
 
+// Creates a key pair. Since 0.2. The identifier and the rest are of the
+// private key, which is the one key of the backend there is for the server.
+message CreateKeyPairRequest {
+  reserved 2, 3;
+  // Who asks.
+  Context context = 1;
+  // What to create.
+  CreateKey create = 4;
+}
+
+// The new pair, or none. Since 0.2.
+message CreateKeyPairReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // The private key, with the public one in its facts.
+    Created created = 2;
+  }
+}
+
 // What key to keep.
 message ImportKey {
   // The identifier of the new object.
@@ -746,7 +787,7 @@ enum Direction {
   DIRECTION_DECRYPT = 2;
 }
 
-// Which piece of the data a `Crypt` carries.
+// Which piece of the data a request carries.
 message Step {
   // One of the four.
   oneof step {
@@ -838,6 +879,191 @@ message Crypted {
   // The reference to give with the next piece. Absent: there is no next
   // piece.
   Secret stream = 4;
+}
+
+// What is signed, or what a signature is of. Since 0.2.
+message ToSign {
+  // One of the two.
+  oneof input {
+    // The data, which the backend hashes.
+    Secret data = 1;
+    // The digest of the data, already made.
+    Secret digest = 2;
+  }
+}
+
+// Signs with a private key. Since 0.2.
+message SignRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference.
+  Secret key = 3;
+  // What to sign, and how.
+  Sign sign = 4;
+}
+
+// What to sign, and how. Since 0.2.
+message Sign {
+  // The whole data, or one piece of long data.
+  Step step = 1;
+  // How to sign: settled by the server, as the contract says.
+  CryptographicParameters parameters = 2;
+  // What to sign.
+  ToSign input = 3;
+}
+
+// The signature, or an error. Since 0.2.
+message SignReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // What signing gave.
+    Signed signed = 2;
+  }
+}
+
+// What signing gave. Since 0.2.
+message Signed {
+  // One of the two.
+  oneof outcome {
+    // The signature.
+    bytes signature = 1;
+    // There is more data to come: the reference to give with the next
+    // piece.
+    Secret stream = 2;
+  }
+}
+
+// Verifies a signature with a public key. Since 0.2. It is about no key of
+// the backend.
+message VerifyRequest {
+  reserved 2, 3;
+  // Who asks.
+  Context context = 1;
+  // What to verify.
+  Verify verify = 4;
+}
+
+// What to verify. Since 0.2.
+message Verify {
+  // The whole data, or one piece of long data.
+  Step step = 1;
+  // The public key, as a DER SubjectPublicKeyInfo.
+  optional bytes public_key = 2;
+  // How it was signed: settled by the server, as the contract says.
+  CryptographicParameters parameters = 3;
+  // What was signed.
+  ToSign input = 4;
+  // The signature. Absent: there is more data to come.
+  optional bytes signature = 5;
+}
+
+// Whether it is right, or an error. A signature that is wrong is not an
+// error. Since 0.2.
+message VerifyReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // What verifying gave.
+    Verified verified = 2;
+  }
+}
+
+// What verifying a signature or a MAC gave. Since 0.2.
+message Verified {
+  // One of the two.
+  oneof outcome {
+    // Whether it is right.
+    bool valid = 1;
+    // There is more data to come: the reference to give with the next
+    // piece.
+    Secret stream = 2;
+  }
+}
+
+// Makes a MAC. Since 0.2.
+message MacRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference.
+  Secret key = 3;
+  // The data, and which MAC.
+  Mac mac = 4;
+}
+
+// The data, and which MAC. Since 0.2.
+message Mac {
+  // The whole data, or one piece of long data.
+  Step step = 1;
+  // Which MAC: settled by the server, as the contract says.
+  CryptographicParameters parameters = 2;
+  // The data.
+  Secret data = 3;
+}
+
+// The MAC, or an error. Since 0.2.
+message MacReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // What it gave.
+    Maced maced = 2;
+  }
+}
+
+// What making a MAC gave. Since 0.2.
+message Maced {
+  // One of the two.
+  oneof outcome {
+    // The MAC.
+    Secret mac = 1;
+    // There is more data to come: the reference to give with the next
+    // piece.
+    Secret stream = 2;
+  }
+}
+
+// Verifies a MAC. Since 0.2.
+message VerifyMacRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference.
+  Secret key = 3;
+  // What to verify.
+  VerifyMac verify = 4;
+}
+
+// What to verify. Since 0.2.
+message VerifyMac {
+  // The whole data, or one piece of long data.
+  Step step = 1;
+  // Which MAC: settled by the server, as the contract says.
+  CryptographicParameters parameters = 2;
+  // The data.
+  Secret data = 3;
+  // The MAC to look at. Absent: there is more data to come.
+  Secret mac = 4;
+}
+
+// Whether it is right, or an error. A MAC that is wrong is not an error.
+// Since 0.2.
+message VerifyMacReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // What verifying gave.
+    Verified verified = 2;
+  }
 }
 
 // Asks for random bytes.

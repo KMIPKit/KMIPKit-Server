@@ -240,8 +240,11 @@ fn what_a_request_says_of_a_key_is_what_the_key_is() {
     assert!(lab.rows().is_empty());
 
     // A private key that is one reaches the backend, as any key does;
-    // this one keeps none, and nothing is left of the request.
-    let refused = register(&private, of(RSA, 2048));
+    // this one keeps none of DSA, and nothing is left of the request.
+    let key = PKey::from_dsa(Dsa::generate(1024).unwrap()).unwrap();
+    let pkcs8 = bytes(key.private_key_to_pkcs8().unwrap());
+    let private = ManagedObject::PrivateKey(block(KeyFormatType::Pkcs8, pkcs8));
+    let refused = register(&private, of(DSA, 1024));
     assert_eq!(refused, ResultReason::UnsupportedCryptographicParameters);
     assert!(lab.objects().is_empty());
     assert!(lab.keys().is_empty());

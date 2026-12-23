@@ -1,14 +1,17 @@
-# The plugin contract, version 0.1
+# The plugin contract, version 0.2
 
 This page is for a vendor who wants to put its product behind
 KMIPKit-Server and has never seen the server. It describes the whole
 contract. The exact text of each rule is the documentation of the package
 `kmipkit-plugin`: `cargo doc --no-deps -p kmipkit-plugin --open`.
 
-**Contract 0.1 is closed.** Three backends pass the same checker with it:
-the fake backend in memory, Cosmian KMS through the spike bridge, and
-SoftHSM through the PKCS#11 spike. From here on, a change to the contract
-takes a written decision in [`docs/decisions/`](decisions/README.md).
+**Contract 0.2 is contract 0.1 and five calls more**: creating a key pair,
+signing, verifying a signature, making a MAC and verifying one. It changes
+no call of 0.1. Contract 0.1 was closed when three backends passed the same
+checker: the fake backend in memory, Cosmian KMS through the spike bridge,
+and SoftHSM through the PKCS#11 spike. A change to the contract takes a
+written decision in [`docs/decisions/`](decisions/README.md); that of 0.2 is
+[0032](decisions/0032-contract-0-2.md).
 [`contract-notes.md`](contract-notes.md) has what changed on the way, and
 why.
 
@@ -55,7 +58,12 @@ it is a `Secret`.
 | `create_key` | Creates a key in the backend | `Call::CreateKey` |
 | `import_key` | Keeps a key made elsewhere | `Call::ImportKey` |
 | `export_key` | Gives the material of a key | `Call::ExportKey` |
+| `create_key_pair` | Creates a private key in the backend, with its public key | `Call::CreateKeyPair` |
 | `crypt` | Encrypts or decrypts with a key | `Call::Crypt` |
+| `sign` | Signs with a private key | `Call::Sign` |
+| `verify` | Verifies a signature with a public key, which comes in the call | `Call::Verify` |
+| `mac` | Makes a MAC with a key | `Call::Mac` |
+| `verify_mac` | Verifies a MAC with a key | `Call::VerifyMac` |
 | `random` | Gives random bytes from the backend | `Call::Random` |
 | `list_keys` | Lists the keys of the backend, a page at a time | `Call::ListKeys` and `listing` |
 | `find_key` | Finds the keys that have a label | `Call::FindKey`, with `labels` |
@@ -67,7 +75,7 @@ An optional call answers `NotSupported` until the plugin writes it. The
 plugin declares the ones it wrote in its `Capabilities`. A call that is
 not declared never reaches the backend.
 
-Contract 0.1 has no call to sign, to verify, to wrap or to derive.
+The contract has no call to wrap or to derive.
 
 ## What holds for every call
 
@@ -136,12 +144,12 @@ backend can read the identifiers of the server.
 
 ## The facts of a key
 
-`create_key`, `import_key`, `describe_key`, `list_keys` and `find_key`
-answer the `KeyFacts` of a key: what the backend says is really there.
+`create_key`, `create_key_pair`, `import_key`, `describe_key`, `list_keys`
+and `find_key` answer the `KeyFacts` of a key: what the backend says is really there.
 
 | Field | What it says |
 |---|---|
-| `spec` | The class, the algorithm, the size and the curve. It may differ from what was asked |
+| `spec` | The class, the algorithm, the size and the curve. It may differ from what was asked. The size of a private key is the bits of the modulus of RSA, of the prime `p` of DSA, or of the curve |
 | `extractable` | Whether the backend would give the material |
 | `public_key` | The public key of a private key, as a DER *SubjectPublicKeyInfo* |
 | `digests` | Digests of the material, if the backend can give them. An HSM gives none for a key that never leaves: the object then has no *Digest* attribute |
@@ -155,8 +163,10 @@ done to the key between them.
 
 The material of a key has one format for each class. A symmetric key, a
 secret data and an opaque object are their bytes. A private key is PKCS#8
-in DER. The server converts to the many formats of KMIP. Contract 0.1 has
-clear material only; wrapped material comes later, with its feature.
+in DER: the `PrivateKeyInfo` of version 0, in the clear and with no
+attributes, which is what OpenSSL writes. The server converts to the many
+formats of KMIP. The contract has clear material only; wrapped material
+comes later, with its feature.
 
 A key made with `extractable: false` must never leave the backend.
 `export_key` answers `NotExtractable` for it.
@@ -177,7 +187,9 @@ A backend with no states, such as a PKCS#11 token, does not declare them.
 The server keeps them alone.
 
 The same holds for the other attributes in `keeps`, with `set_attributes`.
-A PKCS#11 token keeps the usage mask: it applies the uses itself.
+A PKCS#11 token keeps the usage mask: it applies the uses itself. An
+attribute in `AttributeChange::set` replaces **every** value the key had
+under that tag. An attribute with several values comes with all of them.
 
 `StateChange::Deactivate` and a `Revoke` that is not a compromise both
 take a key to Deactivated. A backend may do the same for both.
@@ -208,7 +220,62 @@ the IV, the additional data and the tag when there are any.
 - Long data comes in pieces: `Step::Begin`, any number of
   `Step::Continue`, `Step::Finish`. The state between pieces lives in the
   plugin, which lets it expire by itself. A backend that does not take
-  pieces answers `UnsupportedParameters`.
+  pieces answers `UnsupportedParameters`. The reference of long data is
+  good for the call that gave it and until the backend is closed, and has
+  at most 4 KiB.
+
+## Key pairs and signatures
+
+**A pair is one key of the backend, the private one.** `create_key_pair`
+takes a `CreateKey` of the class `Private` and answers its reference. The
+public key is in `KeyFacts::public_key`, and the server keeps it in its
+catalogue. A backend may keep an object of its own for the public key, as a
+PKCS#11 token does. That object is its affair: it goes when the private key
+is destroyed, and neither `list_keys` nor `find_key` shows it. So one
+creation leaves one thing to undo.
+
+**The private key signs where it is.** The server never asks for its
+material to use it. **The public key travels in `verify`**, as a DER
+*SubjectPublicKeyInfo*, and no reference does: a public key that a client
+registered is not in any backend, and the private key of a pair may be
+destroyed long before its last signature is verified.
+
+**The parameters are settled by the server.** KMIP lets a client say the
+same thing in several ways, or leave it to the key. A plugin sees one:
+
+| Parameter | `sign` | `verify` |
+|---|---|---|
+| *Cryptographic Algorithm* | Always: `RSA`, `EC` (never `ECDSA`), `Ed25519` | The same |
+| *Digital Signature Algorithm* | Never: it is in the other three | Never |
+| *Hashing Algorithm* | Always, but with Ed25519, which has its own | The same |
+| *Padding Method* | With RSA: `PKCS1 v1.5` or `PSS` | The same |
+| *Mask Generator*, with PSS | Always `MGF1` | The same |
+| *Mask Generator Hashing Algorithm*, with PSS | Always | If the client said it. Without it, take a mask with the *Hashing Algorithm* or with SHA-1 |
+| *Salt Length*, with PSS, in bytes | Always | If the client said it. Without it, take the length the signature has |
+
+- **What is signed is the data or its digest** (`ToSign`). The backend
+  hashes the data. A digest comes whole and never in pieces, and one that
+  has not the length of its hash is `BadParameters`.
+- **A signature on a curve is the DER of `r` and `s`**, as in KMIP.
+  PKCS#11 gives the two one after the other: the plugin converts.
+- **A wrong signature is an answer, not an error**: `Verified` with
+  `valid: Some(false)`. So is one that cannot be read, or is empty. An
+  error says that the backend could not look.
+
+## MACs
+
+`mac` and `verify_mac` name the MAC in *Cryptographic Algorithm*, such as
+`HMAC-SHA256`. The key may be of another algorithm: KMIP lets a client make
+an HMAC with a key that says it is of AES.
+
+- **A wrong MAC is an answer, not an error**, whatever its length.
+- **Compare in constant time.** A comparison that stops at the first
+  different byte tells an attacker how much of a MAC is right.
+- Do not write the data, the key or the MAC in an error. `Debug` of these
+  types shows their lengths.
+
+Both, and `sign` and `verify`, take long data in pieces as `crypt` does. The
+signature or the MAC to look at comes with the last piece.
 
 ## Errors
 
@@ -257,6 +324,9 @@ length. The plugin chooses the kind, with the call in mind.
   wrong PIN tried again locks a token.
 - A backend that cannot be reached now answers `Unavailable`.
 - An `open` that fails leaves nothing open.
+- `open` receives no deadline. The server waits `plugin.timeout_seconds` for
+  a plugin in a process of its own: one that waits for a network gives itself
+  a shorter limit, and answers `Unavailable`.
 - `open` returns the backend wrapped in `checked`.
 
 `Capabilities::loaded` lists the libraries of others that the plugin
@@ -274,11 +344,17 @@ plugin. A call that breaks one never reaches the backend.
 - A request larger than `max_message_bytes` answers `NoSpace`.
 - An IV that AES cannot have in CBC, CFB or OFB answers `BadParameters`,
   when the parameters name AES and the mode.
+- A digest in pieces, and a signature or a MAC to verify that does not come
+  with the last piece, answer `BadParameters`.
+
+An answer that is not what its step asks for is `Internal`: the last piece
+gives the end result, and any other the reference to go on.
 
 ## Capabilities
 
 The server reads the capabilities once, after `open`. They must not change
-while the backend is open.
+while the backend is open, nor when it is closed and opened again with the
+same settings, but for the libraries in `loaded`.
 
 | Field | What it says |
 |---|---|
@@ -309,10 +385,28 @@ old plugin does not see a new field. If the field meant "never
 extractable", it would create an extractable key. So a backend lists the
 features it knows, the server names the ones a request uses, and a call
 with a feature the backend does not know is refused before it reaches it.
-Contract 0.1 defines no feature.
+The contract defines no feature so far.
 
 `PluginInfo::contract` lists the versions a plugin speaks.
-`Config::core` says the version of the server.
+`Config::core` says the version that is spoken with it.
+
+### 0.1 and 0.2
+
+| The server | The plugin | What happens |
+|---|---|---|
+| 0.2 | 0.2 | All of it |
+| 0.2 | 0.1, in a process of its own | It works, in 0.1. The plugin declares none of the new calls, so the server sends it none and offers its clients none of their operations |
+| 0.1 | 0.2, in a process of its own | They do not greet each other: "this side speaks 0.1 and the other 0.2". The server does not start |
+| Either | In the process of the server | Both are compiled with one version of the package |
+
+A plugin of 0.2 declares calls a server of 0.1 has no name for, and a value
+that is not known is an error. So it lists 0.2 alone.
+
+**To take a plugin from 0.1 to 0.2**, compile it with the new package. No
+call it wrote has changed. What it does not write answers `NotSupported`.
+`checked` is stricter with it in one thing: an answer of `crypt` with a
+reference to go on after the last piece, or without one before it, is
+`Internal`.
 
 ## The library of a vendor, inside the process
 
@@ -394,7 +488,7 @@ reasons.
 
 `kmipkit-plugin-check` is the checker a plugin must pass. It takes a
 plugin and its configuration, calls the backend as the server would, and
-writes a report of eleven checks. A check is skipped when the backend does
+writes a report of thirteen checks. A check is skipped when the backend does
 not declare what it is about.
 
 ```rust
@@ -425,23 +519,33 @@ create.
    `WrongState`.
 10. `list_keys`, page by page, shows everything created.
 11. The backend takes `max_concurrent` calls at the same time.
+12. A key pair signs, and its signatures verify and no others do. The
+    checker looks at each signature with OpenSSL and the public key of the
+    pair, and gives the backend right and wrong ones. A digest that has not
+    the length of its hash is not signed. A private key that is
+    imported comes back the same when it is exported.
+13. A MAC is the right one, and no other verifies.
 
-The checker cannot see everything. It makes no private key. It cannot see
-whether a reference survives a restart of the machine, whether a key that
-must not leave is really kept in, or how a backend behaves when it is down
-or when the connection is cut.
+The checker cannot see everything. It signs with RSA of 2048 bits, on P-256
+and with Ed25519, always with SHA-256, and its MAC is HMAC-SHA256. It cannot
+see whether a reference survives a restart of the machine, whether a key that
+must not leave is really kept in, whether a MAC is compared in constant time,
+or how a backend behaves when it is down or when the connection is cut.
 
-`kmipkit-plugin-fake` is a backend in memory that passes the eleven
+`kmipkit-plugin-fake` is a backend in memory that passes the thirteen
 checks. It is also the example of every call. `kmipkit-plugin-example` is the
 one of a whole plugin, in a process of its own.
 
-## What 0.1 leaves open
+## What 0.2 leaves open
 
-These are known, and are not part of 0.1.
+These are known, and are not part of 0.2.
+[`contract-notes.md`](contract-notes.md#contract-02) has the rest, with the
+reason of each.
 
-- **Signing, wrapping, deriving and key pairs in use.** The types have a
-  place for a private key and its public key. No backend was tried with
-  one.
+- **Wrapping and deriving.** There is no call for them.
+- **Key pairs, signatures and MACs in a device.** The fake backend and the
+  software plugin have them. No token and no other server was tried with
+  them.
 - **Wrapped material.** A key that may leave an HSM only wrapped says
   `extractable: false` today.
 - **The usage mask of an HSM.** PKCS#11 has an attribute for some uses of

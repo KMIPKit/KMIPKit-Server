@@ -504,6 +504,7 @@ version = "0.1.0"
 dependencies = [
  "kmipkit-plugin",
  "kmipkit-plugin-fake",
+ "openssl",
 ]
 
 [[package]]
@@ -521,6 +522,7 @@ name = "kmipkit-plugin-fake"
 version = "0.1.0"
 dependencies = [
  "kmipkit-plugin",
+ "openssl",
 ]
 
 [[package]]

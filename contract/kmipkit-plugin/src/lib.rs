@@ -6,9 +6,18 @@
 //! keeps the keys and does the cryptography with them, in its *backend*: an
 //! HSM, another key manager, an encrypted file.
 //!
-//! **This is contract 0.1, and it is closed.** Two plugins written against
-//! real backends have met it, a KMIP server and a PKCS#11 token. A change
-//! to it takes a written decision of the project.
+//! **This is contract 0.2.** Contract 0.1 was closed when two plugins
+//! written against real backends had met it, a KMIP server and a PKCS#11
+//! token. 0.2 adds five calls to it, [`create_key_pair`], [`sign`],
+//! [`verify`], [`mac`] and [`verify_mac`], and changes none. A server of 0.2
+//! works with a plugin process of 0.1, and offers its clients nothing of what
+//! is new. A change to the contract takes a written decision of the project.
+//!
+//! [`create_key_pair`]: Backend::create_key_pair
+//! [`sign`]: Backend::sign
+//! [`verify`]: Backend::verify
+//! [`mac`]: Backend::mac
+//! [`verify_mac`]: Backend::verify_mac
 //!
 //! # What a plugin writes
 //!
@@ -229,6 +238,7 @@ mod tests {
         let import = ImportKey::new(id.clone(), spec, usage, false, secret_key());
         let parameters = CryptographicParameters::new();
         let crypt = Crypt::new(Direction::Encrypt, &parameters, b"data");
+        let data = ToSign::Data(b"data");
         let attributes = AttributeChange::new(Vec::new(), Vec::new());
         fn kind<T>(result: Result<T, BackendError>) -> Option<ErrorKind> {
             result.err().map(|error| error.kind)
@@ -240,12 +250,22 @@ mod tests {
             kind(Bare.set_state(&ctx, &id, &key, &StateChange::Activate)),
             kind(Bare.set_attributes(&ctx, &id, &key, &attributes)),
             kind(Bare.crypt(&ctx, &id, &key, &crypt)),
+            kind(Bare.create_key_pair(&ctx, &create)),
+            kind(Bare.sign(&ctx, &id, &key, &Sign::new(&parameters, data))),
+            kind(Bare.verify(&ctx, &Verify::new(b"key", &parameters, data, b"signature"))),
+            kind(Bare.mac(&ctx, &id, &key, &Mac::new(&parameters, b"data"))),
+            kind(Bare.verify_mac(
+                &ctx,
+                &id,
+                &key,
+                &VerifyMac::new(&parameters, b"data", b"mac"),
+            )),
             kind(Bare.random(&ctx, 8)),
             kind(Bare.list_keys(&ctx, None, 10)),
             kind(Bare.find_key(&ctx, &id)),
             kind(Bare.refresh_ref(&ctx, &id, &key)),
         ];
-        assert_eq!(kinds, [Some(ErrorKind::NotSupported); 10]);
+        assert_eq!(kinds, [Some(ErrorKind::NotSupported); 15]);
     }
 
     #[test]
@@ -256,16 +276,43 @@ mod tests {
         assert!(!shows_the_secret(&format!("{import:?}")));
         assert!(format!("{import:?}").contains("<redacted>"));
 
-        let crypted = Crypted::new(vec![0xA5; 32]);
-        assert!(!shows_the_secret(&format!("{crypted:?}")));
+        let mut crypted = Crypted::new(vec![0xA5; 32]);
+        crypted.iv = Some(vec![0xA5; 12]);
+        crypted.tag = Some(vec![0xA5; 16]);
+        let text = format!("{crypted:?}");
+        assert!(!shows_the_secret(&text), "{text}");
+        assert!(text.contains("<16 bytes>"), "{text}");
 
         let parameters = CryptographicParameters::new();
         let data = [0xA5; 32];
         let mut crypt = Crypt::new(Direction::Encrypt, &parameters, &data);
         crypt.aad = Some(&data);
+        (crypt.iv, crypt.tag) = (Some(&data[..12]), Some(&data[..16]));
         let text = format!("{crypt:?}");
         assert!(!shows_the_secret(&text), "{text}");
-        assert!(text.contains("<32 bytes>"));
+        for length in ["<32 bytes>", "<12 bytes>", "<16 bytes>"] {
+            assert!(text.contains(length), "{text}");
+        }
+
+        // What is signed, a signature and a MAC show their length.
+        for text in [
+            format!("{:?}", Sign::new(&parameters, ToSign::Data(&data))),
+            format!("{:?}", Sign::new(&parameters, ToSign::Digest(&data))),
+            format!("{:?}", Signed::new(data.to_vec())),
+            format!(
+                "{:?}",
+                Verify::new(&data, &parameters, ToSign::Data(&data), &data)
+            ),
+            format!("{:?}", Mac::new(&parameters, &data)),
+            format!("{:?}", VerifyMac::new(&parameters, &data, &data)),
+        ] {
+            assert!(!shows_the_secret(&text), "{text}");
+            assert!(text.contains("<32 bytes>"), "{text}");
+        }
+        assert!(!shows_the_secret(&format!(
+            "{:?}",
+            Maced::new(data.to_vec())
+        )));
 
         // The settings of a plugin may hold a password.
         let config = Config::new(r#"{"pin": "a5a5"}"#);
@@ -302,8 +349,8 @@ mod tests {
     }
 
     #[test]
-    fn this_package_is_contract_0_1() {
-        assert_eq!(CONTRACT.to_string(), "0.1");
+    fn this_package_is_contract_0_2() {
+        assert_eq!(CONTRACT.to_string(), "0.2");
         assert_eq!(PluginInfo::new("p", "v", "1").contract, [CONTRACT]);
         assert_eq!(Config::new("{}").core, CONTRACT);
     }

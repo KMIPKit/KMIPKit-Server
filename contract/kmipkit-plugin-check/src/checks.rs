@@ -1,22 +1,30 @@
-//! The eleven checks, and what they share.
+//! The thirteen checks, and what they share.
 
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::kmipkit::protocol::Enumerated;
 use kmipkit_plugin::kmipkit::protocol::attributes::{Attribute, CryptographicParameters};
 use kmipkit_plugin::kmipkit::spec::{
-    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, PaddingMethod,
-    ProtectionStorageMask, RevocationReasonCode, State, Tag,
+    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, HashingAlgorithm,
+    MaskGenerator, PaddingMethod, ProtectionStorageMask, RecommendedCurve, RevocationReasonCode,
+    State, Tag,
 };
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, Call, Capabilities, Config, Context, CreateKey,
     Created, Crypt, Cursor, DestroyKind, Destroyed, Direction, ErrorKind, Feature, Found, Health,
-    ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Listing, Material, ObjectId, Plugin, RequestId,
-    StateChange, Step, Storage,
+    ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Listing, Mac, Material, ObjectId, Plugin,
+    RequestId, Sign, StateChange, Step, Storage, StreamRef, ToSign, Verify, VerifyMac,
 };
+use openssl::ec::{EcGroup, EcKey};
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::{Id, PKey, Private, Public};
+use openssl::rsa::{Padding, Rsa};
+use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
 
 /// How long the checker gives a call.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -341,7 +349,7 @@ fn compromised() -> StateChange {
 type Check = fn(&mut Run<'_>) -> Checked;
 
 /// The checks, in order, each with what it checks.
-pub(crate) const CHECKS: [(&str, Check); 11] = [
+pub(crate) const CHECKS: [(&str, Check); 13] = [
     (
         "What is declared works, and what is not declared answers NotSupported",
         declared_works,
@@ -383,6 +391,11 @@ pub(crate) const CHECKS: [(&str, Check); 11] = [
         "The backend takes max_concurrent calls at the same time",
         concurrent_calls,
     ),
+    (
+        "A key pair signs, and its signatures verify and no others do",
+        signatures,
+    ),
+    ("A MAC is the right one, and no other verifies", macs),
 ];
 
 // --- 1 ------------------------------------------------------------------------
@@ -499,6 +512,30 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
             &mut wrong,
         );
     }
+    if !run.declares(Call::CreateKeyPair) {
+        let request = CreateKey::new(id.clone(), KeyKind::P256.spec(), usage(), false);
+        let answer = backend.create_key_pair(&ctx, &request);
+        created.extend(not_declared("create_key_pair", answer, &mut wrong));
+    }
+    let nothing = CryptographicParameters::new();
+    if !run.declares(Call::Sign) {
+        let request = Sign::new(&nothing, ToSign::Data(b"data"));
+        let answer = backend.sign(&ctx, &id, &key, &request);
+        not_declared("sign", answer, &mut wrong);
+    }
+    if !run.declares(Call::Verify) {
+        let request = Verify::new(b"key", &nothing, ToSign::Data(b"data"), b"signature");
+        not_declared("verify", backend.verify(&ctx, &request), &mut wrong);
+    }
+    if !run.declares(Call::Mac) {
+        let answer = backend.mac(&ctx, &id, &key, &Mac::new(&nothing, b"data"));
+        not_declared("mac", answer, &mut wrong);
+    }
+    if !run.declares(Call::VerifyMac) {
+        let request = VerifyMac::new(&nothing, b"data", b"mac");
+        let answer = backend.verify_mac(&ctx, &id, &key, &request);
+        not_declared("verify_mac", answer, &mut wrong);
+    }
     if !run.declares(Call::Random) {
         not_declared("random", backend.random(&ctx, 16), &mut wrong);
     }
@@ -554,7 +591,9 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
         }
         None => {
             if run.declares(Call::ImportKey) {
-                run.note("import_key is declared for private keys only, which the checker does not import");
+                run.note(
+                    "import_key is declared for private keys only, which another check imports",
+                );
             }
             None
         }
@@ -633,6 +672,16 @@ fn facts_agree(run: &mut Run<'_>) -> Checked {
         "the checker asked for a key that never leaves the backend, and its facts say it is \
          extractable"
     );
+    if run.keeps(Tag::CryptographicUsageMask) {
+        ensure!(
+            made.facts
+                .kept
+                .contains(&Attribute::CryptographicUsageMask(usage())),
+            "the backend keeps the usage mask, and the kept attributes of a new key do not show \
+             the one it was given: {:?}",
+            made.facts.kept
+        );
+    }
     let described = ok("describe_key", run.describe(&made))?;
     ensure!(
         described == made.facts,
@@ -1095,6 +1144,12 @@ fn listing(run: &mut Run<'_>) -> Checked {
             None => break,
             Some(next) => {
                 ensure!(
+                    next.0.len() <= Cursor::MAX_BYTES,
+                    "list_keys gave a cursor of {} bytes, and it may have {}",
+                    next.0.len(),
+                    Cursor::MAX_BYTES
+                );
+                ensure!(
                     after.as_ref() != Some(&next),
                     "list_keys gave the same cursor twice: the listing does not advance"
                 );
@@ -1162,6 +1217,660 @@ fn concurrent_calls(run: &mut Run<'_>) -> Checked {
             "one of {callers} calls at the same time did not answer what a call alone does: \
              {facts:?}"
         );
+    }
+    Ok(())
+}
+
+// --- 12 -----------------------------------------------------------------------
+
+/// The key pairs the checker knows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyKind {
+    Rsa,
+    P256,
+    Ed25519,
+}
+
+impl KeyKind {
+    const ALL: [KeyKind; 3] = [KeyKind::Rsa, KeyKind::P256, KeyKind::Ed25519];
+
+    fn name(self) -> &'static str {
+        match self {
+            KeyKind::Rsa => "RSA of 2048 bits",
+            KeyKind::P256 => "EC on P-256",
+            KeyKind::Ed25519 => "Ed25519",
+        }
+    }
+
+    fn spec(self) -> KeySpec {
+        let (algorithm, bits) = match self {
+            KeyKind::Rsa => (CryptographicAlgorithm::Rsa, 2048),
+            KeyKind::P256 => (CryptographicAlgorithm::Ec, 256),
+            KeyKind::Ed25519 => (CryptographicAlgorithm::Ed25519, 256),
+        };
+        let mut spec = KeySpec::new(KeyClass::Private, Some(algorithm.into()), bits);
+        spec.curve = (self == KeyKind::P256).then(|| RecommendedCurve::P256.into());
+        spec
+    }
+
+    /// A key of this kind that is not of the backend.
+    fn generate(self) -> Result<PKey<Private>, openssl::error::ErrorStack> {
+        match self {
+            KeyKind::Rsa => PKey::from_rsa(Rsa::generate(2048)?),
+            KeyKind::P256 => {
+                let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+                PKey::from_ec_key(EcKey::generate(&group)?)
+            }
+            KeyKind::Ed25519 => PKey::generate_ed25519(),
+        }
+    }
+
+    fn is(self, key: &PKey<Public>) -> bool {
+        match self {
+            KeyKind::Rsa => key.id() == Id::RSA && key.bits() == 2048,
+            KeyKind::P256 => key
+                .ec_key()
+                .is_ok_and(|key| key.group().curve_name() == Some(Nid::X9_62_PRIME256V1)),
+            KeyKind::Ed25519 => key.id() == Id::ED25519,
+        }
+    }
+
+    /// The ways to sign the checker tries, as the server settles them.
+    fn schemes(self) -> Vec<Scheme> {
+        let parameters = CryptographicParameters::new()
+            .cryptographic_algorithm(self.spec().algorithm.unwrap_or(aes()));
+        let sha256 = parameters
+            .clone()
+            .hashing_algorithm(HashingAlgorithm::Sha256);
+        match self {
+            KeyKind::Rsa => {
+                let mut pss = sha256.clone().padding_method(PaddingMethod::Pss);
+                pss.mask_generator = Some(MaskGenerator::Mgf1.into());
+                pss.mask_generator_hashing_algorithm = Some(HashingAlgorithm::Sha256.into());
+                pss.salt_length = Some(32);
+                vec![
+                    Scheme {
+                        name: "RSA PKCS#1 v1.5 and SHA-256",
+                        parameters: sha256.padding_method(PaddingMethod::Pkcs1V1_5),
+                        padding: Some(Padding::PKCS1),
+                    },
+                    Scheme {
+                        name: "RSA PSS and SHA-256",
+                        parameters: pss,
+                        padding: Some(Padding::PKCS1_PSS),
+                    },
+                ]
+            }
+            KeyKind::P256 => vec![Scheme {
+                name: "ECDSA on P-256 and SHA-256",
+                parameters: sha256,
+                padding: None,
+            }],
+            KeyKind::Ed25519 => vec![Scheme {
+                name: "Ed25519",
+                parameters,
+                padding: None,
+            }],
+        }
+    }
+}
+
+/// A way to sign, and how OpenSSL does the same.
+struct Scheme {
+    name: &'static str,
+    parameters: CryptographicParameters,
+    padding: Option<Padding>,
+}
+
+impl Scheme {
+    fn hashes(&self) -> bool {
+        self.parameters.hashing_algorithm.is_some()
+    }
+
+    /// Signs without the backend. `mask`: the hash of the mask of PSS.
+    fn sign(
+        &self,
+        key: &PKey<Private>,
+        data: &[u8],
+        mask: MessageDigest,
+    ) -> Result<Vec<u8>, openssl::error::ErrorStack> {
+        let mut signer = match self.hashes() {
+            true => Signer::new(MessageDigest::sha256(), key)?,
+            false => Signer::new_without_digest(key)?,
+        };
+        if let Some(padding) = self.padding {
+            signer.set_rsa_padding(padding)?;
+            if padding == Padding::PKCS1_PSS {
+                signer.set_rsa_pss_saltlen(RsaPssSaltlen::custom(32))?;
+                signer.set_rsa_mgf1_md(mask)?;
+            }
+        }
+        signer.sign_oneshot_to_vec(data)
+    }
+
+    /// Verifies without the backend.
+    fn verifies(&self, key: &PKey<Public>, data: &[u8], signature: &[u8]) -> bool {
+        let verified = || {
+            let mut verifier = match self.hashes() {
+                true => Verifier::new(MessageDigest::sha256(), key)?,
+                false => Verifier::new_without_digest(key)?,
+            };
+            if let Some(padding) = self.padding {
+                verifier.set_rsa_padding(padding)?;
+                if padding == Padding::PKCS1_PSS {
+                    verifier.set_rsa_pss_saltlen(RsaPssSaltlen::custom(32))?;
+                    verifier.set_rsa_mgf1_md(MessageDigest::sha256())?;
+                }
+            }
+            verifier.verify_oneshot(signature, data)
+        };
+        verified().unwrap_or(false)
+    }
+}
+
+/// The text of an error of OpenSSL in the checker itself.
+fn own<T>(result: Result<T, openssl::error::ErrorStack>) -> Result<T, Stop> {
+    result.or_else(|error| fail(format!("the checker could not do it with OpenSSL: {error}")))
+}
+
+/// The answer to a piece that is not the last. `None`: the backend does not
+/// take long data.
+fn begun<T>(
+    call: &str,
+    answer: Result<T, BackendError>,
+    stream: impl Fn(T) -> Option<StreamRef>,
+) -> Result<Option<StreamRef>, Stop> {
+    match answer {
+        Err(error)
+            if matches!(
+                error.kind,
+                ErrorKind::NotSupported | ErrorKind::UnsupportedParameters
+            ) =>
+        {
+            Ok(None)
+        }
+        other => match stream(ok(call, other)?) {
+            Some(stream) if stream.0.len() <= StreamRef::MAX_BYTES => Ok(Some(stream)),
+            Some(stream) => fail(format!(
+                "{call} gave a stream reference of {} bytes, and it may have {}",
+                stream.0.len(),
+                StreamRef::MAX_BYTES
+            )),
+            None => fail(format!("{call} gave no stream reference to go on with")),
+        },
+    }
+}
+
+impl Run<'_> {
+    /// Whether the backend declares a call for keys like this one, or for
+    /// any.
+    fn declares_for(&self, call: Call, spec: &KeySpec) -> bool {
+        self.capabilities.supports.iter().any(|support| {
+            support.call == call
+                && support.class.is_none_or(|class| class == spec.class)
+                && (support.algorithm.is_none() || support.algorithm == spec.algorithm)
+                && (support.lengths.is_empty() || support.lengths.contains(&spec.length_bits))
+        })
+    }
+
+    /// Takes note of a new key, and activates it as the server does before
+    /// it uses one.
+    fn made_to_use(&mut self, id: &ObjectId, created: &Created) -> Checked {
+        self.made.push((id.clone(), created.key.clone()));
+        if self.keeps(Tag::State) {
+            let activate =
+                self.backend
+                    .set_state(&self.ctx(), id, &created.key, &StateChange::Activate);
+            ok("set_state, activating the key to use it,", activate)?;
+        }
+        Ok(())
+    }
+}
+
+fn signatures(run: &mut Run<'_>) -> Checked {
+    let mut tried = 0;
+    for kind in KeyKind::ALL {
+        let spec = kind.spec();
+        // A pair the backend makes, and one that is brought to it.
+        if run.declares_for(Call::CreateKeyPair, &spec) {
+            let id = run.id();
+            let request = CreateKey::new(
+                id.clone(),
+                spec.clone(),
+                CryptographicUsageMask::SIGN,
+                false,
+            );
+            let created = run.backend.create_key_pair(&run.ctx(), &request);
+            let created = ok(&format!("create_key_pair, {},", kind.name()), created)?;
+            run.made.push((id.clone(), created.key.clone()));
+            let public = public_half(kind, "create_key_pair", &created)?;
+            ensure!(
+                !created.facts.extractable,
+                "the checker asked for a private key that never leaves the backend, and its \
+                 facts say it is extractable"
+            );
+            let described = run.backend.describe_key(&run.ctx(), &id, &created.key);
+            ensure!(
+                ok("describe_key", described)? == created.facts,
+                "describe_key does not give the facts create_key_pair gave"
+            );
+            if run.declares(Call::FindKey) {
+                let found = ok("find_key", run.backend.find_key(&run.ctx(), &id))?;
+                ensure!(
+                    found.len() == 1 && found[0].key == created.key,
+                    "find_key finds {} keys by the identifier of a pair: a pair is one key, the \
+                     private one",
+                    found.len()
+                );
+            }
+            run.made.pop();
+            run.made_to_use(&id, &created)?;
+            sign_with(run, kind, &id, &created.key, &public)?;
+            tried += 1;
+        }
+        if run.declares_for(Call::ImportKey, &spec) {
+            let key = own(kind.generate())?;
+            let pkcs8 = own(key.private_key_to_pkcs8())?;
+            let id = run.id();
+            let material = Material::clear(KeyClass::Private, pkcs8.clone());
+            let usage = CryptographicUsageMask::SIGN;
+            let request = ImportKey::new(id.clone(), spec.clone(), usage, true, material);
+            let created = run.backend.import_key(&run.ctx(), &request);
+            // A backend that says "any class" may not have this one.
+            let answer = match created {
+                Err(error) if error.kind == ErrorKind::UnsupportedParameters => None,
+                other => Some(ok(&format!("import_key, {},", kind.name()), other)?),
+            };
+            if let Some(created) = answer {
+                run.made_to_use(&id, &created)?;
+                let public = public_half(kind, "import_key", &created)?;
+                ensure!(
+                    public.public_eq(&key),
+                    "the public key in the facts of an imported private key is not its own"
+                );
+                if run.declares(Call::ExportKey) {
+                    let material = run.backend.export_key(&run.ctx(), &id, &created.key);
+                    let material = ok("export_key of a private key", material)?;
+                    ensure!(
+                        material.class == KeyClass::Private && *material.bytes == pkcs8,
+                        "export_key did not give back the PKCS#8 import_key was given"
+                    );
+                }
+                sign_with(run, kind, &id, &created.key, &public)?;
+                tried += 1;
+            }
+        }
+        if run.declares_for(Call::Verify, &spec) {
+            verify_with(run, kind)?;
+            tried += 1;
+        }
+    }
+    if tried == 0 {
+        return skip(
+            "no private key is made or imported, and no signature verified, of the kinds the \
+             checker knows: RSA of 2048 bits, EC on P-256 and Ed25519",
+        );
+    }
+    Ok(())
+}
+
+/// The public key in the facts of a private one, which must be there.
+fn public_half(kind: KeyKind, call: &str, created: &Created) -> Result<PKey<Public>, Stop> {
+    let Some(public) = &created.facts.public_key else {
+        return fail(format!("the facts {call} gave have no public key"));
+    };
+    match PKey::public_key_from_der(public) {
+        Ok(key) if kind.is(&key) && created.facts.spec == kind.spec() => Ok(key),
+        _ => fail(format!(
+            "{call} was asked for {}, and gave another key, or a public key that is not a DER \
+             SubjectPublicKeyInfo: {:?}",
+            kind.name(),
+            created.facts.spec
+        )),
+    }
+}
+
+/// Signs in every way the backend has, and looks at each signature without
+/// it.
+fn sign_with(
+    run: &mut Run<'_>,
+    kind: KeyKind,
+    id: &ObjectId,
+    key: &KeyRef,
+    public: &PKey<Public>,
+) -> Checked {
+    if !run.declares_for(Call::Sign, &kind.spec()) {
+        return Ok(());
+    }
+    let data = pattern(100);
+    let mut worked = 0;
+    let mut notes = Vec::new();
+    for scheme in kind.schemes() {
+        let name = scheme.name;
+        let sign = |step: Step, input: ToSign<'_>| {
+            let mut request = Sign::new(&scheme.parameters, input);
+            request.step = step;
+            run.backend.sign(&run.ctx(), id, key, &request)
+        };
+        let whole = match sign(Step::Whole, ToSign::Data(&data)) {
+            Err(error) if error.kind == ErrorKind::UnsupportedParameters => {
+                notes.push(format!("the backend does not sign with {name}"));
+                continue;
+            }
+            other => ok(&format!("sign, with {name},"), other)?,
+        };
+        worked += 1;
+        let right = |what: &str, signature: Option<Vec<u8>>| {
+            let Some(signature) = signature else {
+                return fail(format!("sign, with {name}, gave no signature of {what}"));
+            };
+            ensure!(
+                scheme.verifies(public, &data, &signature),
+                "the signature of {what}, with {name}, does not verify with the public key of the \
+                 pair"
+            );
+            Ok(())
+        };
+        right("whole data", whole.signature)?;
+
+        if scheme.hashes() {
+            let digest = own(openssl::hash::hash(MessageDigest::sha256(), &data))?;
+            let signed = ok(
+                &format!("sign, a digest, with {name},"),
+                sign(Step::Whole, ToSign::Digest(&digest)),
+            )?;
+            right("a digest", signed.signature)?;
+            refused(
+                &format!("sign, with {name}, a digest of 20 bytes that is said to be SHA-256,"),
+                sign(Step::Whole, ToSign::Digest(&digest[..20])),
+                &[ErrorKind::BadParameters],
+            )?;
+        }
+
+        let first = format!("sign, the first piece of long data with {name},");
+        let begin = sign(Step::Begin, ToSign::Data(&data[..10]));
+        let Some(stream) = begun(&first, begin, |signed| signed.stream)? else {
+            notes.push(format!(
+                "the backend does not sign long data in pieces with {name}"
+            ));
+            continue;
+        };
+        let middle = format!("sign, a middle piece of long data with {name},");
+        let next = sign(Step::Continue(stream), ToSign::Data(&data[10..90]));
+        let Some(stream) = begun(&middle, next, |signed| signed.stream)? else {
+            return fail(format!("{middle} was refused after the first"));
+        };
+        let last = sign(Step::Finish(stream), ToSign::Data(&data[90..]));
+        let last = ok(
+            &format!("sign, the last piece of long data with {name},"),
+            last,
+        )?;
+        right("data in pieces", last.signature)?;
+    }
+    run.notes.extend(notes);
+    ensure!(
+        worked > 0,
+        "sign is declared for {}, and the backend signs in none of the ways the checker knows",
+        kind.name()
+    );
+    Ok(())
+}
+
+/// Gives the backend signatures it did not make: right ones, and wrong
+/// ones.
+fn verify_with(run: &mut Run<'_>, kind: KeyKind) -> Checked {
+    let (key, other) = (own(kind.generate())?, own(kind.generate())?);
+    let (public, other) = (
+        own(key.public_key_to_der())?,
+        own(other.public_key_to_der())?,
+    );
+    let data = pattern(100);
+    let mut worked = 0;
+    let mut notes = Vec::new();
+    for scheme in kind.schemes() {
+        let name = scheme.name;
+        let signature = own(scheme.sign(&key, &data, MessageDigest::sha256()))?;
+        let verify = |parameters: &CryptographicParameters,
+                      step: Step,
+                      public: &[u8],
+                      input: ToSign<'_>,
+                      signature: Option<&[u8]>| {
+            let mut request = Verify::new(public, parameters, input, &[]);
+            request.step = step;
+            request.signature = signature;
+            run.backend.verify(&run.ctx(), &request)
+        };
+        let whole = |public: &[u8], data: &[u8], signature: &[u8]| {
+            let input = ToSign::Data(data);
+            verify(
+                &scheme.parameters,
+                Step::Whole,
+                public,
+                input,
+                Some(signature),
+            )
+        };
+        match whole(&public, &data, &signature) {
+            Err(error) if error.kind == ErrorKind::UnsupportedParameters => {
+                notes.push(format!("the backend does not verify {name}"));
+                continue;
+            }
+            answer => ensure!(
+                ok(&format!("verify, with {name},"), answer)?.valid == Some(true),
+                "verify, with {name}, does not say that a right signature is valid"
+            ),
+        }
+        worked += 1;
+
+        let mut changed = signature.clone();
+        *changed.last_mut().unwrap_or(&mut 0) ^= 1;
+        let mut other_data = data.clone();
+        other_data[0] ^= 1;
+        let half = &signature[..signature.len() / 2];
+        for (what, answer) in [
+            (
+                "a signature with a bit changed",
+                whole(&public, &data, &changed),
+            ),
+            (
+                "the signature of other data",
+                whole(&public, &other_data, &signature),
+            ),
+            (
+                "the signature of another key",
+                whole(&other, &data, &signature),
+            ),
+            ("half a signature", whole(&public, &data, half)),
+            ("an empty signature", whole(&public, &data, &[])),
+        ] {
+            let answer = ok(
+                &format!("verify, {what}, with {name}: a wrong signature is not an error; it"),
+                answer,
+            )?;
+            ensure!(
+                answer.valid == Some(false),
+                "verify, with {name}, does not say that {what} is not valid"
+            );
+        }
+
+        if scheme.hashes() {
+            let digest = own(openssl::hash::hash(MessageDigest::sha256(), &data))?;
+            let input = ToSign::Digest(&digest);
+            let step = Step::Whole;
+            let answer = verify(&scheme.parameters, step, &public, input, Some(&signature));
+            ensure!(
+                ok(&format!("verify, a digest, with {name},"), answer)?.valid == Some(true),
+                "verify, with {name}, does not say that the signature of a digest is valid"
+            );
+        }
+        // What the client did not say is what the signature has.
+        if scheme.padding == Some(Padding::PKCS1_PSS) {
+            let mut unsaid = scheme.parameters.clone();
+            unsaid.salt_length = None;
+            unsaid.mask_generator_hashing_algorithm = None;
+            let sha1 = own(scheme.sign(&key, &data, MessageDigest::sha1()))?;
+            for (mask, signature) in [("SHA-256", &signature), ("SHA-1", &sha1)] {
+                let input = ToSign::Data(&data);
+                let answer = verify(&unsaid, Step::Whole, &public, input, Some(signature));
+                ensure!(
+                    ok(&format!("verify, with {name},"), answer)?.valid == Some(true),
+                    "verify, with {name} and neither the salt nor the hash of the mask said, does \
+                     not take a signature with the mask of {mask}"
+                );
+            }
+        }
+
+        let first = format!("verify, the first piece of long data with {name},");
+        let input = ToSign::Data(&data[..60]);
+        let begin = verify(&scheme.parameters, Step::Begin, &public, input, None);
+        match begun(&first, begin, |verified| verified.stream)? {
+            None => notes.push(format!(
+                "the backend does not verify long data in pieces with {name}"
+            )),
+            Some(stream) => {
+                let step = Step::Finish(stream);
+                let input = ToSign::Data(&data[60..]);
+                let last = verify(&scheme.parameters, step, &public, input, Some(&signature));
+                ensure!(
+                    ok(&format!("verify, the last piece with {name},"), last)?.valid == Some(true),
+                    "verify, with {name}, does not say that the signature of data in pieces is \
+                     valid"
+                );
+            }
+        }
+    }
+    run.notes.extend(notes);
+    ensure!(
+        worked > 0,
+        "verify is declared for {}, and the backend verifies in none of the ways the checker knows",
+        kind.name()
+    );
+    Ok(())
+}
+
+// --- 13 -----------------------------------------------------------------------
+
+fn macs(run: &mut Run<'_>) -> Checked {
+    let (makes, verifies) = (run.declares(Call::Mac), run.declares(Call::VerifyMac));
+    if !makes && !verifies {
+        return skip("neither mac nor verify_mac is declared");
+    }
+    let secret = pattern(32);
+    let usage = CryptographicUsageMask::MAC_GENERATE | CryptographicUsageMask::MAC_VERIFY;
+    // A key brought to the backend: only then does the checker know what its
+    // MAC must be. A KMIP client makes an HMAC with a key that says so, and
+    // with one that says it is of AES.
+    let hmac: Enumerated<CryptographicAlgorithm> = CryptographicAlgorithm::HmacSha256.into();
+    let mut key = None;
+    for algorithm in [hmac, aes()] {
+        let id = run.id();
+        let spec = KeySpec::new(KeyClass::Symmetric, Some(algorithm), 256);
+        if !run.declares_for(Call::ImportKey, &spec) {
+            continue;
+        }
+        let material = Material::clear(KeyClass::Symmetric, secret.clone());
+        let request = ImportKey::new(id.clone(), spec, usage, false, material);
+        match run.backend.import_key(&run.ctx(), &request) {
+            Err(error) if error.kind == ErrorKind::UnsupportedParameters => continue,
+            other => {
+                let created = ok("import_key, a key to make a MAC with,", other)?;
+                run.made_to_use(&id, &created)?;
+                key = Some((id, created.key));
+                break;
+            }
+        }
+    }
+    let Some((id, key)) = key else {
+        return skip(
+            "the backend imports no key of 32 bytes, of HMAC-SHA256 nor of AES: the checker cannot \
+             tell what its MAC must be",
+        );
+    };
+    let parameters = CryptographicParameters::new().cryptographic_algorithm(hmac);
+    let data = pattern(100);
+    let expected = own(PKey::hmac(&secret)
+        .and_then(|key| Signer::new(MessageDigest::sha256(), &key)?.sign_oneshot_to_vec(&data)))?;
+
+    if makes {
+        let mac = |step: Step, data: &[u8]| {
+            let mut request = Mac::new(&parameters, data);
+            request.step = step;
+            run.backend.mac(&run.ctx(), &id, &key, &request)
+        };
+        let whole = match mac(Step::Whole, &data) {
+            Err(error) if error.kind == ErrorKind::UnsupportedParameters => {
+                return skip(
+                    "the backend does not make the one MAC the checker knows, HMAC-SHA256",
+                );
+            }
+            other => ok("mac", other)?,
+        };
+        let is_right = |mac: Option<_>| mac.is_some_and(|mac: Secret<Vec<u8>>| *mac == expected);
+        ensure!(
+            is_right(whole.mac),
+            "the HMAC-SHA256 of the backend is not the one OpenSSL makes with the same key"
+        );
+        let begin = mac(Step::Begin, &data[..60]);
+        match begun("mac, the first piece of long data,", begin, |maced| {
+            maced.stream
+        })? {
+            None => run
+                .notes
+                .push("the backend does not make the MAC of long data in pieces".to_owned()),
+            Some(stream) => {
+                let last = mac(Step::Finish(stream), &data[60..]);
+                ensure!(
+                    is_right(ok("mac, the last piece of long data,", last)?.mac),
+                    "the MAC of data in pieces is not that of the same data whole"
+                );
+            }
+        }
+    }
+    if verifies {
+        let verify = |step: Step, data: &[u8], mac: Option<&[u8]>| {
+            let mut request = VerifyMac::new(&parameters, data, &[]);
+            request.step = step;
+            request.mac = mac;
+            run.backend.verify_mac(&run.ctx(), &id, &key, &request)
+        };
+        let right = ok("verify_mac", verify(Step::Whole, &data, Some(&expected)))?;
+        ensure!(
+            right.valid == Some(true),
+            "verify_mac does not say that a right MAC is valid"
+        );
+        let mut changed = expected.clone();
+        changed[31] ^= 1;
+        for (what, mac) in [
+            ("a MAC with a bit changed", &changed[..]),
+            ("half a MAC", &expected[..16]),
+            ("an empty MAC", &[]),
+        ] {
+            let answer = ok(
+                &format!("verify_mac, {what}: a wrong MAC is not an error; it"),
+                verify(Step::Whole, &data, Some(mac)),
+            )?;
+            ensure!(
+                answer.valid == Some(false),
+                "verify_mac does not say that {what} is not valid"
+            );
+        }
+        let begin = verify(Step::Begin, &data[..60], None);
+        match begun(
+            "verify_mac, the first piece of long data,",
+            begin,
+            |verified| verified.stream,
+        )? {
+            None => run
+                .notes
+                .push("the backend does not verify the MAC of long data in pieces".to_owned()),
+            Some(stream) => {
+                let last = verify(Step::Finish(stream), &data[60..], Some(&expected));
+                ensure!(
+                    ok("verify_mac, the last piece of long data,", last)?.valid == Some(true),
+                    "verify_mac does not say that the MAC of data in pieces is valid"
+                );
+            }
+        }
     }
     Ok(())
 }

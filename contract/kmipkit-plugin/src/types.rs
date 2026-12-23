@@ -20,8 +20,10 @@ use kmipkit::spec::{
 ///
 /// While the major number is 0, a new version may break a plugin written
 /// for the one before. Each change takes a written decision of the
-/// project.
-pub const CONTRACT: ContractVersion = ContractVersion { major: 0, minor: 1 };
+/// project. 0.2 only adds to 0.1: a plugin in a process of its own that
+/// speaks 0.1 works with a server that speaks 0.2, and is asked nothing of
+/// what 0.2 adds.
+pub const CONTRACT: ContractVersion = ContractVersion { major: 0, minor: 2 };
 
 /// A version of the contract.
 ///
@@ -200,7 +202,8 @@ impl KeyRef {
 pub enum KeyClass {
     /// A symmetric key. Material: the bytes of the key.
     Symmetric,
-    /// A private key. Material: PKCS#8, in DER.
+    /// A private key. Material: PKCS#8, in DER: a *PrivateKeyInfo* of
+    /// version 0, with no attributes, which is what OpenSSL writes.
     Private,
     /// A KMIP *Secret Data* object, such as a password. Material: its bytes.
     SecretData,
@@ -216,9 +219,13 @@ pub struct KeySpec {
     pub class: KeyClass,
     /// The algorithm. `None` for secret data and opaque objects.
     pub algorithm: Option<Enumerated<CryptographicAlgorithm>>,
-    /// The size, in bits.
+    /// The size, in bits: the KMIP *Cryptographic Length*. Of a private
+    /// key, that of the modulus of RSA, of the prime `p` of DSA, and of the
+    /// order of the curve: 256 for P-256, 521 for P-521, 256 for Ed25519.
     pub length_bits: u32,
-    /// The curve, for a key on an elliptic curve.
+    /// The curve, for a key on an elliptic curve. The algorithm of such a
+    /// key is `EC`, whatever it is used for, or `Ed25519`, which has one
+    /// curve and leaves this empty.
     pub curve: Option<Enumerated<RecommendedCurve>>,
 }
 
@@ -242,8 +249,9 @@ impl KeySpec {
 ///
 /// A plugin does not know the many key formats of KMIP: the server
 /// converts. Symmetric keys, secret data and opaque objects are their bytes
-/// and nothing else; a private key is PKCS#8 in DER. A public key is not
-/// material: it travels in [`KeyFacts::public_key`].
+/// and nothing else; a private key is PKCS#8 in DER
+/// ([`KeyClass::Private`]). A public key is not material: it travels in
+/// [`KeyFacts::public_key`] and in [`Verify::public_key`].
 ///
 /// The bytes are erased from memory when the value is dropped, and `Debug`
 /// does not show them.
@@ -278,18 +286,20 @@ pub enum MaterialForm {
     Clear,
 }
 
-/// The request of [`create_key`](crate::Backend::create_key).
+/// The request of [`create_key`](crate::Backend::create_key) and of
+/// [`create_key_pair`](crate::Backend::create_key_pair).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CreateKey {
     /// The identifier of the new object. A backend with labels writes it as
     /// the label of the key.
     pub id: ObjectId,
-    /// What to create.
+    /// What to create. Of a pair, what the private key is.
     pub spec: KeySpec,
-    /// What the key may be used for.
+    /// What the key may be used for. Of a pair, the private key.
     pub usage: CryptographicUsageMask,
-    /// `false`: the backend must never give the material of this key.
+    /// `false`: the backend must never give the material of this key. The
+    /// public key of a pair is always given.
     pub extractable: bool,
 }
 
@@ -373,8 +383,10 @@ pub struct KeyFacts {
     /// Whether the backend would give its material.
     pub extractable: bool,
     /// The public key, as a DER *SubjectPublicKeyInfo*, if the key is
-    /// private. The server answers a *Get* of the public key from its
-    /// catalogue, even when the private key never leaves the backend.
+    /// private: always there after
+    /// [`create_key_pair`](crate::Backend::create_key_pair). The server
+    /// answers a *Get* of the public key from its catalogue, even when the
+    /// private key never leaves the backend.
     pub public_key: Option<Vec<u8>>,
     /// Digests of the material, if the backend can give them. A backend that
     /// cannot leaves this empty, and the object has no *Digest* attribute.
@@ -446,7 +458,9 @@ pub enum StateChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AttributeChange {
-    /// Attributes to set, each with its new value.
+    /// Attributes to set, each with its new value. Together they are all
+    /// the values of each tag that is here: a value the key had, of a tag
+    /// that is here, and that is not, goes.
     pub set: Vec<Attribute>,
     /// Attributes to delete.
     pub delete: Vec<Tag>,
@@ -464,7 +478,8 @@ impl AttributeChange {
 /// The request of [`crypt`](crate::Backend::crypt): data to encrypt or
 /// decrypt.
 ///
-/// `Debug` shows the length of the data, never the data.
+/// `Debug` shows the length of the data, the IV and the tag, never the
+/// bytes.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Crypt<'a> {
@@ -514,11 +529,20 @@ impl fmt::Debug for Crypt<'_> {
             .field("direction", &self.direction)
             .field("step", &self.step)
             .field("parameters", &self.parameters)
-            .field("data", &format_args!("<{} bytes>", self.data.len()))
-            .field("iv", &self.iv)
-            .field("aad", &self.aad.map(|aad| aad.len()))
-            .field("tag", &self.tag)
+            .field("data", &Length(self.data))
+            .field("iv", &self.iv.map(Length))
+            .field("aad", &self.aad.map(Length))
+            .field("tag", &self.tag.map(Length))
             .finish()
+    }
+}
+
+/// `Debug` for bytes of a request: how many there are, never which.
+struct Length<'a>(&'a [u8]);
+
+impl fmt::Debug for Length<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
     }
 }
 
@@ -531,7 +555,8 @@ pub enum Direction {
     Decrypt,
 }
 
-/// Which piece of the data a [`Crypt`] carries. Long data comes in pieces:
+/// Which piece of the data a request carries: a [`Crypt`], a [`Sign`], a
+/// [`Verify`], a [`Mac`] or a [`VerifyMac`]. Long data comes in pieces:
 /// `Begin`, any number of `Continue`, `Finish`. The state between pieces
 /// lives in the plugin, which lets it expire by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,15 +574,25 @@ pub enum Step {
 
 /// The bytes a backend gives to recognise long data it is in the middle of.
 /// Only the plugin understands them. `Debug` shows its length only.
+///
+/// It is good at most until the backend is closed, and for the call that
+/// gave it. One the backend does not know, or knows no more, is
+/// [`BadParameters`](crate::ErrorKind::BadParameters). It has at most
+/// [`StreamRef::MAX_BYTES`] bytes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct StreamRef(pub Vec<u8>);
 opaque_debug!(StreamRef);
 
+impl StreamRef {
+    /// The largest one: 4 KiB.
+    pub const MAX_BYTES: usize = 4 * 1024;
+}
+
 /// The answer of [`crypt`](crate::Backend::crypt).
 ///
 /// The data is erased from memory when the value is dropped, and `Debug`
-/// does not show it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// shows neither it nor the IV nor the tag.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Crypted {
     /// The ciphertext, or the plaintext.
@@ -584,13 +619,338 @@ impl Crypted {
     }
 }
 
+impl fmt::Debug for Crypted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Crypted")
+            .field("data", &Length(&self.data))
+            .field("iv", &self.iv.as_deref().map(Length))
+            .field("tag", &self.tag.as_deref().map(Length))
+            .field("stream", &self.stream)
+            .finish()
+    }
+}
+
+/// What is signed, or what a signature is of. `Debug` shows its length.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToSign<'a> {
+    /// The data. The backend hashes it, with the *Hashing Algorithm* of the
+    /// parameters.
+    Data(&'a [u8]),
+    /// The digest of the data, already made with the *Hashing Algorithm* of
+    /// the parameters. The backend does not hash it again. It comes whole,
+    /// with [`Step::Whole`].
+    Digest(&'a [u8]),
+}
+
+impl<'a> ToSign<'a> {
+    /// The bytes, whichever they are.
+    pub fn bytes(self) -> &'a [u8] {
+        match self {
+            ToSign::Data(bytes) | ToSign::Digest(bytes) => bytes,
+        }
+    }
+}
+
+impl fmt::Debug for ToSign<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            ToSign::Data(_) => "Data",
+            ToSign::Digest(_) => "Digest",
+        };
+        f.debug_tuple(name).field(&Length(self.bytes())).finish()
+    }
+}
+
+/// The request of [`sign`](crate::Backend::sign).
+///
+/// # The parameters of a signature
+///
+/// KMIP lets a client name a signature in several ways, and leave out what
+/// it does not care for. The server has settled it. In a [`Sign`] and in a
+/// [`Verify`]:
+///
+/// - *Cryptographic Algorithm* is there: `RSA`, `EC` or `Ed25519`, as in
+///   the [`KeySpec`] of the key.
+/// - *Digital Signature Algorithm* is not: it is written as the others.
+/// - *Hashing Algorithm* is there, but with `Ed25519`, which has its own.
+/// - With `RSA`, *Padding Method* is there: `PKCS1 v1.5` or `PSS`. With
+///   `PSS`, *Mask Generator* is `MGF1`; and *Mask Generator Hashing
+///   Algorithm* and *Salt Length* are always there in a [`Sign`]. In a
+///   [`Verify`] one that is missing was not said by the client: the backend
+///   takes what the signature has, and as the hash of the mask either the
+///   *Hashing Algorithm* or SHA-1, the default of KMIP.
+///
+/// Anything else in them is of no use to a signature, and the backend
+/// ignores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Sign<'a> {
+    /// The whole data, or one piece of long data.
+    pub step: Step,
+    /// How to sign.
+    pub parameters: &'a CryptographicParameters,
+    /// What to sign.
+    pub input: ToSign<'a>,
+}
+
+impl<'a> Sign<'a> {
+    /// The whole data, or its digest, in one call.
+    pub fn new(parameters: &'a CryptographicParameters, input: ToSign<'a>) -> Sign<'a> {
+        Sign {
+            step: Step::Whole,
+            parameters,
+            input,
+        }
+    }
+}
+
+/// The answer of [`sign`](crate::Backend::sign): the signature, or how to
+/// go on.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Signed {
+    /// The signature, after [`Step::Whole`] and [`Step::Finish`]. Of RSA,
+    /// as many bytes as the modulus; on a curve, the DER *Ecdsa-Sig-Value*
+    /// (a sequence of `r` and `s`), never `r` and `s` alone; of Ed25519, 64
+    /// bytes.
+    pub signature: Option<Vec<u8>>,
+    /// The reference to give with the next piece, after [`Step::Begin`] and
+    /// [`Step::Continue`].
+    pub stream: Option<StreamRef>,
+}
+
+impl Signed {
+    /// The signature.
+    pub fn new(signature: Vec<u8>) -> Signed {
+        Signed {
+            signature: Some(signature),
+            stream: None,
+        }
+    }
+
+    /// The answer to a piece that is not the last.
+    pub fn more(stream: StreamRef) -> Signed {
+        Signed {
+            signature: None,
+            stream: Some(stream),
+        }
+    }
+}
+
+impl fmt::Debug for Signed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Signed")
+            .field("signature", &self.signature.as_deref().map(Length))
+            .field("stream", &self.stream)
+            .finish()
+    }
+}
+
+/// The request of [`verify`](crate::Backend::verify): is this the signature
+/// of this data?
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Verify<'a> {
+    /// The whole data, or one piece of long data.
+    pub step: Step,
+    /// The public key, as a DER *SubjectPublicKeyInfo*. It comes with every
+    /// piece. It says its algorithm, its size and its curve.
+    pub public_key: &'a [u8],
+    /// How it was signed. See [`Sign`].
+    pub parameters: &'a CryptographicParameters,
+    /// What was signed.
+    pub input: ToSign<'a>,
+    /// The signature, in the form of [`Signed::signature`]. It comes with
+    /// [`Step::Whole`] and [`Step::Finish`], and with no other.
+    pub signature: Option<&'a [u8]>,
+}
+
+impl<'a> Verify<'a> {
+    /// The whole data, or its digest, in one call.
+    pub fn new(
+        public_key: &'a [u8],
+        parameters: &'a CryptographicParameters,
+        input: ToSign<'a>,
+        signature: &'a [u8],
+    ) -> Verify<'a> {
+        Verify {
+            step: Step::Whole,
+            public_key,
+            parameters,
+            input,
+            signature: Some(signature),
+        }
+    }
+}
+
+impl fmt::Debug for Verify<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Verify")
+            .field("step", &self.step)
+            .field("public_key", &Length(self.public_key))
+            .field("parameters", &self.parameters)
+            .field("input", &self.input)
+            .field("signature", &self.signature.map(Length))
+            .finish()
+    }
+}
+
+/// The answer of [`verify`](crate::Backend::verify) and of
+/// [`verify_mac`](crate::Backend::verify_mac).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Verified {
+    /// Whether it is right, after [`Step::Whole`] and [`Step::Finish`].
+    /// `false` is an answer, not an error: a signature that is of other
+    /// data, of another length, or no signature at all.
+    pub valid: Option<bool>,
+    /// The reference to give with the next piece, after [`Step::Begin`] and
+    /// [`Step::Continue`].
+    pub stream: Option<StreamRef>,
+}
+
+impl Verified {
+    /// Whether it is right.
+    pub fn new(valid: bool) -> Verified {
+        Verified {
+            valid: Some(valid),
+            stream: None,
+        }
+    }
+
+    /// The answer to a piece that is not the last.
+    pub fn more(stream: StreamRef) -> Verified {
+        Verified {
+            valid: None,
+            stream: Some(stream),
+        }
+    }
+}
+
+/// The request of [`mac`](crate::Backend::mac).
+///
+/// The *Cryptographic Algorithm* of the parameters is always there, and
+/// names the MAC: `HMAC-SHA256`, for one. The algorithm of the key may be
+/// another: KMIP makes an HMAC with a key that says it is of AES. The
+/// server has settled it, as for a [`Sign`].
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Mac<'a> {
+    /// The whole data, or one piece of long data.
+    pub step: Step,
+    /// Which MAC.
+    pub parameters: &'a CryptographicParameters,
+    /// The data.
+    pub data: &'a [u8],
+}
+
+impl<'a> Mac<'a> {
+    /// The whole data in one call.
+    pub fn new(parameters: &'a CryptographicParameters, data: &'a [u8]) -> Mac<'a> {
+        Mac {
+            step: Step::Whole,
+            parameters,
+            data,
+        }
+    }
+}
+
+impl fmt::Debug for Mac<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mac")
+            .field("step", &self.step)
+            .field("parameters", &self.parameters)
+            .field("data", &Length(self.data))
+            .finish()
+    }
+}
+
+/// The answer of [`mac`](crate::Backend::mac): the MAC, or how to go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Maced {
+    /// The whole MAC, never cut short, after [`Step::Whole`] and
+    /// [`Step::Finish`].
+    pub mac: Option<Secret<Vec<u8>>>,
+    /// The reference to give with the next piece, after [`Step::Begin`] and
+    /// [`Step::Continue`].
+    pub stream: Option<StreamRef>,
+}
+
+impl Maced {
+    /// The MAC.
+    pub fn new(mac: impl Into<Secret<Vec<u8>>>) -> Maced {
+        Maced {
+            mac: Some(mac.into()),
+            stream: None,
+        }
+    }
+
+    /// The answer to a piece that is not the last.
+    pub fn more(stream: StreamRef) -> Maced {
+        Maced {
+            mac: None,
+            stream: Some(stream),
+        }
+    }
+}
+
+/// The request of [`verify_mac`](crate::Backend::verify_mac): is this the
+/// MAC of this data?
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifyMac<'a> {
+    /// The whole data, or one piece of long data.
+    pub step: Step,
+    /// Which MAC. See [`Mac`].
+    pub parameters: &'a CryptographicParameters,
+    /// The data.
+    pub data: &'a [u8],
+    /// The MAC to look at. It comes with [`Step::Whole`] and
+    /// [`Step::Finish`], and with no other.
+    pub mac: Option<&'a [u8]>,
+}
+
+impl<'a> VerifyMac<'a> {
+    /// The whole data in one call.
+    pub fn new(
+        parameters: &'a CryptographicParameters,
+        data: &'a [u8],
+        mac: &'a [u8],
+    ) -> VerifyMac<'a> {
+        VerifyMac {
+            step: Step::Whole,
+            parameters,
+            data,
+            mac: Some(mac),
+        }
+    }
+}
+
+impl fmt::Debug for VerifyMac<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyMac")
+            .field("step", &self.step)
+            .field("parameters", &self.parameters)
+            .field("data", &Length(self.data))
+            .field("mac", &self.mac.map(Length))
+            .finish()
+    }
+}
+
 // --- Listing ------------------------------------------------------------------
 
 /// Where a page of [`list_keys`](crate::Backend::list_keys) ended. Only the
-/// plugin understands it. `Debug` shows its length only.
+/// plugin understands it. `Debug` shows its length only. It has at most
+/// [`Cursor::MAX_BYTES`] bytes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Cursor(pub Vec<u8>);
 opaque_debug!(Cursor);
+
+impl Cursor {
+    /// The largest one: 4 KiB.
+    pub const MAX_BYTES: usize = 4 * 1024;
+}
 
 /// A page of the keys of a backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -690,7 +1050,9 @@ impl Config {
 
 /// What a backend can do. The server reads it once, after
 /// [`open`](crate::Plugin::open): it must not change while the backend is
-/// open.
+/// open, nor when the same server opens it again with the same settings.
+/// Only [`loaded`](Capabilities::loaded) may: a server that finds another
+/// thing changed does not use the backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Capabilities {
@@ -855,6 +1217,20 @@ pub enum Call {
     ExportKey,
     /// [`crypt`](crate::Backend::crypt).
     Crypt,
+    /// [`create_key_pair`](crate::Backend::create_key_pair). The class of
+    /// its keys is [`KeyClass::Private`]. Since 0.2.
+    CreateKeyPair,
+    /// [`sign`](crate::Backend::sign). Since 0.2.
+    Sign,
+    /// [`verify`](crate::Backend::verify). The class is
+    /// [`KeyClass::Private`]: that of the key that signed. Since 0.2.
+    Verify,
+    /// [`mac`](crate::Backend::mac). The algorithm is that of the MAC.
+    /// Since 0.2.
+    Mac,
+    /// [`verify_mac`](crate::Backend::verify_mac). The algorithm is that of
+    /// the MAC. Since 0.2.
+    VerifyMac,
     /// [`random`](crate::Backend::random).
     Random,
     /// [`list_keys`](crate::Backend::list_keys).
@@ -882,7 +1258,7 @@ pub struct LoadedLibrary {
 /// each such addition has a name: a backend lists the names it knows in
 /// [`Capabilities::understands`], the server puts the ones a request uses in
 /// [`Context::must`], and a call with a name the backend does not know is
-/// refused before it reaches it. Contract 0.1 defines none.
+/// refused before it reaches it. Contract 0.2 defines none.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Feature(pub String);
 

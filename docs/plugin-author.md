@@ -49,7 +49,7 @@ serde_json = "1"
 kmipkit-plugin-check = { git = "https://github.com/KMIPKit/KMIPKit-Server" }
 ```
 
-`Cargo.lock` keeps the commit you began with. The contract is version 0.1,
+`Cargo.lock` keeps the commit you began with. The contract is version 0.2,
 and while it begins with 0 a new version may ask for changes in a plugin.
 
 Then put the example in the place of `src/main.rs`, and follow the page with
@@ -97,6 +97,8 @@ not open with another.
   refuses. The server does not try again by itself.
 - A backend that cannot be reached now is `Unavailable`. The server tries
   again.
+- **Give `open` a limit of its own**, if it waits for a network: it receives
+  no deadline. The server waits for `plugin.timeout_seconds`.
 - The process may be opened, closed and opened again many times: the server
   does it each time it connects.
 - **Do not take a secret in the settings if you can help it.** They are in
@@ -118,8 +120,12 @@ time the backend is opened.
 
 Four are required: `capabilities`, `health`, `describe_key` and
 `destroy_key`. The example has four more: `create_key`, `export_key`,
-`find_key` and `random`. It does not encrypt: `crypt` is yours to add, with
-the cryptography of your backend.
+`find_key` and `random`. It does not encrypt, make key pairs, sign nor make
+MACs, does not declare it, and so the server never asks for it. Those calls
+are yours to add, with the cryptography of your backend:
+[`contract.md`](contract.md) has the rules of each, and
+[`kmipkit-plugin-fake`](../contract/kmipkit-plugin-fake/src/lib.rs) has them
+all, written.
 
 What decides whether a plugin is right is what it does when something goes
 wrong:
@@ -181,15 +187,16 @@ plugin:
 KMIPKit-Server/target/debug/kmipkit-server check-plugin plugin.yaml
 ```
 
-It starts your program where you are, plays the eleven checks over its
+It starts your program where you are, plays the thirteen checks over its
 socket, stops it and ends with 0 if none failed:
 
 ```
-8 passed, 0 failed, 3 skipped
+8 passed, 0 failed, 5 skipped
 ```
 
 A check is skipped when the backend does not declare what it is about: the
-example does not encrypt, keeps no states and does not list its keys. **The
+example does not encrypt, sign nor make MACs, keeps no states and does not
+list its keys. **The
 checker creates keys and destroys them**: give it a backend for tests.
 
 For a plugin that is running already, write `process` with its socket and

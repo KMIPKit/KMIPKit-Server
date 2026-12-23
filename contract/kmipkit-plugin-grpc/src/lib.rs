@@ -5,7 +5,8 @@
 //! one says the same, for a plugin that runs in a process of its own: it
 //! adds no call, no field, no error and no default. `proto/plugin.proto` has
 //! the messages and the service, with their rules; [`proto`] is the code
-//! `prost` makes from it. Contract 0.1.
+//! `prost` makes from it. Contract 0.2, and 0.1 with a plugin that speaks no
+//! other ([`SPOKEN`]).
 //!
 //! **Nothing here listens or connects.** The two sides that do are written
 //! on top of it.
@@ -71,7 +72,8 @@ use std::time::Instant;
 use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::kmipkit::protocol::attributes::CryptographicParameters;
 use kmipkit_plugin::{
-    Client, Context, ContractVersion, Crypt, Direction, Feature, RequestId, Step,
+    CONTRACT, Client, Context, ContractVersion, Crypt, Direction, Feature, Mac, RequestId, Sign,
+    Step, ToSign, Verify, VerifyMac,
 };
 
 mod calls;
@@ -130,6 +132,17 @@ pub fn largest_message(max_message_bytes: u32) -> u32 {
     max_message_bytes.saturating_add(ROOM).min(LARGEST)
 }
 
+/// The versions of the contract a server can speak with these messages: the
+/// one of the package `kmipkit-plugin`, and 0.1.
+///
+/// What 0.2 adds to 0.1 is calls, each with its messages, and their names
+/// among the calls a backend declares. A plugin that speaks 0.1 declares
+/// none of them, so it is asked for none, and all it says is read as
+/// before. The other way round there is nothing in common: a plugin that
+/// declares a call a server of 0.1 has never heard of could not be read, so
+/// it does not say that it speaks 0.1.
+pub const SPOKEN: [ContractVersion; 2] = [CONTRACT, ContractVersion { major: 0, minor: 1 }];
+
 /// The version of the contract that two sides speak: the newest that both
 /// have in their list. An error that names the versions of each if there is
 /// none.
@@ -143,12 +156,12 @@ pub fn largest_message(max_message_bytes: u32) -> u32 {
 /// use kmipkit_plugin::{CONTRACT, ContractVersion};
 /// use kmipkit_plugin_grpc::agree;
 ///
-/// let next = ContractVersion { major: 0, minor: 2 };
+/// let next = ContractVersion { major: 0, minor: 3 };
 /// assert_eq!(agree(&[CONTRACT], &[next, CONTRACT]).unwrap(), CONTRACT);
 /// let error = agree(&[CONTRACT], &[next]).unwrap_err();
 /// assert_eq!(
 ///     error.to_string(),
-///     "no version of the contract in common: this side speaks 0.1 and the other 0.2"
+///     "no version of the contract in common: this side speaks 0.2 and the other 0.3"
 /// );
 /// ```
 pub fn agree(
@@ -253,5 +266,121 @@ impl OwnedCrypt {
         crypt.aad = bytes(&self.aad);
         crypt.tag = bytes(&self.tag);
         crypt
+    }
+}
+
+/// A [`ToSign`] that came in a message. Its bytes are erased when it is
+/// dropped, and `Debug` does not show them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedToSign {
+    /// The data.
+    Data(Secret<Vec<u8>>),
+    /// The digest of the data.
+    Digest(Secret<Vec<u8>>),
+}
+
+impl OwnedToSign {
+    fn as_input(&self) -> ToSign<'_> {
+        match self {
+            OwnedToSign::Data(data) => ToSign::Data(data),
+            OwnedToSign::Digest(digest) => ToSign::Digest(digest),
+        }
+    }
+}
+
+/// A [`Sign`] that came in a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedSign {
+    /// The whole data, or one piece of long data.
+    pub step: Step,
+    /// How to sign.
+    pub parameters: CryptographicParameters,
+    /// What to sign.
+    pub input: OwnedToSign,
+}
+
+impl OwnedSign {
+    /// The request to call a backend with.
+    pub fn as_sign(&self) -> Sign<'_> {
+        let mut sign = Sign::new(&self.parameters, self.input.as_input());
+        sign.step = self.step.clone();
+        sign
+    }
+}
+
+/// A [`Verify`] that came in a message.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OwnedVerify {
+    /// The whole data, or one piece of long data.
+    pub step: Step,
+    /// The public key, as a DER *SubjectPublicKeyInfo*.
+    pub public_key: Vec<u8>,
+    /// How it was signed.
+    pub parameters: CryptographicParameters,
+    /// What was signed.
+    pub input: OwnedToSign,
+    /// The signature.
+    pub signature: Option<Vec<u8>>,
+}
+
+impl OwnedVerify {
+    /// The request to call a backend with.
+    pub fn as_verify(&self) -> Verify<'_> {
+        let input = self.input.as_input();
+        let mut verify = Verify::new(&self.public_key, &self.parameters, input, &[]);
+        verify.step = self.step.clone();
+        verify.signature = self.signature.as_deref();
+        verify
+    }
+}
+
+impl fmt::Debug for OwnedVerify {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_verify().fmt(f)
+    }
+}
+
+/// A [`Mac`] that came in a message. Its data is erased when it is dropped,
+/// and `Debug` does not show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedMac {
+    /// The whole data, or one piece of long data.
+    pub step: Step,
+    /// Which MAC.
+    pub parameters: CryptographicParameters,
+    /// The data.
+    pub data: Secret<Vec<u8>>,
+}
+
+impl OwnedMac {
+    /// The request to call a backend with.
+    pub fn as_mac(&self) -> Mac<'_> {
+        let mut mac = Mac::new(&self.parameters, &self.data);
+        mac.step = self.step.clone();
+        mac
+    }
+}
+
+/// A [`VerifyMac`] that came in a message. All its bytes are erased when it
+/// is dropped, and `Debug` shows none of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedVerifyMac {
+    /// The whole data, or one piece of long data.
+    pub step: Step,
+    /// Which MAC.
+    pub parameters: CryptographicParameters,
+    /// The data.
+    pub data: Secret<Vec<u8>>,
+    /// The MAC to look at.
+    pub mac: Option<Secret<Vec<u8>>>,
+}
+
+impl OwnedVerifyMac {
+    /// The request to call a backend with.
+    pub fn as_verify_mac(&self) -> VerifyMac<'_> {
+        let mut verify = VerifyMac::new(&self.parameters, &self.data, &[]);
+        verify.step = self.step.clone();
+        verify.mac = self.mac.as_ref().map(|mac| mac.as_slice());
+        verify
     }
 }

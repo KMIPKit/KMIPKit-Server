@@ -1,11 +1,11 @@
 //! The checker a plugin of KMIPKit-Server must pass.
 //!
 //! [`check`] takes a plugin and its configuration, calls its backend as the
-//! server would, and returns a [`Report`]: eleven checks, each passed,
+//! server would, and returns a [`Report`]: thirteen checks, each passed,
 //! failed or skipped. A check is skipped when the backend does not declare
 //! what it is about, and the report says so.
 //!
-//! It checks contract 0.1 of `kmipkit-plugin`.
+//! It checks contract 0.2 of `kmipkit-plugin`.
 //!
 //! The author of a plugin runs it in a test, against a backend for tests:
 //!
@@ -32,7 +32,7 @@
 //!    answers `BadSettings` to settings that are not JSON, unless the plugin
 //!    reads none.
 //! 2. The facts `create_key` gives are what was asked, and `describe_key`
-//!    gives the same.
+//!    gives the same, with the usage mask if the backend keeps it.
 //! 3. A reference is good after the backend is closed and opened again; and
 //!    after `refresh_ref`, the old one and the new one both are.
 //! 4. With labels, a repeated creation answers `AlreadyExists` and creates
@@ -52,13 +52,22 @@
 //!    answers `WrongState` to a step that cannot be.
 //! 10. `list_keys`, page by page, shows everything that was created, once.
 //! 11. The backend takes `max_concurrent` calls at the same time.
+//! 12. A key pair, made or imported, has its public key in its facts and is
+//!     one key of the backend. What it signs, whole, as a digest and in
+//!     pieces, verifies with OpenSSL and that public key. The backend
+//!     says a right signature is valid, and a wrong one is not: never an
+//!     error. A private key that is exported is the one that was imported.
+//! 13. An HMAC-SHA256 is the one OpenSSL makes with the same key, whole and
+//!     in pieces. The backend says a right one is valid, and a wrong one is
+//!     not: never an error.
 //!
 //! # What it does not check
 //!
-//! It makes symmetric keys, secret data and opaque objects, never a private
-//! key. It encrypts with AES only, in GCM and in CBC. It cannot see whether
-//! a reference survives a restart of the machine, whether a key that must
-//! not leave is really kept in, or how a backend behaves when it is down.
+//! It encrypts with AES only, in GCM and in CBC. It signs with RSA of 2048
+//! bits, on P-256 and with Ed25519, and hashes with SHA-256 alone. It cannot
+//! see whether a reference survives a restart of the machine, whether a key
+//! that must not leave is really kept in, whether two MACs are compared in
+//! constant time, or how a backend behaves when it is down.
 
 mod checks;
 
@@ -80,14 +89,14 @@ pub struct Report {
     pub plugin: PluginInfo,
     /// The version of the contract it was checked against.
     pub contract: ContractVersion,
-    /// The eleven checks, in order.
+    /// The thirteen checks, in order.
     pub checks: Vec<Check>,
 }
 
 /// One check of a [`Report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
-    /// Its number, from 1 to 11.
+    /// Its number, from 1 to 13.
     pub number: u8,
     /// What it checks.
     pub name: &'static str,

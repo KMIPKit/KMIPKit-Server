@@ -39,7 +39,8 @@ use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, Capabilities, Config, Context, CreateKey, Created,
     Crypt, Crypted, Cursor, Destroyed, ErrorKind, Found, Health, ImportKey, KeyFacts, KeyPage,
-    KeyRef, Material, ObjectId, StateChange, Step, StreamRef,
+    KeyRef, Mac, Maced, Material, ObjectId, Sign, Signed, StateChange, Step, StreamRef, Verified,
+    Verify, VerifyMac,
 };
 use kmipkit_plugin_grpc::{Reply, WireError, largest_message, proto};
 use prost::Message;
@@ -88,6 +89,11 @@ const EXPORT_KEY: Rpc = rpc!("ExportKey", false, true);
 const SET_STATE: Rpc = rpc!("SetState", true, false);
 const SET_ATTRIBUTES: Rpc = rpc!("SetAttributes", true, false);
 const CRYPT: Rpc = rpc!("Crypt", false, true);
+const CREATE_KEY_PAIR: Rpc = rpc!("CreateKeyPair", true, false);
+const SIGN: Rpc = rpc!("Sign", false, false);
+const VERIFY: Rpc = rpc!("Verify", false, false);
+const MAC: Rpc = rpc!("Mac", false, false);
+const VERIFY_MAC: Rpc = rpc!("VerifyMac", false, false);
 const RANDOM: Rpc = rpc!("Random", false, true);
 const LIST_KEYS: Rpc = rpc!("ListKeys", false, false);
 const FIND_KEY: Rpc = rpc!("FindKey", false, false);
@@ -307,7 +313,7 @@ fn connect(
     config: &Config,
     deadline: Instant,
 ) -> Result<(Connection, Capabilities), BackendError> {
-    let (connection, info) = end.greet(number, deadline)?;
+    let (connection, info, contract) = end.greet(number, deadline)?;
     if info.name != name {
         let why = format!("the plugin that is there now is {:?}", info.name);
         return Err(unavailable(why));
@@ -323,7 +329,9 @@ fn connect(
         request,
         |_: proto::CloseReply| Ok(Ok(())),
     ))?;
-    let request = proto::OpenRequest::new(config);
+    let mut config = config.clone();
+    config.core = contract;
+    let request = proto::OpenRequest::new(&config);
     whole(call(
         end,
         &connection,
@@ -344,7 +352,8 @@ fn connect(
         |reply: proto::CapabilitiesReply| text(reply.read()).map(Ok),
     ))?;
     log::info!(
-        "connected to the plugin {} {} of {}, which runs as the user {}",
+        "connected to the plugin {} {} of {}, which speaks contract {contract} and runs as the \
+         user {}",
         info.name,
         info.version,
         info.vendor,
@@ -452,6 +461,34 @@ fn unmark(connection: &Connection, stream: &StreamRef) -> Result<StreamRef, Back
         let why = "the data began before the plugin was lost, and went with it";
         BackendError::new(ErrorKind::BadParameters, why)
     })
+}
+
+/// The step of a request, with the reference as the plugin gave it.
+fn unmark_step(connection: &Connection, step: &Step) -> Result<Step, BackendError> {
+    Ok(match step {
+        Step::Continue(stream) => Step::Continue(unmark(connection, stream)?),
+        Step::Finish(stream) => Step::Finish(unmark(connection, stream)?),
+        step => step.clone(),
+    })
+}
+
+/// A call whose request may be a piece of long data. The connection is one:
+/// that of the reference it comes with, and of the one it gives.
+macro_rules! ask_piece {
+    ($self:ident.$rpc:ident($ctx:ident $(, $arg:ident)*; $req:ident) $request:ident $reply:ident) => {{
+        let connection = $self.connection()?;
+        let mut piece = $req.clone();
+        piece.step = unmark_step(&connection, &$req.step)?;
+        let mut answer = $self.ask_on(
+            &connection,
+            &$rpc,
+            $ctx.deadline,
+            proto::$request::new($ctx $(, $arg)*, &piece),
+            |reply: proto::$reply| text(reply.read()),
+        )?;
+        answer.stream = answer.stream.map(|stream| mark(&connection, &stream));
+        Ok(answer)
+    }};
 }
 
 /// A call whose request and answer say it all.
@@ -564,24 +601,45 @@ impl Backend for Remote {
         key: &KeyRef,
         req: &Crypt<'_>,
     ) -> Result<Crypted, BackendError> {
-        let connection = self.connection()?;
-        let mut part = Crypt::new(req.direction, req.parameters, req.data);
-        (part.iv, part.aad, part.tag) = (req.iv, req.aad, req.tag);
-        part.step = match &req.step {
-            Step::Continue(stream) => Step::Continue(unmark(&connection, stream)?),
-            Step::Finish(stream) => Step::Finish(unmark(&connection, stream)?),
-            step => step.clone(),
-        };
-        let request = proto::CryptRequest::new(ctx, id, key, &part);
-        let mut crypted = self.ask_on(
-            &connection,
-            &CRYPT,
-            ctx.deadline,
-            request,
-            |reply: proto::CryptReply| text(reply.read()),
-        )?;
-        crypted.stream = crypted.stream.map(|stream| mark(&connection, &stream));
-        Ok(crypted)
+        ask_piece!(self.CRYPT(ctx, id, key; req) CryptRequest CryptReply)
+    }
+
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        ask!(self.CREATE_KEY_PAIR(ctx, req) CreateKeyPairRequest CreateKeyPairReply)
+    }
+
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        ask_piece!(self.SIGN(ctx, id, key; req) SignRequest SignReply)
+    }
+
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        ask_piece!(self.VERIFY(ctx; req) VerifyRequest VerifyReply)
+    }
+
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        ask_piece!(self.MAC(ctx, id, key; req) MacRequest MacReply)
+    }
+
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        ask_piece!(self.VERIFY_MAC(ctx, id, key; req) VerifyMacRequest VerifyMacReply)
     }
 
     fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {

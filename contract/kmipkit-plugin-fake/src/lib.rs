@@ -1,18 +1,21 @@
 //! A backend in memory that exercises the whole plugin contract, for tests.
 //!
 //! [`FakePlugin`] is a plugin of KMIPKit-Server whose backend does
-//! everything the contract (`kmipkit-plugin`, version 0.1) lets a
+//! everything the contract (`kmipkit-plugin`, version 0.2) lets a
 //! backend do: it has states of its own and uses a key only while it is
 //! Active, it has labels and a listing, it applies the usage mask of a key,
-//! it changes the format of its references, and it encrypts long data in
-//! pieces. It passes the checker
+//! it changes the format of its references, it encrypts long data in
+//! pieces, and it makes key pairs, signatures and MACs. It passes the
+//! checker
 //! (`kmipkit-plugin-check`), and it is the double the tests of the server
 //! use in place of a real backend.
 //!
 //! **It protects nothing.** Its keys live in the memory of the process and
 //! are gone when the plugin is dropped. Its cipher is not a cipher: it
 //! answers to the name of AES-GCM and is a few lines of arithmetic. Its
-//! random numbers are not for cryptography. Never put a real key in it.
+//! random numbers are not for cryptography. Its key pairs, signatures and
+//! MACs are real, of OpenSSL, because anybody with the public key can tell.
+//! Never put a real key in it.
 //!
 //! The keys belong to the [`FakePlugin`], not to the backend it opens: a
 //! backend opened again finds the keys of the one before, as a real backend
@@ -55,17 +58,29 @@ use std::time::{Duration, Instant};
 
 use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::kmipkit::protocol::Enumerated;
-use kmipkit_plugin::kmipkit::protocol::attributes::Attribute;
+use kmipkit_plugin::kmipkit::protocol::attributes::{Attribute, CryptographicParameters};
 use kmipkit_plugin::kmipkit::spec::{
-    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, Mask, ProtectionStorageMask,
-    RevocationReasonCode, State, Tag,
+    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, HashingAlgorithm, Mask,
+    MaskGenerator, PaddingMethod, ProtectionStorageMask, RecommendedCurve, RevocationReasonCode,
+    State, Tag,
 };
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, Call, Capabilities, Config, Context, CreateKey,
     Created, Crypt, Crypted, Cursor, Destroyed, Direction, ErrorKind, Found, Health, ImportKey,
-    KeyClass, KeyFacts, KeyPage, KeyRef, KeySpec, Listing, Material, MaterialForm, ObjectId,
-    Plugin, PluginInfo, StateChange, Step, Storage, StreamRef, Support, checked,
+    KeyClass, KeyFacts, KeyPage, KeyRef, KeySpec, Listing, Mac, Maced, Material, MaterialForm,
+    ObjectId, Plugin, PluginInfo, Sign, Signed, StateChange, Step, Storage, StreamRef, Support,
+    ToSign, Verified, Verify, VerifyMac, checked,
 };
+use openssl::ec::{EcGroup, EcKey};
+use openssl::ecdsa::EcdsaSig;
+use openssl::error::ErrorStack;
+use openssl::hash::{MessageDigest, hash};
+use openssl::md::Md;
+use openssl::nid::Nid;
+use openssl::pkey::{HasPublic, Id, PKey, PKeyRef, Private};
+use openssl::pkey_ctx::{PkeyCtx, PkeyCtxRef};
+use openssl::rsa::{Padding, Rsa};
+use openssl::sign::{RsaPssSaltlen, Signer};
 
 /// The IV of the pretend AES-GCM, in bytes.
 const IV_BYTES: usize = 12;
@@ -84,7 +99,8 @@ pub enum Fault {
     ShortRandom,
     /// `open` answers `Internal` to settings that are not its settings (1).
     SettingsAsInternal,
-    /// `describe_key` states another size than the creation did (2).
+    /// `describe_key` states another size of a symmetric key than the
+    /// creation did (2).
     FactsDiffer,
     /// The keys are lost when the backend is closed (3).
     ForgetsOnClose,
@@ -106,6 +122,15 @@ pub enum Fault {
     /// `describe_key` takes one caller at a time and refuses the others
     /// (11).
     OneCallAtATime,
+    /// A signature on a curve is `r` and `s` alone, not in DER (12).
+    SignsWithoutDer,
+    /// A digest of any length is signed, as if it had been filled up to
+    /// that of its hash (12).
+    SignsAnyDigest,
+    /// Any signature is right (12).
+    AnySignatureIsValid,
+    /// Any MAC is right (13).
+    AnyMacIsValid,
 }
 
 /// The fake plugin. It holds the keys; the backends it opens share them.
@@ -144,8 +169,9 @@ impl FakePlugin {
 
     /// What the fake declares unless told otherwise: every optional call,
     /// labels, a full listing, and the state and the usage mask kept by the
-    /// backend. Keys: AES of 128, 192 and 256 bits, secret data and opaque
-    /// objects.
+    /// backend. Keys: AES of 128, 192 and 256 bits, secret data, opaque
+    /// objects, and pairs of RSA of 2048 bits and on the curve P-256. It
+    /// signs with SHA-256, and its MAC is HMAC-SHA256.
     pub fn full_capabilities() -> Capabilities {
         let aes = Some(CryptographicAlgorithm::Aes.into());
         let sizes = [128, 192, 256];
@@ -158,6 +184,24 @@ impl FakePlugin {
         capabilities.labels = true;
         capabilities.listing = Listing::Full;
         capabilities.keeps = vec![Tag::State, Tag::CryptographicUsageMask];
+        let mut pairs = |call| {
+            let private = |algorithm: CryptographicAlgorithm, bits| {
+                Support::keys(call, KeyClass::Private, Some(algorithm.into()), &[bits])
+            };
+            capabilities.supports.extend([
+                private(CryptographicAlgorithm::Rsa, 2048),
+                private(CryptographicAlgorithm::Ec, 256),
+            ]);
+        };
+        pairs(Call::CreateKeyPair);
+        pairs(Call::ImportKey);
+        pairs(Call::Sign);
+        pairs(Call::Verify);
+        for call in [Call::Mac, Call::VerifyMac] {
+            let hmac = Some(CryptographicAlgorithm::HmacSha256.into());
+            let support = Support::keys(call, KeyClass::Symmetric, hmac, &[]);
+            capabilities.supports.push(support);
+        }
         for call in [Call::CreateKey, Call::ImportKey] {
             capabilities.supports.extend([
                 Support::keys(call, KeyClass::Symmetric, aes, &sizes),
@@ -239,6 +283,8 @@ struct Store {
     keys: BTreeMap<u64, Key>,
     last_stream: u64,
     streams: HashMap<u64, Stream>,
+    /// Long data to sign, to verify or to make a MAC of.
+    held: HashMap<u64, Held>,
 }
 
 struct Key {
@@ -249,6 +295,8 @@ struct Key {
     extractable: bool,
     state: State,
     material: Secret<Vec<u8>>,
+    /// The public key, if this one is private.
+    public: Option<Vec<u8>>,
 }
 
 /// Long data half way.
@@ -257,6 +305,22 @@ struct Stream {
     direction: Direction,
     pad: Pad,
     started: Instant,
+}
+
+/// Long data that is hashed when it ends: the fake keeps it until then.
+struct Held {
+    /// The call, and what it is for: a key, or a public key.
+    of: (Call, Vec<u8>),
+    data: Secret<Vec<u8>>,
+    started: Instant,
+}
+
+/// What a piece of [`Held`] data gives.
+enum Piece {
+    /// More to come.
+    More(StreamRef),
+    /// All of it.
+    All(Secret<Vec<u8>>),
 }
 
 /// A reference: the version of its format, then the number of the key.
@@ -309,6 +373,14 @@ fn supported(spec: &KeySpec) -> Result<(), BackendError> {
             spec.algorithm.is_none()
                 && spec.length_bits.is_multiple_of(8)
                 && (8..=8192).contains(&spec.length_bits)
+        }
+        KeyClass::Private => {
+            let known = |algorithm| spec.algorithm == Some(Enumerated::Known(algorithm));
+            let p256 = Some(Enumerated::Known(RecommendedCurve::P256));
+            (known(CryptographicAlgorithm::Rsa) && spec.length_bits == 2048 && spec.curve.is_none())
+                || (known(CryptographicAlgorithm::Ec)
+                    && spec.length_bits == 256
+                    && spec.curve == p256)
         }
         _ => false,
     };
@@ -390,6 +462,120 @@ impl Pad {
     }
 }
 
+// --- Signatures and MACs, which are real ones ---------------------------------
+
+fn openssl_failed(error: ErrorStack) -> BackendError {
+    BackendError::new(ErrorKind::Internal, format!("OpenSSL: {error}"))
+}
+
+fn no_such_parameters() -> BackendError {
+    error(
+        ErrorKind::UnsupportedParameters,
+        "the fake signs with SHA-256, with RSA (PKCS#1 v1.5 and PSS) or on P-256, and its MAC is \
+         HMAC-SHA256",
+    )
+}
+
+/// The SHA-256 to sign: made here, or already made.
+fn digest(input: ToSign<'_>) -> Result<Vec<u8>, BackendError> {
+    match input {
+        ToSign::Data(data) => {
+            let digest = hash(MessageDigest::sha256(), data).map_err(openssl_failed)?;
+            Ok(digest.to_vec())
+        }
+        ToSign::Digest(digest) if digest.len() == 32 => Ok(digest.to_vec()),
+        ToSign::Digest(_) => Err(error(
+            ErrorKind::BadParameters,
+            "a digest of SHA-256 has 32 bytes",
+        )),
+    }
+}
+
+/// Puts the parameters of a signature in the context of OpenSSL.
+fn prepare<T: HasPublic>(
+    ctx: &mut PkeyCtxRef<T>,
+    key: &PKeyRef<T>,
+    parameters: &CryptographicParameters,
+    mask: HashingAlgorithm,
+) -> Result<(), BackendError> {
+    let sha256 = Some(Enumerated::Known(HashingAlgorithm::Sha256));
+    let algorithm = match key.id() {
+        Id::RSA => CryptographicAlgorithm::Rsa,
+        _ => CryptographicAlgorithm::Ec,
+    };
+    if parameters.cryptographic_algorithm != Some(Enumerated::Known(algorithm))
+        || parameters.hashing_algorithm != sha256
+    {
+        return Err(no_such_parameters());
+    }
+    ctx.set_signature_md(Md::sha256()).map_err(openssl_failed)?;
+    if algorithm == CryptographicAlgorithm::Ec {
+        return Ok(());
+    }
+    match parameters.padding_method {
+        Some(Enumerated::Known(PaddingMethod::Pkcs1V1_5)) => {
+            ctx.set_rsa_padding(Padding::PKCS1).map_err(openssl_failed)
+        }
+        Some(Enumerated::Known(PaddingMethod::Pss)) => {
+            let mgf1 = Some(Enumerated::Known(MaskGenerator::Mgf1));
+            let mask = match mask {
+                HashingAlgorithm::Sha256 => Md::sha256(),
+                HashingAlgorithm::Sha1 => Md::sha1(),
+                _ => return Err(no_such_parameters()),
+            };
+            if parameters.mask_generator != mgf1 {
+                return Err(no_such_parameters());
+            }
+            // A length that is not said is that of the signature.
+            let salt = match parameters.salt_length {
+                Some(length) => RsaPssSaltlen::custom(length),
+                None => RsaPssSaltlen::MAXIMUM_LENGTH,
+            };
+            ctx.set_rsa_padding(Padding::PKCS1_PSS)
+                .and_then(|()| ctx.set_rsa_mgf1_md(mask))
+                .and_then(|()| ctx.set_rsa_pss_saltlen(salt))
+                .map_err(openssl_failed)
+        }
+        _ => Err(no_such_parameters()),
+    }
+}
+
+/// The hashes the mask of a PSS signature may have: the one that is said,
+/// or, if none is, that of the data or the default of KMIP.
+fn masks(parameters: &CryptographicParameters) -> Vec<HashingAlgorithm> {
+    match parameters.mask_generator_hashing_algorithm {
+        Some(Enumerated::Known(mask)) => vec![mask],
+        Some(_) => Vec::new(),
+        None if parameters.padding_method == Some(Enumerated::Known(PaddingMethod::Pss)) => {
+            vec![HashingAlgorithm::Sha256, HashingAlgorithm::Sha1]
+        }
+        None => vec![HashingAlgorithm::Sha256],
+    }
+}
+
+fn new_pair(spec: &KeySpec) -> Result<PKey<Private>, ErrorStack> {
+    if spec.curve.is_none() {
+        return PKey::from_rsa(Rsa::generate(spec.length_bits)?);
+    }
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    PKey::from_ec_key(EcKey::generate(&group)?)
+}
+
+fn hmac(
+    key: &[u8],
+    parameters: &CryptographicParameters,
+    data: &[u8],
+) -> Result<Vec<u8>, BackendError> {
+    let sha256 = Some(Enumerated::Known(CryptographicAlgorithm::HmacSha256));
+    if parameters.cryptographic_algorithm != sha256 {
+        return Err(no_such_parameters());
+    }
+    let key = PKey::hmac(key).map_err(openssl_failed)?;
+    Signer::new(MessageDigest::sha256(), &key)
+        .and_then(|mut signer| signer.sign_oneshot_to_vec(data))
+        .map_err(openssl_failed)
+}
+
 // --- The backend --------------------------------------------------------------
 
 struct FakeBackend {
@@ -421,6 +607,7 @@ impl FakeBackend {
     fn facts(&self, number: u64, key: &Key) -> KeyFacts {
         let mut facts = KeyFacts::new(key.spec.clone(), key.extractable);
         facts.backend_id = Some(format!("fake-{number}"));
+        facts.public_key = key.public.clone();
         if self.capabilities.keeps.contains(&Tag::State) {
             facts.kept.push(Attribute::State(key.state.into()));
         }
@@ -441,6 +628,65 @@ impl FakeBackend {
         Found::new(reference(1, number), label, self.facts(number, key))
     }
 
+    /// The key behind a reference, if it may be used for this.
+    fn usable<'a>(
+        &self,
+        store: &'a mut Store,
+        (id, key): (&ObjectId, &KeyRef),
+        needed: CryptographicUsageMask,
+    ) -> Result<(u64, &'a mut Key), BackendError> {
+        let (number, found) = key_of(store, id, key)?;
+        // As a KMIP server does: a key is used only while it is Active.
+        if self.capabilities.keeps.contains(&Tag::State) && found.state != State::Active {
+            return Err(error(
+                ErrorKind::WrongState,
+                format!("a key that is {:?} is not used", found.state),
+            ));
+        }
+        if !found.usage.contains(needed) {
+            return Err(error(
+                ErrorKind::Denied,
+                "the usage mask of the key does not allow it",
+            ));
+        }
+        Ok((number, found))
+    }
+
+    /// Takes a piece of data that is worked on when it ends.
+    fn hold(&self, of: (Call, Vec<u8>), step: &Step, data: &[u8]) -> Result<Piece, BackendError> {
+        let mut store = self.store();
+        store
+            .held
+            .retain(|_, held| held.started.elapsed() < STREAM_LIFE);
+        let mut held = match step {
+            Step::Whole | Step::Begin => Held {
+                of,
+                data: Secret::default(),
+                started: Instant::now(),
+            },
+            Step::Continue(stream) | Step::Finish(stream) => <[u8; 8]>::try_from(&stream.0[..])
+                .ok()
+                .and_then(|stream| store.held.remove(&u64::from_be_bytes(stream)))
+                .filter(|held| held.of == of)
+                .ok_or_else(|| {
+                    error(
+                        ErrorKind::BadParameters,
+                        "the fake has no long data with this reference",
+                    )
+                })?,
+        };
+        held.data = [held.data.as_slice(), data].concat().into();
+        Ok(match step {
+            Step::Whole | Step::Finish(_) => Piece::All(held.data),
+            Step::Begin | Step::Continue(_) => {
+                store.last_stream += 1;
+                let stream = store.last_stream;
+                store.held.insert(stream, held);
+                Piece::More(StreamRef(stream.to_be_bytes().to_vec()))
+            }
+        })
+    }
+
     /// What `create_key` and `import_key` share.
     fn keep(
         &self,
@@ -449,6 +695,7 @@ impl FakeBackend {
         usage: CryptographicUsageMask,
         extractable: bool,
         material: Secret<Vec<u8>>,
+        public: Option<Vec<u8>>,
     ) -> Result<Created, BackendError> {
         let mut store = self.store();
         let repeat = self.capabilities.labels && store.keys.values().any(|key| key.id == *id);
@@ -467,6 +714,7 @@ impl FakeBackend {
             extractable,
             state: State::PreActive,
             material,
+            public,
         };
         let created = Created::new(reference(1, number), self.facts(number, &key));
         store.keys.insert(number, key);
@@ -512,7 +760,7 @@ impl Backend for FakeBackend {
         let mut store = self.store();
         let (number, found) = key_of(&mut store, id, key)?;
         let mut facts = self.facts(number, found);
-        if self.has(Fault::FactsDiffer) {
+        if self.has(Fault::FactsDiffer) && found.spec.class == KeyClass::Symmetric {
             facts.spec.length_bits += 8;
         }
         Ok(facts)
@@ -549,8 +797,43 @@ impl Backend for FakeBackend {
     fn create_key(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
         self.enter(ctx)?;
         supported(&req.spec)?;
+        if req.spec.class == KeyClass::Private {
+            return Err(error(
+                ErrorKind::UnsupportedParameters,
+                "a private key is made with its public one",
+            ));
+        }
         let material = random_bytes(req.spec.length_bits as usize / 8);
-        self.keep(&req.id, &req.spec, req.usage, req.extractable, material)
+        self.keep(
+            &req.id,
+            &req.spec,
+            req.usage,
+            req.extractable,
+            material,
+            None,
+        )
+    }
+
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        self.enter(ctx)?;
+        supported(&req.spec)?;
+        if req.spec.class != KeyClass::Private {
+            return Err(error(
+                ErrorKind::BadParameters,
+                "the request of a pair is of its private key",
+            ));
+        }
+        let pair = new_pair(&req.spec).map_err(openssl_failed)?;
+        let material = pair.private_key_to_pkcs8().map_err(openssl_failed)?;
+        let public = pair.public_key_to_der().map_err(openssl_failed)?;
+        self.keep(
+            &req.id,
+            &req.spec,
+            req.usage,
+            req.extractable,
+            material.into(),
+            Some(public),
+        )
     }
 
     fn import_key(&self, ctx: &Context<'_>, req: &ImportKey) -> Result<Created, BackendError> {
@@ -562,7 +845,19 @@ impl Backend for FakeBackend {
                 "the fake takes material in the clear",
             ));
         }
-        let bits = req.material.bytes.len() * 8;
+        let mut bits = req.material.bytes.len() * 8;
+        let mut public = None;
+        if req.spec.class == KeyClass::Private {
+            let key = PKey::private_key_from_pkcs8(&req.material.bytes);
+            let read = key.and_then(|key| Ok((key.bits(), key.id(), key.public_key_to_der()?)));
+            let (length, id, der) =
+                read.map_err(|_| error(ErrorKind::BadParameters, "the material is not PKCS#8"))?;
+            bits = match (id == Id::RSA) == req.spec.curve.is_none() {
+                true => length as usize,
+                false => 0,
+            };
+            public = Some(der);
+        }
         if req.material.class != req.spec.class || bits != req.spec.length_bits as usize {
             return Err(error(
                 ErrorKind::BadParameters,
@@ -570,7 +865,14 @@ impl Backend for FakeBackend {
             ));
         }
         let material = req.material.bytes.clone();
-        self.keep(&req.id, &req.spec, req.usage, req.extractable, material)
+        self.keep(
+            &req.id,
+            &req.spec,
+            req.usage,
+            req.extractable,
+            material,
+            public,
+        )
     }
 
     fn export_key(
@@ -676,25 +978,11 @@ impl Backend for FakeBackend {
     ) -> Result<Crypted, BackendError> {
         self.enter(ctx)?;
         let mut store = self.store();
-        let (number, found) = key_of(&mut store, id, key)?;
-
-        // As a KMIP server does: a key is used only while it is Active.
-        if self.capabilities.keeps.contains(&Tag::State) && found.state != State::Active {
-            return Err(error(
-                ErrorKind::WrongState,
-                format!("a key that is {:?} is not used", found.state),
-            ));
-        }
         let needed = match req.direction {
             Direction::Encrypt => CryptographicUsageMask::ENCRYPT,
             Direction::Decrypt => CryptographicUsageMask::DECRYPT,
         };
-        if !found.usage.contains(needed) {
-            return Err(error(
-                ErrorKind::Denied,
-                "the usage mask of the key does not allow it",
-            ));
-        }
+        let (number, found) = self.usable(&mut store, (id, key), needed)?;
         let aes = Enumerated::Known(CryptographicAlgorithm::Aes);
         let parameters = req.parameters;
         if found.spec.class != KeyClass::Symmetric
@@ -780,6 +1068,140 @@ impl Backend for FakeBackend {
             },
         }
         Ok(crypted)
+    }
+
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        self.enter(ctx)?;
+        let mut store = self.store();
+        let (number, found) = self.usable(&mut store, (id, key), CryptographicUsageMask::SIGN)?;
+        if found.spec.class != KeyClass::Private {
+            return Err(no_such_parameters());
+        }
+        let private = PKey::private_key_from_pkcs8(&found.material).map_err(openssl_failed)?;
+        drop(store);
+        let mut signer = PkeyCtx::new(&private).map_err(openssl_failed)?;
+        signer.sign_init().map_err(openssl_failed)?;
+        let [mask] = masks(req.parameters)[..] else {
+            return Err(error(
+                ErrorKind::BadParameters,
+                "the mask of PSS is not said",
+            ));
+        };
+        prepare(&mut signer, &private, req.parameters, mask)?;
+        let of = (Call::Sign, number.to_be_bytes().to_vec());
+        let digest = match req.input {
+            ToSign::Digest(given) if self.has(Fault::SignsAnyDigest) => {
+                let mut filled = given.to_vec();
+                filled.resize(32, 0);
+                filled
+            }
+            ToSign::Digest(_) => digest(req.input)?,
+            ToSign::Data(data) => match self.hold(of, &req.step, data)? {
+                Piece::More(stream) => return Ok(Signed::more(stream)),
+                Piece::All(data) => digest(ToSign::Data(&data))?,
+            },
+        };
+        let mut signature = Vec::new();
+        signer
+            .sign_to_vec(&digest, &mut signature)
+            // A salt that does not fit, for one.
+            .map_err(|_| error(ErrorKind::BadParameters, "OpenSSL does not sign with them"))?;
+        if self.has(Fault::SignsWithoutDer) && private.id() == Id::EC {
+            let parts = EcdsaSig::from_der(&signature).map_err(openssl_failed)?;
+            signature = [parts.r().to_vec(), parts.s().to_vec()].concat();
+        }
+        Ok(Signed::new(signature))
+    }
+
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        self.enter(ctx)?;
+        let key = PKey::public_key_from_der(req.public_key)
+            .map_err(|_| error(ErrorKind::BadParameters, "the public key is not one"))?;
+        if ![Id::RSA, Id::EC].contains(&key.id()) {
+            return Err(no_such_parameters());
+        }
+        let digest = match req.input {
+            ToSign::Digest(_) => digest(req.input)?,
+            ToSign::Data(data) => {
+                let of = (Call::Verify, req.public_key.to_vec());
+                match self.hold(of, &req.step, data)? {
+                    Piece::More(stream) => return Ok(Verified::more(stream)),
+                    Piece::All(data) => digest(ToSign::Data(&data))?,
+                }
+            }
+        };
+        let masks = masks(req.parameters);
+        if masks.is_empty() {
+            return Err(no_such_parameters());
+        }
+        let mut right = self.has(Fault::AnySignatureIsValid);
+        for mask in masks {
+            let mut verifier = PkeyCtx::new(&key).map_err(openssl_failed)?;
+            verifier.verify_init().map_err(openssl_failed)?;
+            prepare(&mut verifier, &key, req.parameters, mask)?;
+            // OpenSSL has an error for some that are wrong, and `false` for
+            // the rest.
+            let answer = verifier.verify(&digest, req.signature.unwrap_or_default());
+            right |= answer.unwrap_or(false);
+        }
+        Ok(Verified::new(right))
+    }
+
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        self.enter(ctx)?;
+        let mut store = self.store();
+        let (number, found) =
+            self.usable(&mut store, (id, key), CryptographicUsageMask::MAC_GENERATE)?;
+        if found.spec.class != KeyClass::Symmetric {
+            return Err(no_such_parameters());
+        }
+        let secret = found.material.clone();
+        drop(store);
+        let of = (Call::Mac, number.to_be_bytes().to_vec());
+        match self.hold(of, &req.step, req.data)? {
+            Piece::More(stream) => Ok(Maced::more(stream)),
+            Piece::All(data) => Ok(Maced::new(hmac(&secret, req.parameters, &data)?)),
+        }
+    }
+
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        self.enter(ctx)?;
+        let mut store = self.store();
+        let (number, found) =
+            self.usable(&mut store, (id, key), CryptographicUsageMask::MAC_VERIFY)?;
+        if found.spec.class != KeyClass::Symmetric {
+            return Err(no_such_parameters());
+        }
+        let secret = found.material.clone();
+        drop(store);
+        let of = (Call::VerifyMac, number.to_be_bytes().to_vec());
+        match self.hold(of, &req.step, req.data)? {
+            Piece::More(stream) => Ok(Verified::more(stream)),
+            Piece::All(data) => {
+                let right = hmac(&secret, req.parameters, &data)?;
+                let given = req.mac.unwrap_or_default();
+                let same = given.len() == right.len() && openssl::memcmp::eq(given, &right);
+                Ok(Verified::new(same || self.has(Fault::AnyMacIsValid)))
+            }
+        }
     }
 
     fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {

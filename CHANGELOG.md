@@ -289,3 +289,12 @@ released yet.
 - A call that waited for its place and has less than a tenth of
   `plugin.timeout_seconds` left is answered *Server Limit Exceeded*, and is
   not sent.
+- **Contract 0.2** (decision 0032): five calls more, `create_key_pair`,
+  `sign`, `verify`, `mac` and `verify_mac`, each declared on its own, with
+  their gRPC messages. No call of 0.1 changes. The server works with a
+  plugin process of 0.1, and offers nothing of what is new with it; a
+  plugin of 0.2 does not work with a server of 0.1. A plugin in Rust is
+  compiled again and changes nothing. The checker has two checks more, 12
+  and 13, and holds a backend that keeps the usage mask to show it. `Debug`
+  of `Crypt` and `Crypted` no longer shows the IV and the tag. The server
+  asks no plugin for the new calls yet.

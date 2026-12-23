@@ -474,6 +474,37 @@ pub mod create_key_reply {
         Created(super::Created),
     }
 }
+/// Creates a key pair. Since 0.2. The identifier and the rest are of the
+/// private key, which is the one key of the backend there is for the server.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CreateKeyPairRequest {
+    /// Who asks.
+    #[prost(message, optional, tag = "1")]
+    pub context: ::core::option::Option<Context>,
+    /// What to create.
+    #[prost(message, optional, tag = "4")]
+    pub create: ::core::option::Option<CreateKey>,
+}
+/// The new pair, or none. Since 0.2.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreateKeyPairReply {
+    /// One of the two.
+    #[prost(oneof = "create_key_pair_reply::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<create_key_pair_reply::Result>,
+}
+/// Nested message and enum types in `CreateKeyPairReply`.
+pub mod create_key_pair_reply {
+    /// One of the two.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Result {
+        /// The backend says no.
+        #[prost(message, tag = "1")]
+        Error(super::BackendError),
+        /// The private key, with the public one in its facts.
+        #[prost(message, tag = "2")]
+        Created(super::Created),
+    }
+}
 /// What key to keep.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ImportKey {
@@ -718,7 +749,7 @@ pub struct Crypt {
     #[prost(message, optional, tag = "7")]
     pub tag: ::core::option::Option<crate::secret::Secret>,
 }
-/// Which piece of the data a `Crypt` carries.
+/// Which piece of the data a request carries.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Step {
     /// One of the four.
@@ -860,6 +891,291 @@ pub struct Crypted {
     /// piece.
     #[prost(message, optional, tag = "4")]
     pub stream: ::core::option::Option<crate::secret::Secret>,
+}
+/// What is signed, or what a signature is of. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ToSign {
+    /// One of the two.
+    #[prost(oneof = "to_sign::Input", tags = "1, 2")]
+    pub input: ::core::option::Option<to_sign::Input>,
+}
+/// Nested message and enum types in `ToSign`.
+pub mod to_sign {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Input {
+        /// The data, which the backend hashes.
+        #[prost(message, tag = "1")]
+        Data(crate::secret::Secret),
+        /// The digest of the data, already made.
+        #[prost(message, tag = "2")]
+        Digest(crate::secret::Secret),
+    }
+}
+/// Signs with a private key. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SignRequest {
+    /// Who asks.
+    #[prost(message, optional, tag = "1")]
+    pub context: ::core::option::Option<Context>,
+    /// The identifier of the object.
+    #[prost(string, optional, tag = "2")]
+    pub id: ::core::option::Option<::prost::alloc::string::String>,
+    /// The reference.
+    #[prost(message, optional, tag = "3")]
+    pub key: ::core::option::Option<crate::secret::Secret>,
+    /// What to sign, and how.
+    #[prost(message, optional, tag = "4")]
+    pub sign: ::core::option::Option<Sign>,
+}
+/// What to sign, and how. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Sign {
+    /// The whole data, or one piece of long data.
+    #[prost(message, optional, tag = "1")]
+    pub step: ::core::option::Option<Step>,
+    /// How to sign: settled by the server, as the contract says.
+    #[prost(message, optional, tag = "2")]
+    pub parameters: ::core::option::Option<CryptographicParameters>,
+    /// What to sign.
+    #[prost(message, optional, tag = "3")]
+    pub input: ::core::option::Option<ToSign>,
+}
+/// The signature, or an error. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SignReply {
+    /// One of the two.
+    #[prost(oneof = "sign_reply::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<sign_reply::Result>,
+}
+/// Nested message and enum types in `SignReply`.
+pub mod sign_reply {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        /// The backend says no.
+        #[prost(message, tag = "1")]
+        Error(super::BackendError),
+        /// What signing gave.
+        #[prost(message, tag = "2")]
+        Signed(super::Signed),
+    }
+}
+/// What signing gave. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Signed {
+    /// One of the two.
+    #[prost(oneof = "signed::Outcome", tags = "1, 2")]
+    pub outcome: ::core::option::Option<signed::Outcome>,
+}
+/// Nested message and enum types in `Signed`.
+pub mod signed {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Outcome {
+        /// The signature.
+        #[prost(bytes, tag = "1")]
+        Signature(::prost::alloc::vec::Vec<u8>),
+        /// There is more data to come: the reference to give with the next
+        /// piece.
+        #[prost(message, tag = "2")]
+        Stream(crate::secret::Secret),
+    }
+}
+/// Verifies a signature with a public key. Since 0.2. It is about no key of
+/// the backend.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct VerifyRequest {
+    /// Who asks.
+    #[prost(message, optional, tag = "1")]
+    pub context: ::core::option::Option<Context>,
+    /// What to verify.
+    #[prost(message, optional, tag = "4")]
+    pub verify: ::core::option::Option<Verify>,
+}
+/// What to verify. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Verify {
+    /// The whole data, or one piece of long data.
+    #[prost(message, optional, tag = "1")]
+    pub step: ::core::option::Option<Step>,
+    /// The public key, as a DER SubjectPublicKeyInfo.
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub public_key: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// How it was signed: settled by the server, as the contract says.
+    #[prost(message, optional, tag = "3")]
+    pub parameters: ::core::option::Option<CryptographicParameters>,
+    /// What was signed.
+    #[prost(message, optional, tag = "4")]
+    pub input: ::core::option::Option<ToSign>,
+    /// The signature. Absent: there is more data to come.
+    #[prost(bytes = "vec", optional, tag = "5")]
+    pub signature: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+}
+/// Whether it is right, or an error. A signature that is wrong is not an
+/// error. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct VerifyReply {
+    /// One of the two.
+    #[prost(oneof = "verify_reply::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<verify_reply::Result>,
+}
+/// Nested message and enum types in `VerifyReply`.
+pub mod verify_reply {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        /// The backend says no.
+        #[prost(message, tag = "1")]
+        Error(super::BackendError),
+        /// What verifying gave.
+        #[prost(message, tag = "2")]
+        Verified(super::Verified),
+    }
+}
+/// What verifying a signature or a MAC gave. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Verified {
+    /// One of the two.
+    #[prost(oneof = "verified::Outcome", tags = "1, 2")]
+    pub outcome: ::core::option::Option<verified::Outcome>,
+}
+/// Nested message and enum types in `Verified`.
+pub mod verified {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Outcome {
+        /// Whether it is right.
+        #[prost(bool, tag = "1")]
+        Valid(bool),
+        /// There is more data to come: the reference to give with the next
+        /// piece.
+        #[prost(message, tag = "2")]
+        Stream(crate::secret::Secret),
+    }
+}
+/// Makes a MAC. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MacRequest {
+    /// Who asks.
+    #[prost(message, optional, tag = "1")]
+    pub context: ::core::option::Option<Context>,
+    /// The identifier of the object.
+    #[prost(string, optional, tag = "2")]
+    pub id: ::core::option::Option<::prost::alloc::string::String>,
+    /// The reference.
+    #[prost(message, optional, tag = "3")]
+    pub key: ::core::option::Option<crate::secret::Secret>,
+    /// The data, and which MAC.
+    #[prost(message, optional, tag = "4")]
+    pub mac: ::core::option::Option<Mac>,
+}
+/// The data, and which MAC. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Mac {
+    /// The whole data, or one piece of long data.
+    #[prost(message, optional, tag = "1")]
+    pub step: ::core::option::Option<Step>,
+    /// Which MAC: settled by the server, as the contract says.
+    #[prost(message, optional, tag = "2")]
+    pub parameters: ::core::option::Option<CryptographicParameters>,
+    /// The data.
+    #[prost(message, optional, tag = "3")]
+    pub data: ::core::option::Option<crate::secret::Secret>,
+}
+/// The MAC, or an error. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MacReply {
+    /// One of the two.
+    #[prost(oneof = "mac_reply::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<mac_reply::Result>,
+}
+/// Nested message and enum types in `MacReply`.
+pub mod mac_reply {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        /// The backend says no.
+        #[prost(message, tag = "1")]
+        Error(super::BackendError),
+        /// What it gave.
+        #[prost(message, tag = "2")]
+        Maced(super::Maced),
+    }
+}
+/// What making a MAC gave. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Maced {
+    /// One of the two.
+    #[prost(oneof = "maced::Outcome", tags = "1, 2")]
+    pub outcome: ::core::option::Option<maced::Outcome>,
+}
+/// Nested message and enum types in `Maced`.
+pub mod maced {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Outcome {
+        /// The MAC.
+        #[prost(message, tag = "1")]
+        Mac(crate::secret::Secret),
+        /// There is more data to come: the reference to give with the next
+        /// piece.
+        #[prost(message, tag = "2")]
+        Stream(crate::secret::Secret),
+    }
+}
+/// Verifies a MAC. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct VerifyMacRequest {
+    /// Who asks.
+    #[prost(message, optional, tag = "1")]
+    pub context: ::core::option::Option<Context>,
+    /// The identifier of the object.
+    #[prost(string, optional, tag = "2")]
+    pub id: ::core::option::Option<::prost::alloc::string::String>,
+    /// The reference.
+    #[prost(message, optional, tag = "3")]
+    pub key: ::core::option::Option<crate::secret::Secret>,
+    /// What to verify.
+    #[prost(message, optional, tag = "4")]
+    pub verify: ::core::option::Option<VerifyMac>,
+}
+/// What to verify. Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct VerifyMac {
+    /// The whole data, or one piece of long data.
+    #[prost(message, optional, tag = "1")]
+    pub step: ::core::option::Option<Step>,
+    /// Which MAC: settled by the server, as the contract says.
+    #[prost(message, optional, tag = "2")]
+    pub parameters: ::core::option::Option<CryptographicParameters>,
+    /// The data.
+    #[prost(message, optional, tag = "3")]
+    pub data: ::core::option::Option<crate::secret::Secret>,
+    /// The MAC to look at. Absent: there is more data to come.
+    #[prost(message, optional, tag = "4")]
+    pub mac: ::core::option::Option<crate::secret::Secret>,
+}
+/// Whether it is right, or an error. A MAC that is wrong is not an error.
+/// Since 0.2.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct VerifyMacReply {
+    /// One of the two.
+    #[prost(oneof = "verify_mac_reply::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<verify_mac_reply::Result>,
+}
+/// Nested message and enum types in `VerifyMacReply`.
+pub mod verify_mac_reply {
+    /// One of the two.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        /// The backend says no.
+        #[prost(message, tag = "1")]
+        Error(super::BackendError),
+        /// What verifying gave.
+        #[prost(message, tag = "2")]
+        Verified(super::Verified),
+    }
 }
 /// Asks for random bytes.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1236,6 +1552,16 @@ pub enum Call {
     FindKey = 7,
     /// `RefreshRef`.
     RefreshRef = 8,
+    /// `CreateKeyPair`. Since 0.2, as those below.
+    CreateKeyPair = 9,
+    /// `Sign`.
+    Sign = 10,
+    /// `Verify`.
+    Verify = 11,
+    /// `Mac`.
+    Mac = 12,
+    /// `VerifyMac`.
+    VerifyMac = 13,
 }
 impl Call {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1253,6 +1579,11 @@ impl Call {
             Self::ListKeys => "CALL_LIST_KEYS",
             Self::FindKey => "CALL_FIND_KEY",
             Self::RefreshRef => "CALL_REFRESH_REF",
+            Self::CreateKeyPair => "CALL_CREATE_KEY_PAIR",
+            Self::Sign => "CALL_SIGN",
+            Self::Verify => "CALL_VERIFY",
+            Self::Mac => "CALL_MAC",
+            Self::VerifyMac => "CALL_VERIFY_MAC",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1267,6 +1598,11 @@ impl Call {
             "CALL_LIST_KEYS" => Some(Self::ListKeys),
             "CALL_FIND_KEY" => Some(Self::FindKey),
             "CALL_REFRESH_REF" => Some(Self::RefreshRef),
+            "CALL_CREATE_KEY_PAIR" => Some(Self::CreateKeyPair),
+            "CALL_SIGN" => Some(Self::Sign),
+            "CALL_VERIFY" => Some(Self::Verify),
+            "CALL_MAC" => Some(Self::Mac),
+            "CALL_VERIFY_MAC" => Some(Self::VerifyMac),
             _ => None,
         }
     }

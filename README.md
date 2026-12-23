@@ -120,8 +120,9 @@ The contract a plugin is written against is the package `kmipkit-plugin`.
 a plugin that passes the checker.
 [`docs/contract.md`](docs/contract.md) describes the contract for a vendor, and its
 code has the exact text: `cargo doc --no-deps -p kmipkit-plugin --open`.
-Version 0.1 is closed: a change to it takes a written decision
-([decision 0009](docs/decisions/0009-contract-0-1-is-closed.md)).
+It is at version 0.2, and a change to it takes a written decision
+([0009](docs/decisions/0009-contract-0-1-is-closed.md) and
+[0032](docs/decisions/0032-contract-0-2.md)).
 [`docs/contract-notes.md`](docs/contract-notes.md) says what changed in it
 on the way, and why.
 

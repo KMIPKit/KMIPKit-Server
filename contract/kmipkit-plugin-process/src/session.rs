@@ -183,6 +183,33 @@ impl Session {
                     backend.crypt(ctx, &id, &key, &req.as_crypt())
                 })
             }
+            "CreateKeyPair" => {
+                call!(Changes CreateKeyPairRequest CreateKeyPairReply, |backend, ctx, req| {
+                    backend.create_key_pair(ctx, &req)
+                })
+            }
+            // Signatures and MACs change nothing, and are small: they need no
+            // more room than an answer without data has.
+            "Sign" => {
+                call!(Reads SignRequest SignReply, |backend, ctx, id, key, req| {
+                    backend.sign(ctx, &id, &key, &req.as_sign())
+                })
+            }
+            "Verify" => {
+                call!(Reads VerifyRequest VerifyReply, |backend, ctx, req| {
+                    backend.verify(ctx, &req.as_verify())
+                })
+            }
+            "Mac" => {
+                call!(Reads MacRequest MacReply, |backend, ctx, id, key, req| {
+                    backend.mac(ctx, &id, &key, &req.as_mac())
+                })
+            }
+            "VerifyMac" => {
+                call!(Reads VerifyMacRequest VerifyMacReply, |backend, ctx, id, key, req| {
+                    backend.verify_mac(ctx, &id, &key, &req.as_verify_mac())
+                })
+            }
             "Random" => {
                 call!(Gives RandomRequest RandomReply, |backend, ctx, bytes| {
                     backend.random(ctx, bytes)

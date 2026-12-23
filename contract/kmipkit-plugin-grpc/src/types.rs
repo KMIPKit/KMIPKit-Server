@@ -11,11 +11,15 @@ use kmipkit_plugin::{
     AttributeChange, BackendError, Call, Capabilities, Client, Config, Context, ContractVersion,
     CreateKey, Created, Crypt, Crypted, Cursor, DestroyKind, Destroyed, Direction, ErrorKind,
     Feature, Found, Health, ImportKey, KeyClass, KeyFacts, KeyPage, KeyRef, KeySpec, Listing,
-    LoadedLibrary, Material, MaterialForm, ObjectId, PluginInfo, RequestId, StateChange, Step,
-    Storage, StreamRef, Support, kmipkit,
+    LoadedLibrary, Mac, Maced, Material, MaterialForm, ObjectId, PluginInfo, RequestId, Sign,
+    Signed, StateChange, Step, Storage, StreamRef, Support, ToSign, Verified, Verify, VerifyMac,
+    kmipkit,
 };
 
-use crate::{OwnedContext, OwnedCrypt, WireError, proto};
+use crate::{
+    OwnedContext, OwnedCrypt, OwnedMac, OwnedSign, OwnedToSign, OwnedVerify, OwnedVerifyMac,
+    WireError, proto,
+};
 
 type Result<T> = std::result::Result<T, WireError>;
 
@@ -101,7 +105,10 @@ numbered! {
     Storage { Resident InReference }
     Listing { No Full Since }
     DestroyKind { Immediate Scheduled }
-    Call { CreateKey ImportKey ExportKey Crypt Random ListKeys FindKey RefreshRef }
+    Call {
+        CreateKey ImportKey ExportKey Crypt Random ListKeys FindKey RefreshRef CreateKeyPair Sign
+        Verify Mac VerifyMac
+    }
 }
 
 fn read_number<T: Numbered>(number: Option<i32>, field: &str) -> Result<T> {
@@ -866,6 +873,133 @@ impl Carried for Crypted {
         crypted.stream = message.stream.map(StreamRef::read).transpose()?;
         Ok(crypted)
     }
+}
+
+fn write_input(input: ToSign<'_>) -> Option<proto::ToSign> {
+    use proto::to_sign::Input as Said;
+    let bytes = |bytes: &[u8]| proto::Secret(bytes.to_vec().into());
+    let input = match input {
+        ToSign::Data(data) => Said::Data(bytes(data)),
+        ToSign::Digest(digest) => Said::Digest(bytes(digest)),
+    };
+    Some(proto::ToSign { input: Some(input) })
+}
+
+fn read_input(message: Option<proto::ToSign>, field: &str) -> Result<OwnedToSign> {
+    use proto::to_sign::Input as Said;
+    let message = need(message, field)?;
+    Ok(match need(message.input, field)? {
+        Said::Data(data) => OwnedToSign::Data(data.0),
+        Said::Digest(digest) => OwnedToSign::Digest(digest.0),
+    })
+}
+
+pub(crate) fn write_sign(sign: &Sign<'_>) -> Result<proto::Sign> {
+    Ok(proto::Sign {
+        step: Some(sign.step.clone().write()?),
+        parameters: Some(sign.parameters.clone().write()?),
+        input: write_input(sign.input),
+    })
+}
+
+pub(crate) fn read_sign(message: Option<proto::Sign>) -> Result<OwnedSign> {
+    let message = need(message, "sign")?;
+    Ok(OwnedSign {
+        step: read(message.step, "Sign.step")?,
+        parameters: read(message.parameters, "Sign.parameters")?,
+        input: read_input(message.input, "Sign.input")?,
+    })
+}
+
+pub(crate) fn write_verify(verify: &Verify<'_>) -> Result<proto::Verify> {
+    Ok(proto::Verify {
+        step: Some(verify.step.clone().write()?),
+        public_key: Some(verify.public_key.to_vec()),
+        parameters: Some(verify.parameters.clone().write()?),
+        input: write_input(verify.input),
+        signature: verify.signature.map(<[u8]>::to_vec),
+    })
+}
+
+pub(crate) fn read_verify(message: Option<proto::Verify>) -> Result<OwnedVerify> {
+    let message = need(message, "verify")?;
+    Ok(OwnedVerify {
+        step: read(message.step, "Verify.step")?,
+        public_key: need(message.public_key, "Verify.public_key")?,
+        parameters: read(message.parameters, "Verify.parameters")?,
+        input: read_input(message.input, "Verify.input")?,
+        signature: message.signature,
+    })
+}
+
+pub(crate) fn write_mac(mac: &Mac<'_>) -> Result<proto::Mac> {
+    Ok(proto::Mac {
+        step: Some(mac.step.clone().write()?),
+        parameters: Some(mac.parameters.clone().write()?),
+        data: borrowed(Some(mac.data)),
+    })
+}
+
+pub(crate) fn read_mac(message: Option<proto::Mac>) -> Result<OwnedMac> {
+    let message = need(message, "mac")?;
+    Ok(OwnedMac {
+        step: read(message.step, "Mac.step")?,
+        parameters: read(message.parameters, "Mac.parameters")?,
+        data: read(message.data, "Mac.data")?,
+    })
+}
+
+pub(crate) fn write_verify_mac(verify: &VerifyMac<'_>) -> Result<proto::VerifyMac> {
+    Ok(proto::VerifyMac {
+        step: Some(verify.step.clone().write()?),
+        parameters: Some(verify.parameters.clone().write()?),
+        data: borrowed(Some(verify.data)),
+        mac: borrowed(verify.mac),
+    })
+}
+
+pub(crate) fn read_verify_mac(message: Option<proto::VerifyMac>) -> Result<OwnedVerifyMac> {
+    let message = need(message, "verify")?;
+    Ok(OwnedVerifyMac {
+        step: read(message.step, "VerifyMac.step")?,
+        parameters: read(message.parameters, "VerifyMac.parameters")?,
+        data: read(message.data, "VerifyMac.data")?,
+        mac: inside(message.mac),
+    })
+}
+
+/// The answers of a call that takes long data: a result, or how to go on.
+macro_rules! in_pieces {
+    ($($answer:ident $module:ident ($field:ident $variant:ident $to:expr, $from:expr))*) => {$(
+        impl Carried for $answer {
+            type Message = proto::$answer;
+            fn write(self) -> Result<proto::$answer> {
+                use proto::$module::Outcome;
+                let outcome = match (self.$field, self.stream) {
+                    (Some(result), None) => Outcome::$variant($to(result)),
+                    (None, Some(stream)) => Outcome::Stream(stream.write()?),
+                    _ => return Err(WireError::new(concat!(
+                        "a ", stringify!($answer), " has a result or a stream, and one of the two"
+                    ))),
+                };
+                Ok(proto::$answer { outcome: Some(outcome) })
+            }
+            fn read(message: proto::$answer) -> Result<Self> {
+                use proto::$module::Outcome;
+                let outcome = need(message.outcome, concat!(stringify!($answer), ".outcome"))?;
+                Ok(match outcome {
+                    Outcome::$variant(result) => $answer::new($from(result)),
+                    Outcome::Stream(stream) => $answer::more(StreamRef::read(stream)?),
+                })
+            }
+        }
+    )*};
+}
+
+in_pieces! {
+    Signed signed (signature Signature std::convert::identity, std::convert::identity::<Vec<u8>>)
+    Verified verified (valid Valid std::convert::identity, std::convert::identity)
+    Maced maced (mac Mac proto::Secret, |mac: proto::Secret| mac.0)
 }
 
 // --- Listing --------------------------------------------------------------------

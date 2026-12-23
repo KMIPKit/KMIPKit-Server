@@ -117,7 +117,9 @@ impl Served {
 impl Drop for Served {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
+            // Waits for the listener to be closed: one that still is there takes
+            // a connection and resets it, and the test expects a refusal.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         }
         log::debug!("nobody listens at {}", self.socket.display());
     }
@@ -257,6 +259,21 @@ fn perform(state: &State, name: &str, request: &[u8]) -> Vec<u8> {
         }),
         "Crypt" => call!(CryptRequest CryptReply, |ctx, id, key, req| {
             backend().crypt(&ctx.as_context(), &id, &key, &req.as_crypt())
+        }),
+        "CreateKeyPair" => call!(CreateKeyPairRequest CreateKeyPairReply, |ctx, req| {
+            backend().create_key_pair(&ctx.as_context(), &req)
+        }),
+        "Sign" => call!(SignRequest SignReply, |ctx, id, key, req| {
+            backend().sign(&ctx.as_context(), &id, &key, &req.as_sign())
+        }),
+        "Verify" => call!(VerifyRequest VerifyReply, |ctx, req| {
+            backend().verify(&ctx.as_context(), &req.as_verify())
+        }),
+        "Mac" => call!(MacRequest MacReply, |ctx, id, key, req| {
+            backend().mac(&ctx.as_context(), &id, &key, &req.as_mac())
+        }),
+        "VerifyMac" => call!(VerifyMacRequest VerifyMacReply, |ctx, id, key, req| {
+            backend().verify_mac(&ctx.as_context(), &id, &key, &req.as_verify_mac())
         }),
         "Random" => call!(RandomRequest RandomReply, |ctx, bytes| {
             backend().random(&ctx.as_context(), bytes)
