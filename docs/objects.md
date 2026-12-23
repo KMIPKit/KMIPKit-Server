@@ -39,6 +39,10 @@ attributes; where they differ, this page says so.
   object does not have is not in the answer, and if none of those named
   exists the answer is the *Unique Identifier* alone (section 6.1.20).
   Their order means nothing (KMIP Profiles 2.1, section 4.1.2).
+- A batch whose *Batch Error Continuation Option* is *Undo* is undone
+  when an item fails, if every item before its last is one that can be:
+  what reads, and what changes the catalogue alone
+  ([decision 0024](decisions/0024-the-undo-of-a-batch.md)).
 - Each of them writes its line in the audit trail, with the object, also
   when it is refused. The line of a *Locate* names no object.
 

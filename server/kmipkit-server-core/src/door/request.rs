@@ -4,6 +4,7 @@
 //! and where they say nothing,
 //! `docs/decisions/0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md`.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +28,7 @@ use kmipkit::ttlv::{self, DecodeError, DecodeErrorKind, Limits, Ttlv, Value};
 use kmipkit_plugin::{Client, RequestId};
 
 use super::clients::Permissions;
+use crate::store::Object;
 
 /// The operations the door answers itself.
 pub const OPERATIONS: [Operation; 4] = [
@@ -56,6 +58,38 @@ pub trait Operations: Send + Sync {
         let _ = (call, refused);
         Ok(())
     }
+
+    /// Whether what `operation` does can be undone afterwards, whatever
+    /// it is asked: for a batch whose *Batch Error Continuation Option*
+    /// is *Undo* (decision 0024). An operation that changes nothing can.
+    fn undoes(&self, operation: Operation) -> bool {
+        let _ = operation;
+        false
+    }
+
+    /// Undoes what the items of a request of `client` changed, which
+    /// they wrote in [`Call::undo`]: all of it or nothing.
+    fn undo(&self, client: &str, request: RequestId, steps: &[Step]) -> Result<(), Refusal> {
+        let _ = (client, request);
+        match steps {
+            [] => Ok(()),
+            _ => Err(Refusal::new(
+                ResultReason::FeatureNotSupported,
+                "nothing here undoes a change",
+            )),
+        }
+    }
+}
+
+/// What an item of a batch changed in the catalogue, kept while the
+/// batch lasts in case it is undone.
+pub struct Step {
+    /// The operation that changed it, as the audit trail names it.
+    pub operation: String,
+    /// The object as it was.
+    pub before: Object,
+    /// The object as the item left it.
+    pub after: Object,
 }
 
 /// The rest of the core is shared with its own task.
@@ -70,6 +104,14 @@ impl<T: Operations + ?Sized> Operations for std::sync::Arc<T> {
 
     fn audit(&self, call: &Call<'_>, refused: Option<&Refusal>) -> Result<(), Refusal> {
         (**self).audit(call, refused)
+    }
+
+    fn undoes(&self, operation: Operation) -> bool {
+        (**self).undoes(operation)
+    }
+
+    fn undo(&self, client: &str, request: RequestId, steps: &[Step]) -> Result<(), Refusal> {
+        (**self).undo(client, request, steps)
     }
 }
 
@@ -109,6 +151,9 @@ pub struct Call<'a> {
     /// An operation that answers one writes it here. It starts empty in
     /// each request and is gone at its end.
     pub placeholder: &'a mut Option<String>,
+    /// Where an operation writes what it changed in the catalogue, when
+    /// the batch is to be undone if an item fails.
+    pub undo: Option<&'a RefCell<Vec<Step>>>,
     /// The response so far, and the *Maximum Response Size* of the request.
     so_far: &'a ResponseMessage,
     most: Option<i32>,
@@ -261,6 +306,32 @@ impl Responder {
                 .collect();
             return response;
         }
+        // *Undo* (KMIP 2.1, section 9.6: "If any operation in the request
+        // fails, then the server SHALL undo all the previous operations").
+        // What could not be undone is refused before anything is done,
+        // and not left half undone (decision 0024): every item but the
+        // last, which is never undone, has to be one that can.
+        let undo = on_error == Some(BatchErrorContinuationOption::Undo);
+        let last = request.batch_items.len().saturating_sub(1);
+        let cannot = request.batch_items[..last].iter().find(|item| {
+            let operation = item.operation.known();
+            operation.is_some_and(|operation| !self.undoes(operation))
+        });
+        if let Some(item) = cannot.filter(|_| undo) {
+            let operation = item.operation;
+            let why = format!(
+                "this server cannot undo {operation}: in a batch that is undone on error it can \
+                 only be the last item"
+            );
+            let refusal = Refusal::new(ResultReason::FeatureNotSupported, why);
+            response.batch_items = request
+                .batch_items
+                .iter()
+                .map(|item| failure(item, refusal.clone()))
+                .collect();
+            return response;
+        }
+        let steps = RefCell::new(Vec::new());
         // In the order of the request, always. *Batch Order Option* false
         // lets a server choose the order, and this is one (KMIP 2.1,
         // section 9.8); KMIP 3.0 has no other.
@@ -275,6 +346,7 @@ impl Responder {
                 request: number,
                 item,
                 placeholder: &mut placeholder,
+                undo: undo.then_some(&steps),
                 so_far: &response,
                 most: header.maximum_response_size,
             };
@@ -309,6 +381,26 @@ impl Responder {
                     break;
                 }
             }
+            if !answered.is_success() && undo {
+                let undone = self.operations.undo(client, number, &steps.borrow());
+                let earlier = response.batch_items.len() - 1;
+                match undone {
+                    // The items before it say so, each with the payload
+                    // it had, as the test cases BL-M-2 expect.
+                    Ok(()) => response.batch_items[..earlier].iter_mut().for_each(|item| {
+                        item.result_status = ResultStatus::OperationUndone.into();
+                    }),
+                    // They are done, and the client is told that they are.
+                    Err(refusal) => {
+                        log::error!("request {correlation}: the batch was not undone: {refusal:?}");
+                        let failed = &mut response.batch_items[earlier];
+                        let said = failed.result_message.take().unwrap_or_default();
+                        let why = "THE ITEMS BEFORE THIS ONE WERE NOT UNDONE";
+                        failed.result_message = Some(format!("{said}. {why}: {}", refusal.message));
+                    }
+                }
+                break;
+            }
             // *Stop* unless told: what follows a failure is not performed,
             // and has no response (KMIP 2.1, section 9.6: "If not
             // specified, then Stop is assumed").
@@ -317,6 +409,14 @@ impl Responder {
             }
         }
         response
+    }
+
+    /// Whether an item of this operation can be undone: one of the core
+    /// that says so, or one of the door that changes nothing. *Log* and
+    /// *Interop* leave a line that is not taken back.
+    fn undoes(&self, operation: Operation) -> bool {
+        matches!(operation, Operation::Query | Operation::DiscoverVersions)
+            || self.operations.undoes(operation)
     }
 
     /// One item: what is not written is denied, before anything is said
@@ -412,7 +512,12 @@ impl Responder {
                         streaming_capability: Some(false),
                         asynchronous_capability: Some(false),
                         attestation_capability: Some(false),
-                        batch_undo_capability: Some(false),
+                        // Whether a change can be undone depends on
+                        // the backend (decision 0024).
+                        batch_undo_capability: Some(
+                            self.operations.undoes(Operation::Activate)
+                                || self.operations.undoes(Operation::AddAttribute),
+                        ),
                         batch_continue_capability: Some(true),
                         ..CapabilityInformation::default()
                     }];
@@ -481,14 +586,6 @@ fn unsupported(request: &RequestMessage) -> Option<Refusal> {
             ResultReason::AuthenticationNotSuccessful,
             "this server takes no credentials in a request: a client is its certificate",
         ));
-    }
-    // KMIP 3.0, *Batch Error Continuation Option*: "If a server does not
-    // support the Undo capability and a client sends this option in a
-    // request, the request should be rejected as not supported". *Query*
-    // says so in every version: *Batch Undo Capability* false.
-    if header.batch_error_continuation_option == Some(BatchErrorContinuationOption::Undo.into()) {
-        let why = "this server does not undo the items of a batch";
-        return Some(Refusal::new(ResultReason::FeatureNotSupported, why));
     }
     if header.asynchronous_indicator == Some(AsynchronousIndicator::Mandatory.into()) {
         let why = "this server answers no request asynchronously";

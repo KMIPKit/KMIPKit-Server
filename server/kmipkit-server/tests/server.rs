@@ -547,8 +547,8 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
 /// The OASIS cases the server passes, of the profiles of KMIP 2.0, 2.1 and
 /// 3.0, played by `kmipkit-oasis-player` against the server with the
 /// software plugin: the Baseline Server but what registers a private key
-/// (BL-M-7, 9, 11 and 13) and what undoes a batch (BL-M-2); the twelve
-/// formats of a symmetric key, SKFF-M; and its life, SKLC-M.
+/// (BL-M-7, 9, 11 and 13); the twelve formats of a symmetric key, SKFF-M;
+/// and its life, SKLC-M.
 ///
 /// A name that ends in `{}` is played in each version, and another in its
 /// own. **SKFF-M-9-30 is not here**: it expects the answer of *Get
@@ -560,8 +560,9 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
 /// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
 /// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
 /// of the continuous integration sets both (`CONTRIBUTING.md`).
-const CASES: [&str; 25] = [
+const CASES: [&str; 26] = [
     "BL-M-1-{}",
+    "BL-M-2-{}",
     "BL-M-3-{}",
     "BL-M-4-{}",
     "BL-M-5-{}",

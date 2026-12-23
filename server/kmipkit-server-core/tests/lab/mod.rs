@@ -212,6 +212,14 @@ impl Lab {
         }
     }
 
+    /// The object as the catalogue has it.
+    pub fn stored(&self, id: &str) -> Object {
+        let id = kmipkit_server_core::store::ObjectId(id.to_owned());
+        let mut transaction = self.store.begin().unwrap();
+        let stored = transaction.object(Context::DEFAULT_TENANT, &id).unwrap();
+        stored.unwrap().object
+    }
+
     pub fn state(&self, id: &str) -> State {
         self.state_in(Version::V2_1, id)
     }

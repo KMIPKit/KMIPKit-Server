@@ -21,7 +21,7 @@ use kmipkit_plugin::{CreateKey, Created, ImportKey, KeyClass, KeyRef, KeySpec, O
 
 use super::{Core, TENANT, attributes, backend_refusal, catalogue_refusal, outcome};
 use super::{journal, material};
-use crate::door::{Call, seen};
+use crate::door::{Call, Step, seen};
 use crate::store::{Attribute, AuditLine, JournalKind, Object, StoreError, Stored};
 
 pub(super) fn refusal(reason: ResultReason, why: impl Into<String>) -> Refusal {
@@ -451,10 +451,23 @@ impl Core {
                     None => tx.delete_object(TENANT, stored.version, id)?,
                 }
                 tx.audit(TENANT, &[line(None)])?;
-                Ok(Ok(()))
+                // What a batch that is undone puts back (decision 0024).
+                // An object that is removed is not: the door lets that
+                // be the last item only.
+                Ok(Ok(object.clone().map(|after| Step {
+                    operation: call.item.operation.to_string(),
+                    before: stored.object.clone(),
+                    after,
+                })))
             });
             match done {
-                Ok(answer) => return answer,
+                Ok(Ok(step)) => {
+                    if let (Some(steps), Some(step)) = (call.undo, step) {
+                        steps.borrow_mut().push(step);
+                    }
+                    return Ok(());
+                }
+                Ok(Err(refused)) => return Err(refused),
                 // Nothing of the transaction was saved, its line neither.
                 Err(StoreError::NameTaken) => return self.answer(call, id, Err(name_taken())),
                 Err(StoreError::Busy) if Instant::now() < deadline => {

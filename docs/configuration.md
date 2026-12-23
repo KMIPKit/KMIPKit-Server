@@ -317,7 +317,7 @@ escaped: a client cannot write a line of its own in the log.
 | A request in another version, KMIP 1.x among them | *Unsupported Protocol Version*, in the nearest version the server speaks: 2.0 for KMIP 1.x. The connection stays open |
 | What is not a request | *Invalid Message*, in KMIP 2.0 if it does not say its version |
 | A batch | Its items in order. After a failure the batch stops, or goes on if the request says *Continue* |
-| *Batch Error Continuation Option* *Undo* | *Feature Not Supported*, and nothing is performed. *Query* says so: *Batch Undo Capability* is false |
+| *Batch Error Continuation Option* *Undo*, with an item before the last that cannot be undone | *Feature Not Supported*, and nothing is performed. What can be undone is in [decision 0024](decisions/0024-the-undo-of-a-batch.md): what changes nothing, and what changes the catalogue alone |
 | *Asynchronous Indicator* *Mandatory* | *Feature Not Supported* |
 | Credentials in the header | *Authentication Not Successful*: a client is its certificate, and a password nobody checks is not accepted |
 | A critical *Message Extension* | *Unknown Message Extension*, for every item of the request |
@@ -347,5 +347,7 @@ with it.
 - No list of revoked certificates. A client is taken out of the file.
 - One certificate, or one issuer and subject, per client.
 - No JSON, XML or HTTPS.
-- No credentials in a request, no asynchronous operations, no *Undo*.
+- No credentials in a request, no asynchronous operations.
+- No *Undo* of what reaches the backend: a key that is made, given or
+  destroyed, a state or an attribute the backend keeps.
 - Linux and other Unix systems only.
