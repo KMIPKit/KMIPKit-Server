@@ -250,12 +250,13 @@ same thing in several ways, or leave it to the key. A plugin sees one:
 | *Hashing Algorithm* | Always, but with Ed25519, which has its own | The same |
 | *Padding Method* | With RSA: `PKCS1 v1.5` or `PSS` | The same |
 | *Mask Generator*, with PSS | Always `MGF1` | The same |
-| *Mask Generator Hashing Algorithm*, with PSS | Always | If the client said it. Without it, take a mask with the *Hashing Algorithm* or with SHA-1 |
+| *Mask Generator Hashing Algorithm*, with PSS | Always | If the client said it, or if the server does not verify with SHA-1. Without it, take a mask with the *Hashing Algorithm* or with SHA-1 |
 | *Salt Length*, with PSS, in bytes | Always | If the client said it. Without it, take the length the signature has |
 
 - **What is signed is the data or its digest** (`ToSign`). The backend
   hashes the data. A digest comes whole and never in pieces, and one that
-  has not the length of its hash is `BadParameters`.
+  has not the length of its hash is `BadParameters`. The server looks at it
+  too, and at the salt of PSS, before it calls.
 - **A signature on a curve is the DER of `r` and `s`**, as in KMIP.
   PKCS#11 gives the two one after the other: the plugin converts.
 - **A wrong signature is an answer, not an error**: `Verified` with
@@ -521,7 +522,8 @@ create.
 11. The backend takes `max_concurrent` calls at the same time.
 12. A key pair signs, and its signatures verify and no others do. The
     checker looks at each signature with OpenSSL and the public key of the
-    pair, and gives the backend right and wrong ones. A private key that is
+    pair, and gives the backend right and wrong ones. A digest that has not
+    the length of its hash is not signed. A private key that is
     imported comes back the same when it is exported.
 13. A MAC is the right one, and no other verifies.
 

@@ -231,6 +231,7 @@ fn a_faulty_plugin_fails_the_same_checks_through_the_messages() {
         Fault::ListStopsEarly,
         Fault::OneCallAtATime,
         Fault::SignsWithoutDer,
+        Fault::SignsAnyDigest,
         Fault::AnySignatureIsValid,
         Fault::AnyMacIsValid,
     ] {

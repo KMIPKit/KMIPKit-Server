@@ -40,7 +40,7 @@ or neither is, whatever is cut in between ([`journal.md`](journal.md)).
 | What is wrong | The answer, in every version |
 |---|---|
 | Something of the first row is missing | *Invalid Field* |
-| Another algorithm, `ECDSA` too; a curve that is not P-256, P-384 or P-521; a length that is not that of the curve; the two keys say different things | *Invalid Attribute Value* |
+| Another algorithm; `ECDSA`, which is what the key does: it is made as `EC`; a curve that is not P-256, P-384 or P-521; a length that is not that of the curve; the two keys say different things | *Invalid Attribute Value* |
 | RSA longer than `key_pairs.rsa_max_bits` | *Server Limit Exceeded* |
 | A key the backend does not make | *Unsupported Cryptographic Parameters* |
 | A *Name* in the *Common Attributes*: it would be of two objects. Or a name that is taken | *Non Unique Name Attribute* |
@@ -55,6 +55,11 @@ state does not matter until it is destroyed ([`objects.md`](objects.md)).
 
 **A pair is two objects.** Each is activated, revoked and destroyed by
 itself. To destroy the public one touches nothing in the backend.
+
+**`ECDSA` and `EC`.** A key on a curve is of `EC`; `ECDSA` is what it does.
+*Register* and the *Cryptographic Parameters* take either name, because the
+key is there and says what it is: the object has `EC` as its *Cryptographic
+Algorithm* ([`objects.md`](objects.md)). *Create Key Pair* has nothing but the name, and takes `EC` alone.
 
 ## Which key
 
@@ -90,7 +95,7 @@ agree.
 | | What is needed | If it is not said |
 |---|---|---|
 | RSA | *Hashing Algorithm* and *Padding Method* (*PKCS1 v1.5* or *PSS*) | *Bad Cryptographic Parameters* |
-| RSA with PSS | *Mask Generator*, its *Hashing Algorithm* and the *Salt Length* | **To sign:** MGF1 with the hash of the data, and a salt as long as that hash. **To verify:** they are found in the signature |
+| RSA with PSS | *Mask Generator*, its *Hashing Algorithm* and the *Salt Length* | **To sign:** MGF1 with the hash of the data, and a salt as long as that hash. **To verify:** they are found in the signature; but the hash of the mask is that of the data if `signatures.verify_sha1` is `false` |
 | EC | *Hashing Algorithm*. The *Cryptographic Algorithm* may be `EC` or `ECDSA` | *Bad Cryptographic Parameters* |
 
 - **This is not the default KMIP writes for PSS**, which is a mask with
@@ -101,9 +106,11 @@ agree.
 | What is wrong | The answer, in every version |
 |---|---|
 | A hash, a padding or a size the server or the backend does not sign with | *Unsupported Cryptographic Parameters* |
+| A DSA key. The server keeps it and gives it, and that is all | *Unsupported Cryptographic Parameters* |
 | **To sign** with SHA-1 or MD5, or with an RSA key of less than 2048 bits | *Unsupported Cryptographic Parameters* |
 | To verify with MD5; or with SHA-1, if `signatures.verify_sha1` is `false` | *Unsupported Cryptographic Parameters* |
 | The parameters contradict each other, or are of another algorithm than the key | *Bad Cryptographic Parameters* |
+| **To sign** with PSS and a *Salt Length* that does not fit in the key: more than its bytes, less those of the hash, less 2 | *Bad Cryptographic Parameters* |
 | *Digested Data* whose length is not that of its hash | *Bad Cryptographic Parameters* |
 | *Digested Data* with *Data*, or in several requests | *Invalid Field* |
 | No *Data* and no *Digested Data*; no *Signature Data* to verify | *Invalid Message* |

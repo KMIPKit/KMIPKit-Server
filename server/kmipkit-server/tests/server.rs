@@ -1528,9 +1528,10 @@ fn the_plugin_and_the_journal_are_settings_like_any_other() {
         }
     }
     let largest = |value: &str| format!("{valid}key_pairs:\n  rsa_max_bits: {value}\n");
-    assert_eq!(folder.validate(&largest("2048")), None);
+    // The largest the server reads.
+    assert_eq!(folder.validate(&largest("8192")), None);
     folder.refused(
-        &largest("16385"),
+        &largest("8193"),
         "key_pairs.rsa_max_bits: must be a whole number",
     );
     let sha1 = |value: &str| format!("{valid}signatures:\n  verify_sha1: {value}\n");

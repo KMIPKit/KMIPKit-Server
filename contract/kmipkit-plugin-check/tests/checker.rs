@@ -151,6 +151,7 @@ fn each_fault_fails_its_check() {
             12,
             "does not verify with the public key",
         ),
+        (Fault::SignsAnyDigest, 12, "a digest of 20 bytes"),
         (Fault::AnySignatureIsValid, 12, "a bit changed is not valid"),
         (Fault::AnyMacIsValid, 13, "a bit changed is not valid"),
     ];

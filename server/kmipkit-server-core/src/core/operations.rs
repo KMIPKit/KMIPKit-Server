@@ -738,10 +738,17 @@ impl Core {
         // attributes the server sets.
         let mut asked = Vec::new();
         for attribute in &request.attributes {
+            let read = match attribute {
+                Given::CryptographicAlgorithm(named) => {
+                    Given::CryptographicAlgorithm(material::of_a_key(*named))
+                }
+                other => other.clone(),
+            };
             let mut same = said.iter().filter(|said| said.tag() == attribute.tag());
             match same.next() {
                 None => asked.push(attribute.clone()),
-                Some(first) if first == attribute || same.any(|said| said == attribute) => {}
+                Some(first) if [attribute, &read].contains(&first) => {}
+                Some(_) if same.any(|said| said == attribute) => {}
                 Some(_) => {
                     let name = attribute.tag();
                     let why = format!("the attribute {name} is not what the object says");

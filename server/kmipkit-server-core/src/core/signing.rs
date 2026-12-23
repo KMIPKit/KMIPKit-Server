@@ -58,6 +58,14 @@ const HASHES: [(HashingAlgorithm, i32); 10] = [
     (HashingAlgorithm::Sha3_512, 64),
 ];
 
+/// The bytes of a hash this server verifies with: SHA-1 too, which signs
+/// nothing.
+fn digest_bytes(hash: Enumerated<HashingAlgorithm>) -> Option<i32> {
+    let sha1 = [(HashingAlgorithm::Sha1, 20)];
+    let known = HASHES.iter().chain(&sha1).find(|(known, _)| hash == *known);
+    known.map(|(_, bytes)| *bytes)
+}
+
 /// The smallest RSA key that signs, in bits (NIST SP 800-131A Rev. 2,
 /// section 3).
 const RSA_SIGNS: i32 = 2048;
@@ -141,7 +149,9 @@ where
 ///   of the data, and the salt has its length. A client that wants others
 ///   says them. To verify, what is not said is left to the backend, which
 ///   finds it in the signature: the one of the test case CS-AC-M-2 is not
-///   by those defaults, and the case does not say it.
+///   by those defaults, and the case does not say it. But where SHA-1 is not
+///   verified (`sha1`), the mask is that of the hash of the data, so that no
+///   backend tries SHA-1.
 fn settled(
     said: &CryptographicParameters,
     kept: &[Given],
@@ -158,26 +168,23 @@ fn settled(
         Some((algorithm, padding, hash)) => (Some(algorithm), padding, hash),
         None => (None, None, None),
     };
-    // ECDSA is what a key on a curve does when it signs.
-    let field =
-        said.cryptographic_algorithm
-            .map(|named| match named == CryptographicAlgorithm::Ecdsa {
-                true => CryptographicAlgorithm::Ec.into(),
-                false => named,
-            });
+    let field = said.cryptographic_algorithm.map(material::of_a_key);
     let algorithm = one(field, algorithm, "Cryptographic Algorithm")?;
     let key = of_the_key.ok_or_else(|| catalogue_refusal("the key has no algorithm"))?;
     if algorithm.is_some_and(|named| named != key) {
         return Err(bad("the parameters name another algorithm than the key's"));
     }
+    // A DSA key is registered and given, and nothing else.
+    if ![CryptographicAlgorithm::Rsa, CryptographicAlgorithm::Ec].contains(&key) {
+        return Err(unsupported("this server signs with RSA and EC keys"));
+    }
 
     let hash = one(said.hashing_algorithm, hash, "Hashing Algorithm")?
         .ok_or_else(|| bad("a signature needs a Hashing Algorithm"))?;
     let length_of = |named: Enumerated<HashingAlgorithm>| {
-        let known = HASHES.iter().find(|(known, _)| named == *known);
-        match known {
-            Some((_, length)) => Ok(*length),
-            None if named == HashingAlgorithm::Sha1 && !signs && sha1 => Ok(20),
+        let taken = named != HashingAlgorithm::Sha1 || (!signs && sha1);
+        match digest_bytes(named).filter(|_| taken) {
+            Some(length) => Ok(length),
             None => {
                 let what = if signs { "sign" } else { "verify a signature" };
                 let why = format!("this server does not {what} with {named}");
@@ -211,18 +218,40 @@ fn settled(
     let padding = one(said.padding_method, padding, "Padding Method")?
         .ok_or_else(|| bad("a signature of RSA needs a Padding Method"))?;
     settled.padding_method = Some(padding);
-    if padding != PaddingMethod::Pss {
+    if padding == PaddingMethod::Pkcs1V1_5 {
         return Ok(settled);
+    }
+    if padding != PaddingMethod::Pss {
+        return Err(unsupported("RSA signs with PKCS1 v1.5 or PSS"));
     }
     // PKCS#1, appendix A.2.3: the one there is.
     if said.trailer_field.is_some_and(|field| field != 1) {
         return Err(unsupported("the Trailer Field of PSS is 1"));
     }
+    if said
+        .mask_generator
+        .is_some_and(|named| named != MaskGenerator::Mgf1)
+    {
+        return Err(unsupported("the Mask Generator of PSS is MGF1"));
+    }
     let mask = said.mask_generator_hashing_algorithm;
     mask.map(length_of).transpose()?;
-    settled.mask_generator = said.mask_generator.or(Some(MaskGenerator::Mgf1.into()));
-    settled.mask_generator_hashing_algorithm = mask.or(signs.then_some(hash));
+    settled.mask_generator = Some(MaskGenerator::Mgf1.into());
+    settled.mask_generator_hashing_algorithm = mask.or((signs || !sha1).then_some(hash));
     settled.salt_length = said.salt_length.or(signs.then_some(length));
+    // What does not fit is said before any data is taken: the backend would
+    // see it with the last piece (RFC 8017, section 9.1.1, step 3; the
+    // encoded message has the bits of the modulus less one).
+    if signs
+        && let (Some(salt), Some(bits)) = (settled.salt_length, first!(kept, CryptographicLength))
+    {
+        let most = (bits + 6) / 8 - length - 2;
+        if !(0..=most).contains(&salt) {
+            return Err(bad(format!(
+                "the Salt Length is from 0 to {most} with this key"
+            )));
+        }
+    }
     Ok(settled)
 }
 
@@ -504,9 +533,17 @@ impl Core {
         kept: &[Given],
         key: Key,
     ) -> Result<Work, Refusal> {
-        let settle = |said: &CryptographicParameters| match piece.what {
-            Use::Mac | Use::VerifyMac => settled_mac(said, kept, piece.what == Use::Mac),
-            what => settled(said, kept, what == Use::Sign, self.settings.verify_sha1),
+        let settle = |said: &CryptographicParameters| {
+            if matches!(piece.what, Use::Mac | Use::VerifyMac) {
+                return settled_mac(said, kept, piece.what == Use::Mac);
+            }
+            let signs = piece.what == Use::Sign;
+            let settled = settled(said, kept, signs, self.settings.verify_sha1)?;
+            let bytes = settled.hashing_algorithm.and_then(digest_bytes);
+            if asked.digested && bytes != i32::try_from(asked.data.len()).ok() {
+                return Err(bad("the Digested Data has not the length of its hash"));
+            }
+            Ok(settled)
         };
         let begun = self.take_stream(call, piece)?;
         let (parameters, proof) = match &begun {
@@ -814,7 +851,7 @@ mod tests {
         };
         assert_eq!(sign(&by_name, &rsa), Ok(of(Some(H::Sha384), Some(48))));
         // What is said is what is done.
-        let said = of(Some(H::Sha256), Some(222));
+        let said = of(Some(H::Sha256), Some(100));
         assert_eq!(sign(&said, &rsa), Ok(said.clone()));
         assert_eq!(verify(&said, &rsa), Ok(said.clone()));
         let other_field = Parameters {
@@ -823,8 +860,29 @@ mod tests {
         };
         let refused = Err(R::UnsupportedCryptographicParameters);
         assert_eq!(sign(&other_field, &rsa), refused);
-        // The mask is held to the same hashes.
+        // The mask is held to the same hashes, and to its one generator.
         assert_eq!(sign(&of(Some(H::Sha1), Some(20)), &rsa), refused);
+        let other_mask = Parameters {
+            mask_generator: Some(Enumerated::Unknown(99)),
+            ..pss.clone()
+        };
+        assert_eq!(sign(&other_mask, &rsa), refused);
+        assert_eq!(verify(&other_mask, &rsa), refused);
+        // Without SHA-1, the backend is not left to try it for the mask.
+        let of_the_data = settled(&pss, &rsa, false, false).ok();
+        assert_eq!(of_the_data, Some(of(Some(H::Sha384), None)));
+
+        // The longest salt is what the key leaves: 256 - 48 - 2 bytes, and
+        // in a key of a bit more than whole bytes, none of the last one.
+        let bad = Err(R::BadCryptographicParameters);
+        let odd = key(A::Rsa, 2049);
+        for key in [&rsa, &odd] {
+            let longest = of(Some(H::Sha384), Some(206));
+            assert_eq!(sign(&longest, key), Ok(longest.clone()));
+            for salt in [207, i32::MAX, -1] {
+                assert_eq!(sign(&of(Some(H::Sha384), Some(salt)), key), bad);
+            }
+        }
     }
 
     #[test]
@@ -865,6 +923,16 @@ mod tests {
             assert_eq!(verify(&with(hash), &rsa), not_done, "{hash:?}");
         }
         assert_eq!(sign(&named(S::DsaWithSha256), &rsa), not_done);
+        // The core refuses these itself, whatever its plugin would do.
+        let oaep = told(A::Rsa, H::Sha256, Some(P::Oaep));
+        for (said, key) in [
+            (told(A::Dsa, H::Sha256, None), key(A::Dsa, 2048)),
+            (told(A::Ed25519, H::Sha512, None), key(A::Ed25519, 256)),
+            (oaep, rsa.clone()),
+        ] {
+            assert_eq!(sign(&said, &key), not_done, "{said:?}");
+            assert_eq!(verify(&said, &key), not_done, "{said:?}");
+        }
         // SHA-1 is only verified, and only where the setting has it.
         for said in [with(H::Sha1), named(S::Sha1WithRsaEncryption)] {
             assert_eq!(sign(&said, &rsa), not_done);

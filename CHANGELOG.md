@@ -307,8 +307,9 @@ released yet.
 - *Register* and *Get* of private and public keys on P-256, P-384 and P-521,
   in their transparent formats, *PKCS#8* and *X.509*. **A public key on one
   of those curves whose point is not on it is now refused**; before, it was
-  kept without being read. *Cryptographic Domain Parameters* is an attribute
-  a client gives when it makes or registers a key, and not later.
+  kept without being read. A client may name such a key by `ECDSA` when it
+  registers it: the object says `EC`. *Cryptographic Domain Parameters* is
+  an attribute a client gives when it makes or registers a key, and not later.
 - ***MAC* and *MAC Verify*** in KMIP 2.0, 2.1 and 3.0 (decision 0034,
   [`docs/signatures.md`](docs/signatures.md#macs)). The software plugin has
   HMAC with SHA-224, SHA-256, SHA-384 and SHA-512, and makes and takes keys
