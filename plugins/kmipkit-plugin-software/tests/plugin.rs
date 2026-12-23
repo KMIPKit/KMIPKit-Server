@@ -1376,7 +1376,7 @@ fn what_a_request_cannot_ask() {
             "the tag of GCM",
         );
     }
-    for wrong in [0, 1, 12, 15, 17, 32] {
+    for wrong in [0, 1, 8, 11, 17, 32] {
         let tagged = none().tag_length(wrong);
         refused(
             "ChaCha20-Poly1305",
@@ -1384,6 +1384,27 @@ fn what_a_request_cannot_ask() {
             Bad,
             "the tag of Poly1305",
         );
+    }
+    // The first bytes of the tag, as many as are said: the cases
+    // CS-BC-M-CHACHA20POLY1305-1 of KMIP 2.0 and 2.1 verify 12.
+    {
+        let (object, poly, _) = key("ChaCha20-Poly1305");
+        let (whole, short) = (none(), none().tag_length(12));
+        let sealed = |parameters| {
+            let ask = Ask::encrypt(parameters, &data).iv(&[9; 12]);
+            ask.of(&*backend, object, poly).unwrap()
+        };
+        let (long, sealed) = (sealed(&whole).tag.unwrap(), sealed(&short));
+        let tag = sealed.tag.unwrap();
+        assert_eq!(tag, long[..12]);
+        let open = |tag: &[u8]| {
+            let ask = Ask::decrypt(&short, &sealed.data).iv(&[9; 12]).tag(tag);
+            ask.of(&*backend, object, poly)
+        };
+        assert_eq!(*open(&tag).unwrap().data, data);
+        let mut wrong = tag.clone();
+        wrong[11] ^= 1;
+        assert_eq!(kind(open(&wrong)), ErrorKind::CryptoFailure);
     }
     refused(
         "AES-CBC",

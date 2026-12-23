@@ -47,9 +47,11 @@ fn bad(detail: impl Into<String>) -> BackendError {
     error(ErrorKind::BadParameters, detail)
 }
 
-/// The bytes of the tag of GCM that the plugin takes: the lengths NIST SP
-/// 800-38D allows for any use. ChaCha20-Poly1305 has one, 16.
-const GCM_TAGS: std::ops::RangeInclusive<usize> = 12..=16;
+/// The bytes of the tag that the plugin takes. For GCM, the lengths NIST SP
+/// 800-38D allows for any use. ChaCha20-Poly1305 has a tag of 16 (RFC 8439),
+/// and the OASIS cases CS-BC-M-CHACHA20POLY1305-1 of KMIP 2.0 and 2.1 decrypt
+/// with its first 12: it is held to the same lengths.
+const TAGS: std::ops::RangeInclusive<usize> = 12..=16;
 /// The longest IV of GCM, in bytes: what OpenSSL takes.
 const GCM_MOST_IV: usize = 128;
 /// The IV the plugin chooses for GCM and for ChaCha20, in bytes.
@@ -164,24 +166,20 @@ pub(crate) fn plan(spec: &KeySpec, req: &Crypt<'_>) -> Result<Plan, BackendError
         Some(_) => return Err(bad("this cipher takes no padding")),
     };
 
-    let tag = match shape {
-        Shape::Gcm => Some(GCM_TAGS),
-        Shape::ChaCha20Poly1305 => Some(16..=16),
-        _ => None,
-    };
-    let tag = match (tag, parameters.tag_length) {
-        (None, None) => None,
-        (None, Some(_)) => return Err(bad("this cipher has no tag, and a tag length is given")),
-        (Some(_), None) => Some(16),
-        (Some(lengths), Some(bytes)) => Some(
+    let has_tag = matches!(shape, Shape::Gcm | Shape::ChaCha20Poly1305);
+    let tag = match (has_tag, parameters.tag_length) {
+        (false, None) => None,
+        (false, Some(_)) => return Err(bad("this cipher has no tag, and a tag length is given")),
+        (true, None) => Some(16),
+        (true, Some(bytes)) => Some(
             usize::try_from(bytes)
                 .ok()
-                .filter(|bytes| lengths.contains(bytes))
+                .filter(|bytes| TAGS.contains(bytes))
                 .ok_or_else(|| {
                     bad(format!(
                         "a tag of {bytes} bytes: this cipher takes from {} to {}",
-                        lengths.start(),
-                        lengths.end()
+                        TAGS.start(),
+                        TAGS.end()
                     ))
                 })?,
         ),
