@@ -53,8 +53,9 @@ docker compose --file deploy/compose.yaml down --volumes   # EVERYTHING GOES: ke
 
 - **The server**, in an image built from this repository
   ([`deploy/Dockerfile`](../deploy/Dockerfile)). It runs as the user 65532,
-  not root, with no capability of the system. The image has the program, its
-  licence, the C library and OpenSSL. It has no shell, and no secret.
+  not root, with no capability of the system. The image has the server, the
+  software plugin as a program of its own, their licence, the C library and
+  OpenSSL. It has no shell, and no secret.
 - **PostgreSQL 18**, the official image. It has no network: the server
   reaches it through a Unix socket in a volume the two share, with the
   password of `deploy/.env`.
@@ -121,9 +122,9 @@ kmipkit-server lab <lab file> <folder>
 3. It starts a server with them and with the software plugin.
 
 - **The lab file is a [configuration file](configuration.md) without what
-  the lab makes.** `clients` and `plugin` are refused, and `listen` has
-  `address` alone. Any other setting may be written, with the same meaning
-  and default.
+  the lab makes.** `clients` is refused, `listen` has `address` alone, and
+  `plugin` is only for [a plugin the lab starts](#a-plugin-the-lab-starts).
+  Any other setting may be written, with the same meaning and default.
 - **It listens on `127.0.0.1:5696`** unless `listen.address` says otherwise.
   If it is asked to listen beyond the machine it does, and warns each time.
 - **The four clients may ask for every operation**, *Obliterate* too. None
@@ -137,6 +138,36 @@ kmipkit-server lab <lab file> <folder>
   it, and `lab` does not open the catalogue of a server.
 - **Do not lose the folder and keep the catalogue**: without its master key
   no key opens. Throw both away.
+
+### A plugin the lab starts
+
+A lab can have its plugin in a process of its own, and start it. In the lab
+file:
+
+```yaml
+plugin:
+  name: acme
+  program: target/debug/kmipkit-acme
+  settings:
+    pin_file: /home/me/acme/pin
+```
+
+- **`program`** is the path of the plugin, from the folder of the lab file
+  unless it is whole. It is started with `--socket`, `--server-user` and
+  `--log-level`, which is what a plugin made with
+  [`kmipkit-plugin-process`](plugin-author.md) takes. The socket is in a
+  folder of its own in `/tmp`.
+- `name`, `settings` and `timeout_seconds` are those of any
+  [`plugin`](configuration.md#a-plugin-in-another-process). The software
+  plugin with no `settings` takes the master key of the lab: with
+  `name: software`, its program is `kmipkit-plugin-software`, of the package
+  `kmipkit-plugin-software-process`. The image has it in `/usr/local/bin`.
+- When the lab stops, it tells the plugin to stop and waits for it.
+
+**It is only for a lab.** `kmipkit-server run` refuses `program`. The plugin
+runs as the same user as the server, so nothing keeps one from the memory
+and the files of the other. If it falls, nobody starts it again. If the
+server is killed, it stays running.
 
 ## Using it
 
@@ -191,22 +222,76 @@ enrol, is in [`configuration.md`](configuration.md). The image runs it too:
 its entry point is the program, and what it reads is given to it in volumes.
 
 **Its memory has keys.** The server turns its own core dumps off when it
-starts, on Linux. Swap is of the machine: turn it off, or keep the service
-out of it. With systemd, in the unit of the server, and in that of a plugin
-that runs in a process of its own:
+starts, on Linux, and so does a plugin made with `kmipkit-plugin-process`.
+Swap is of the machine: turn it off, or keep the services out of it, as the
+units below do.
 
-```ini
-[Service]
-MemorySwapMax=0
-LimitCORE=0
+### With systemd
+
+Two units, for the server and for a plugin in a process of its own:
+
+| Unit | What it is |
+|---|---|
+| [`kmipkit-server.service`](../deploy/systemd/kmipkit-server.service) | The server, with `/etc/kmipkit-server/server.yaml` |
+| [`kmipkit-plugin-example.service`](../contract/kmipkit-plugin-example/systemd/kmipkit-plugin-example.service) | The [example plugin](plugin-author.md), which protects nothing. Copy it for yours, and change its name everywhere |
+
+Each side has its user, and they share the group of the socket:
+
+```bash
+sudo groupadd --system kmipkit-plugin
+sudo useradd --system --user-group --shell /usr/sbin/nologin kmipkit-server
+sudo useradd --system --gid kmipkit-plugin --shell /usr/sbin/nologin kmipkit-plugin-example
+sudo install kmipkit-server kmipkit-plugin-example /usr/local/bin
+sudo install --mode 644 kmipkit-server.service kmipkit-plugin-example.service /etc/systemd/system
+echo "SERVER_USER=$(id -u kmipkit-server)" | sudo tee /etc/kmipkit-plugin.env
 ```
 
-**A plugin in a process of its own** runs as another user. Start it before
-the server, which does not start without it. Its folder and its socket let
-in the user of the server through their group and nobody else.
-[`configuration.md`](configuration.md#a-plugin-in-another-process) has the
-settings, what is checked and what happens when it is down. There is none to
-install yet.
+`SERVER_USER` is the only user the plugin serves. In
+`/etc/kmipkit-server/server.yaml`, which is of the user `kmipkit-server` as
+every file it names:
+
+```yaml
+plugin:
+  name: example
+  process:
+    socket: /run/kmipkit-plugin-example/plugin.sock
+    user_id: 990    # what id -u kmipkit-plugin-example says
+  settings:
+    folder: /var/lib/kmipkit-plugin-example
+```
+
+```bash
+sudo systemctl enable --now kmipkit-plugin-example
+sudo systemctl enable --now kmipkit-server
+```
+
+- **The plugin starts first**: the server does not start without it. The
+  unit of the server knows it by the name `kmipkit-plugin.service`, which is
+  an alias in the unit of each plugin. A server has one plugin, and the
+  system does not enable a second with that name.
+- **A plugin that is started again is found by the server** in some seconds,
+  which goes on running.
+- **The server is not started again if it ends with an error.** That is how
+  it ends when the plugin refuses its settings, and a wrong PIN that is
+  tried many times locks a token. So it does when PostgreSQL is not there
+  yet: look at its log, and start it.
+- **What the units take away from both**: every capability, new privileges,
+  writing outside their own folders, the homes, the devices, the kernel, the
+  processes of others, core dumps and swap. **From the plugin, the network
+  too**: it has the socket and nothing else.
+- **Do not add `PrivateUsers=yes`**: each side would see the other as the
+  user 65534, and refuse it. Do not write a `.socket` unit either: the
+  server would find that root listens.
+- To stop, the plugin has 90 seconds: 30 for the calls under way, 10 for its
+  backend, and the rest for one that changes something and is slow. Then the
+  system kills it.
+- **There is no `MemoryMax=`.** With one, the system kills the plugin when it
+  passes it, though it is creating a key. Write it if you know what your
+  backend takes.
+
+The continuous integration installs both units and tries this.
+[`configuration.md`](configuration.md#a-plugin-in-another-process) has what
+the server checks of the plugin, and what happens when it is down.
 
 ## What it does
 

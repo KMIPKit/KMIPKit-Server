@@ -11,8 +11,10 @@
 //! certificates and master key are test ones, made by it.
 //! `kmipkit-server health <address>` says whether a server attends there,
 //! for whatever watches it. `docs/installation.md` has both.
+//! `kmipkit-server check-plugin <file>` checks the plugin of a file against
+//! the contract, through its process: `docs/plugin-author.md`.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
@@ -32,6 +34,7 @@ use crate::lab::Lab;
 mod config;
 mod lab;
 mod plugin;
+mod program;
 
 /// What the server says each time it starts, whatever the level of its log.
 const NOTICE: &str = "KMIPKit-Server is NOT FOR PRODUCTION: it has had no external audit, and it \
@@ -51,6 +54,7 @@ fn main() -> ExitCode {
             lab(Path::new(file), Path::new(folder))
         }
         ["health", address] => health(address),
+        ["check-plugin", file] => check_plugin(Path::new(file)),
         ["validate", file] => config::load(Path::new(file)).map(|_| println!("{file}: valid")),
         ["create-master-key", file] => create_master_key(file),
         _ => {
@@ -59,6 +63,7 @@ fn main() -> ExitCode {
             eprintln!("       kmipkit-server create-master-key <new file>");
             eprintln!("       kmipkit-server lab <lab file> <folder>");
             eprintln!("       kmipkit-server health <address and port>");
+            eprintln!("       kmipkit-server check-plugin <file with the block plugin>");
             return ExitCode::from(2);
         }
     };
@@ -96,10 +101,41 @@ fn health(address: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Plays the checker of the contract against the plugin of a file, as the
+/// server would reach it. It needs no catalogue, no certificate and no
+/// client. The checker makes keys in the backend, and destroys them.
+fn check_plugin(file: &Path) -> Result<(), String> {
+    let config = config::load_plugin(file)?;
+    log_from(log::LevelFilter::Info)?;
+    no_core_dumps();
+    let program = config.program.as_ref();
+    let _started = program
+        .map(|program| program.start(log::LevelFilter::Info, false))
+        .transpose()?;
+    let timeout = config
+        .timeout
+        .unwrap_or(kmipkit_server_core::core::Settings::default().call_timeout);
+    let name = &config.name;
+    let plugin = plugin::find(name, config.process.as_ref(), timeout)
+        .map_err(|error| format!("the plugin {name}: {error}"))?;
+    let settings = kmipkit_plugin::Config::new(config.settings.as_str());
+    let report = kmipkit_plugin_check::check(&*plugin, &settings);
+    println!("{report}");
+    match report.passed() {
+        true => Ok(()),
+        false => Err(format!("the plugin {name} does not keep the contract")),
+    }
+}
+
+fn log_from(level: log::LevelFilter) -> Result<(), String> {
+    log::set_logger(&Stderr).map_err(|error| error.to_string())?;
+    log::set_max_level(level);
+    Ok(())
+}
+
 /// Serves until it is told to stop.
 fn run(config: Config, in_lab: bool) -> Result<(), String> {
-    log::set_logger(&Stderr).map_err(|error| error.to_string())?;
-    log::set_max_level(config.log_level);
+    log_from(config.log_level)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
@@ -112,9 +148,14 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
     // Who the plugin is, then the catalogue, then the backend: a catalogue
     // that was made with another plugin stops the server here, before the
     // backend is touched, and none is made with a name nobody has.
-    let name = &config.plugin;
+    let name = &config.plugin.name;
     let timeout = config.core.call_timeout;
-    let plugin = plugin::find(name, config.plugin_process.as_ref(), timeout)
+    // Ended when everything below it is closed.
+    let program = config.plugin.program.as_ref();
+    let _started = program
+        .map(|program| program.start(config.log_level, true))
+        .transpose()?;
+    let plugin = plugin::find(name, config.plugin.process.as_ref(), timeout)
         .map_err(|error| format!("the plugin {name}: {error}"))?;
     // The catalogue of a lab is of a lab: neither does a server open it
     // with `run`, nor a lab that of a server.
@@ -124,7 +165,7 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
     };
     let catalogue = PgStore::open(&config.catalogue, &owner)
         .map_err(|error| format!("the catalogue: {error}"))?;
-    let backend = plugin::open(&*plugin, &config.plugin_settings)
+    let backend = plugin::open(&*plugin, &config.plugin.settings)
         .map_err(|error| format!("the plugin {name}: {error}"))?;
     let gate = Gate::new(backend);
     match gate.ask_health(timeout) {
@@ -194,7 +235,9 @@ impl log::Log for Stderr {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            eprintln!("{:5} {}", record.level(), record.args());
+            // A line that cannot be written is lost: `eprintln!` would panic,
+            // on a disk that is full, in the middle of a request.
+            writeln!(std::io::stderr(), "{:5} {}", record.level(), record.args()).ok();
         }
     }
 

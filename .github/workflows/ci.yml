@@ -61,9 +61,15 @@ jobs:
   # deploy/compose.yaml, started as docs/installation.md says. Against it are
   # played the OASIS cases and the battery of KMIPKit, and what they say
   # must be docs/conformance.md. The image is built here and stays here:
-  # nothing is pushed anywhere (decision 0027).
+  # nothing is pushed anywhere (decision 0027). Twice: with the software
+  # plugin compiled in, and with it in a process of its own that the lab
+  # starts (decision 0031). The page is the same.
   conformance:
-    name: conformance
+    name: conformance, the plugin ${{ matrix.plugin }}
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [compiled in, in a process]
     # By its number: with an OpenSSL older than 3.5 the battery has a check
     # less, and the page would be another.
     runs-on: ubuntu-26.04
@@ -86,6 +92,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: The lab starts its plugin
+        if: matrix.plugin == 'in a process'
+        run: |
+          printf '\nplugin:\n  name: software\n  program: /usr/local/bin/kmipkit-plugin-software\n' >> deploy/lab.yaml
       - name: Start the lab
         run: |
           (umask 077; echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)" > deploy/.env)
@@ -123,6 +133,8 @@ jobs:
           docker compose logs --no-log-prefix server > "$RUNNER_TEMP/server.log"
           grep --quiet '^THIS IS A LAB' "$RUNNER_TEMP/server.log"
           if grep '^ERROR' "$RUNNER_TEMP/server.log"; then exit 1; fi
+          processes="$(grep --count 'connected to the plugin software' "$RUNNER_TEMP/server.log" || true)"
+          test "$processes" = "${{ matrix.plugin == 'in a process' && 1 || 0 }}"
           open="$(docker compose exec -T postgres sh -c '
             PGPASSWORD="$(cat /run/secrets/postgres-password)" psql --username kmipkit \
               --tuples-only --no-align \
@@ -133,6 +145,112 @@ jobs:
         run: |
           docker compose ps --all
           docker compose logs --tail 200
+
+  # The units of systemd, with a real user for each side: what the tests,
+  # which have one user, cannot see. The example plugin and the server are
+  # installed as docs/installation.md says, in this machine and no other.
+  units:
+    name: systemd units
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build
+        run: cargo build --locked -p kmipkit-server -p kmipkit-plugin-example
+      - name: Install
+        run: |
+          sudo groupadd --system kmipkit-plugin
+          sudo useradd --system --user-group --shell /usr/sbin/nologin kmipkit-server
+          sudo useradd --system --gid kmipkit-plugin --shell /usr/sbin/nologin kmipkit-plugin-example
+          # In the group of the socket, and not the server.
+          sudo useradd --system --groups kmipkit-plugin --shell /usr/sbin/nologin another
+          sudo install target/debug/kmipkit-server target/debug/kmipkit-plugin-example /usr/local/bin
+          units="contract/kmipkit-plugin-example/systemd/kmipkit-plugin-example.service deploy/systemd/kmipkit-server.service"
+          sudo install --mode 644 $units /etc/systemd/system
+          echo "SERVER_USER=$(id -u kmipkit-server)" | sudo tee /etc/kmipkit-plugin.env
+          systemd-analyze verify $units
+          systemd-analyze security --offline=yes --threshold=15 $units
+      - name: Configure
+        run: |
+          cd "$(mktemp -d)"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
+            -keyout server.key -out server.pem 2>/dev/null
+          eval "$("$GITHUB_WORKSPACE/scripts/test-postgres.sh" start)"
+          password="${KMIPKIT_SERVER_TEST_POSTGRES#*kmipkit:}"
+          echo "::add-mask::${password%%@*}"
+          (umask 077; echo "${password%%@*}" > postgres-password)
+          cat > server.yaml <<END
+          listen:
+            address: 127.0.0.1:5696
+            certificate_file: server.pem
+            key_file: server.key
+            client_ca_file: server.pem
+          clients: []
+          catalogue:
+            host: 127.0.0.1
+            port: 55432
+            database: kmipkit
+            user: kmipkit
+            password_file: postgres-password
+          plugin:
+            name: example
+            process:
+              socket: /run/kmipkit-plugin-example/plugin.sock
+              user_id: $(id -u kmipkit-plugin-example)
+            settings:
+              folder: /var/lib/kmipkit-plugin-example
+          END
+          sudo install --directory --owner kmipkit-server --group kmipkit-server --mode 700 /etc/kmipkit-server
+          sudo install --owner kmipkit-server --group kmipkit-server --mode 600 -- * /etc/kmipkit-server
+      - name: The plugin starts, and the checker passes it as the user of the server
+        run: |
+          sudo systemctl enable --now kmipkit-plugin-example
+          sudo stat --format '%A %U %G %n' /run/kmipkit-plugin-example /run/kmipkit-plugin-example/plugin.sock | tee modes
+          grep '^drwxr-x--- kmipkit-plugin-example kmipkit-plugin ' modes
+          grep '^srw-rw---- kmipkit-plugin-example kmipkit-plugin ' modes
+          sudo setpriv --reuid kmipkit-server --regid kmipkit-server --groups "$(getent group kmipkit-plugin | cut -d: -f3)" \
+            kmipkit-server check-plugin /etc/kmipkit-server/server.yaml
+      - name: Another user of the group is refused, and one who is not in it does not get there
+        run: |
+          sudo install --owner another --mode 600 /etc/kmipkit-server/server.yaml /tmp/another.yaml
+          if sudo setpriv --reuid another --regid another --init-groups \
+            kmipkit-server check-plugin /tmp/another.yaml; then exit 1; fi
+          sudo journalctl --unit kmipkit-plugin-example | grep "of the user $(id -u another), who is not that of the server"
+          sudo install --mode 644 /etc/kmipkit-server/server.yaml /tmp/nobody.yaml
+          if sudo setpriv --reuid nobody --regid nogroup --clear-groups \
+            kmipkit-server check-plugin /tmp/nobody.yaml 2> said; then cat said; exit 1; fi
+          grep 'Permission denied' said
+      - name: The server starts after it, and lives through its restart
+        run: |
+          sudo systemctl start kmipkit-server
+          timeout 30 sh -c 'until kmipkit-server health 127.0.0.1:5696; do sleep 1; done'
+          for unit in kmipkit-server kmipkit-plugin-example; do
+            process="$(systemctl show --property MainPID --value "$unit")"
+            sudo grep '^Max core file size  *0  *0 ' "/proc/$process/limits"
+            test "$(cat "/sys/fs/cgroup/system.slice/$unit.service/memory.swap.max")" = 0
+          done
+          sudo systemctl restart kmipkit-plugin-example
+          timeout 60 sh -c 'until sudo journalctl --unit kmipkit-server | grep "the backend is well again"; do sleep 1; done'
+          kmipkit-server health 127.0.0.1:5696
+      - name: Both stop as they should
+        run: |
+          sudo systemctl stop kmipkit-server kmipkit-plugin-example
+          for unit in kmipkit-server kmipkit-plugin-example; do
+            test "$(systemctl show --property Result --value "$unit")" = success
+          done
+          sudo test ! -e /run/kmipkit-plugin-example
+          sudo journalctl --unit kmipkit-plugin-example | grep 'the backend is closed'
+      - name: The logs
+        if: failure()
+        run: |
+          sudo journalctl --no-pager --unit kmipkit-server --unit kmipkit-plugin-example | tail -200
+          sudo dmesg | tail -20
 
   # The Developer Certificate of Origin (CONTRIBUTING.md): every commit of
   # a pull request carries `Signed-off-by:` with the address of its author.
@@ -278,7 +396,7 @@ jobs:
   # job skipped (the sign-off outside a pull request) counts as passed.
   passed:
     name: CI passed
-    needs: [checks, conformance, sign-off, deny, msrv, cosmian, softhsm]
+    needs: [checks, conformance, units, sign-off, deny, msrv, cosmian, softhsm]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
