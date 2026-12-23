@@ -72,7 +72,9 @@ is built on, uses OpenSSL).
   decision too, with its record
   ([decision 0009](docs/decisions/0009-contract-0-1-is-closed.md)). It
   comes with its change in the checker, in the fake backend, in the
-  messages of gRPC and in [`docs/contract.md`](docs/contract.md).
+  messages of gRPC and in [`docs/contract.md`](docs/contract.md). A new call
+  has its entry in the table of `contract/kmipkit-plugin-process`
+  (`src/session.rs`), and a test fails without it.
 - Generated code is not edited. After a change of `plugin.proto`, whose head
   has the rules of its numbers,
   `KMIPKIT_GENERATE=1 cargo test -p kmipkit-plugin-grpc --test generated`
@@ -122,20 +124,17 @@ It fails if a case fails that is not in `conformance/expect-fail-*.txt`,
 or if one passes that is. A line is added to those files with a reason that
 cites the specification, and a decision record.
 
-**With the plugin in another process.** The page must come out the same. The
-tests have a process with the software plugin, which never ends by itself:
+**With the plugin in another process.** CI does it twice, the second time
+with this at the end of the lab file, and the page must come out the same:
 
-```bash
-mkdir -m 700 /tmp/kmipkit-plugin
-KMIPKIT_SERVER_TEST_SOCKET=/tmp/kmipkit-plugin/plugin.sock \
-  cargo test -p kmipkit-server --test server -- --ignored --exact plugin_process
+```yaml
+plugin:
+  name: software
+  program: /usr/local/bin/kmipkit-plugin-software
 ```
 
-Then `kmipkit-server run` with an empty catalogue and a configuration file
-that has the certificates of the folder of a lab, its four clients, each with
-the operations the server performs, and `plugin.process` with that socket and
-your own `id -u`. The path of the master key must be whole. A `lab` cannot do
-it: it makes its own plugin.
+It is the program of `cargo build -p kmipkit-plugin-software-process`
+([`docs/installation.md`](docs/installation.md#a-plugin-the-lab-starts)).
 
 `git config core.hooksPath .githooks` turns on a hook that runs the first
 two before each push.

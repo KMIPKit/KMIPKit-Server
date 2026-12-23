@@ -263,7 +263,24 @@ released yet.
   socket, whose path, owner and mode are checked, and whose other end must
   be of that user. If the plugin falls, hangs or answers what cannot be read,
   the server goes on, connects again by itself, and settles its journal
-  before it uses it. The library to write such a plugin is not there yet.
+  before it uses it.
+- **A plugin in a process of its own: its own side** (decision 0031). The
+  package `kmipkit-plugin-process` (Apache-2.0) makes a process of anything
+  written against the contract, with a `main` of one line. It serves the user
+  of the server and nobody else, one connection at a time; measures each
+  request before it reads it; and ends the calls under way before it closes
+  the backend. `kmipkit-plugin-example` is a whole plugin on it, and
+  [`docs/plugin-author.md`](docs/plugin-author.md) the guide, from an empty
+  folder.
+- `kmipkit-server check-plugin <file>` plays the checker of the contract
+  against a plugin, through its process.
+- Units of systemd for the server and for a plugin, each as a user of its
+  own ([`docs/installation.md`](docs/installation.md#with-systemd)).
+- A line of the log of the server that cannot be written, on a full disk for
+  one, is lost, and no longer ends the request or the thread that wrote it.
+- A lab may start a plugin itself: `plugin.program` in the lab file. The
+  software plugin is also a program, `kmipkit-plugin-software`, which the
+  image has.
 - The server has no core dumps, on Linux, whatever its plugin.
 - What a request leaves to the journal is looked at in the next pass, and
   not after `journal.interval_seconds`; and a backend that was down is not
