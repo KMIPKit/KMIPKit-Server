@@ -339,6 +339,7 @@ dependencies = [
  "kmipkit-server-core",
  "kmipkit-server-postgres",
  "log",
+ "openssl",
  "saphyr-parser",
  "serde_json",
  "signal-hook",

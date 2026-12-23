@@ -30,6 +30,9 @@ signal-hook = { version = "0.4", default-features = false }
 kmipkit-server-core = { path = "../kmipkit-server-core", features = ["testing"] }
 # A catalogue of its own for each test that starts the server.
 kmipkit-server-postgres = { path = "../kmipkit-server-postgres", features = ["testing"] }
+# Makes the private keys of the tests. In the build already, through the
+# core.
+openssl = "0.10"
 
 [lints]
 workspace = true
