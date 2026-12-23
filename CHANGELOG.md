@@ -254,3 +254,8 @@ released yet.
   xtask conformance` writes it, and the continuous integration checks it
   against the image. KMIPKit is taken at a later commit, whose player
   compares *Get Attribute List* in any order: SKFF-M-9 of KMIP 3.0 passes.
+- **The contract of the plugins as gRPC messages**, for a plugin in a
+  process of its own: the package `kmipkit-plugin-grpc` (Apache-2.0), with
+  `proto/plugin.proto` and the conversion to the types of the contract and
+  back (decision 0029). Nothing listens nor connects yet: a plugin is still
+  compiled in. The contract does not change.

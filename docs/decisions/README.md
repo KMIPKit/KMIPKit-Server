@@ -34,3 +34,4 @@ record supersedes the old one and both stay.
 | [0026](0026-encrypt-and-decrypt.md) | Encrypt and Decrypt | Accepted; point 4 replaced by 0028 |
 | [0027](0027-the-lab-and-its-image.md) | The lab, its image, and how conformance is shown | Accepted |
 | [0028](0028-a-key-that-is-not-active.md) | A key that is not Active | Accepted |
+| [0029](0029-the-messages-of-grpc.md) | The messages of gRPC | Accepted |

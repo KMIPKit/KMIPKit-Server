@@ -332,6 +332,34 @@ The contract allows it, and cannot protect the server from it.
 A plugin that cannot live with that runs the library in a process of its
 own. The contract is the same either way.
 
+## The contract as messages
+
+A plugin in a process of its own speaks with the server over a local
+socket, with gRPC. **The server does not do it yet**: today a plugin is
+compiled in. The messages are written, in the package
+`kmipkit-plugin-grpc`, for who wants to read them:
+[`plugin.proto`](../contract/kmipkit-plugin-grpc/proto/plugin.proto).
+
+They say this contract and nothing more. Each call has a request and an
+answer. What the messages have of their own:
+
+- **A greeting.** Each side says the versions of the contract it speaks. If
+  they have none in common, both say so there, and go no further.
+- **A deadline is the time that is left**, not a time of day.
+- **A field that is missing is an error**, never a zero or a `false`. So is
+  a value that is not known.
+- **What is secret is in a message `Secret`.** Do not print it, and erase it
+  when you are done. In Rust the package does both.
+- **A KMIP attribute is its TTLV**, with the version of KMIP it is written
+  in. Everything else is plain fields.
+- **A message has at most `max_message_bytes` and 4 MiB more.** The 4 MiB
+  are for all that is not data: the reference, the texts, the attributes, a
+  page of keys.
+
+A plugin in Rust writes the two traits, as always, and never sees a
+message. [Decision 0029](decisions/0029-the-messages-of-grpc.md) has the
+reasons.
+
 ## The checker
 
 `kmipkit-plugin-check` is the checker a plugin must pass. It takes a
