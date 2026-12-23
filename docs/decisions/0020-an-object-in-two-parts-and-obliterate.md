@@ -70,6 +70,8 @@ other format conversion MAY be supported" permits. One exception costs
 nothing: a symmetric key is given as *Raw* or as *Transparent Symmetric
 Key* whichever it came in, the two being the same bytes. The formats of
 keys, and the private keys, are the piece that follows.
+(No longer: [decision 0025](0025-the-formats-of-a-key.md) registers
+private keys and converts those of RSA and of DSA.)
 
 ### What the object says of itself
 

@@ -157,6 +157,8 @@ the key is not gone, and it opens again when the key file comes back.
 - A key larger than 65493 bytes is refused (`NoSpace`).
 - The plugin holds no private keys in this format. Class 2 of the record
   is kept for them.
+  (No longer: with [decision 0025](0025-the-formats-of-a-key.md) it keeps
+  RSA and DSA private keys, as class 2.)
 - The memory is not locked: that needs a call the project's code cannot
   make without `unsafe`. The plugin does not check that the owner of the
   master key file is the user it runs as, like the server with its other
