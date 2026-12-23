@@ -830,3 +830,29 @@ changed in the contract.
   again.** The design had one rule for every failure, to wait longer each
   time.
 - **An answer has a largest number of entries**, besides its size.
+
+### The plugin's side, when it came to serve them
+
+What `kmipkit-plugin-process` found
+([decision 0031](decisions/0031-a-plugin-in-another-process-its-own-side.md)).
+Nothing changed in the contract.
+
+- **A backend has no way to be told to stop a call.** A connection that ends
+  leaves its calls running, and the next one waits for them. A call that
+  never returns keeps the plugin until it is started again. **For contract
+  0.2:** a token in the `Context` that says the answer is not wanted any
+  more, which a backend that waits in pieces can look at.
+- **`open` has no deadline.** The message has none either: the server stops
+  waiting, and the plugin does not know when. **For contract 0.2:** one in
+  `Config`.
+- **Dropping a backend cannot fail.** One that could not log out of its
+  device has only its own log to say it.
+
+### Different from the design
+
+- **The units and the example are Apache-2.0 but for the one of the
+  server**, which is with the server (section 3.11 said all of them).
+- **The software plugin has a process too**, for whoever wants the master
+  key out of the server and for the continuous integration.
+- **`check-plugin`** is not in the design: the checker is a library, and an
+  author needs it through the socket.

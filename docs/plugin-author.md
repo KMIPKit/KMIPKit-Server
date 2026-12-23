@@ -1,0 +1,273 @@
+# Writing a plugin
+
+From an empty folder to a plugin that runs in a process of its own, passes
+the checker and serves keys to KMIPKit-Server.
+
+The plugin of this page is
+[`contract/kmipkit-plugin-example`](../contract/kmipkit-plugin-example/src/main.rs):
+some 250 lines in one file, under Apache-2.0, as all you need to write
+yours. Its backend is a folder with a file for each key. **It protects
+nothing**: it shows how a plugin is written, and is not for keys that
+matter.
+
+[`contract.md`](contract.md) has the rules a plugin keeps. Read it before you
+write one for a real backend.
+
+## Why a process of its own
+
+A plugin can be compiled into the server, or run apart. Apart:
+
+- A defect in it, or in the library of your HSM, does not reach the memory
+  of the server, nor makes it fall.
+- It runs as another user, and the system can take the network and the files
+  away from it.
+- It is a program of yours. It is not linked with the server, which is under
+  the AGPL, and everything it is built on is under Apache-2.0 or as
+  permissive. (This is not legal advice.)
+
+You write the same code either way: two traits.
+
+## 1. The folder
+
+You need Rust 1.94 or later, a C compiler, and OpenSSL 3 with its headers.
+Nothing is published yet, so the packages come from the repository.
+
+```bash
+cargo new kmipkit-acme
+cd kmipkit-acme
+```
+
+In `Cargo.toml`:
+
+```toml
+[dependencies]
+kmipkit-plugin = { git = "https://github.com/KMIPKit/KMIPKit-Server" }
+kmipkit-plugin-process = { git = "https://github.com/KMIPKit/KMIPKit-Server" }
+serde_json = "1"
+
+[dev-dependencies]
+kmipkit-plugin-check = { git = "https://github.com/KMIPKit/KMIPKit-Server" }
+```
+
+`Cargo.lock` keeps the commit you began with. The contract is version 0.1,
+and while it begins with 0 a new version may ask for changes in a plugin.
+
+Then put the example in the place of `src/main.rs`, and follow the page with
+it at hand:
+
+```bash
+curl --fail --output src/main.rs https://raw.githubusercontent.com/KMIPKit/KMIPKit-Server/main/contract/kmipkit-plugin-example/src/main.rs
+cargo test
+```
+
+The test is the checker, and it passes. From here on, change it into yours.
+
+## 2. `main`
+
+```rust
+fn main() -> ExitCode {
+    kmipkit_plugin_process::run(Example)
+}
+```
+
+That is the whole of the process. `run` reads the command line, makes the
+socket, lets in the server alone, and ends when it is told.
+[What it does](#what-the-library-does) is below.
+
+## 3. Who it is, and how it opens
+
+```rust
+impl Plugin for Example {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new("example", "KMIPKit", env!("CARGO_PKG_VERSION"))
+    }
+```
+
+**Choose the name once.** The catalogue of a server remembers it, and does
+not open with another.
+
+`open` receives the settings the operator wrote for your plugin, as JSON:
+
+```rust
+        let settings: serde_json::Value = serde_json::from_str(&config.settings)
+            .map_err(|_| wrong("the settings are not JSON"))?;
+```
+
+- Settings that are wrong answer `BadSettings`, and so does a PIN the device
+  refuses. The server does not try again by itself.
+- A backend that cannot be reached now is `Unavailable`. The server tries
+  again.
+- The process may be opened, closed and opened again many times: the server
+  does it each time it connects.
+- **Do not take a secret in the settings if you can help it.** They are in
+  the configuration file of the server. Take the path of a file that only
+  the user of the plugin can read.
+
+## 4. What it can do
+
+```rust
+        let mut capabilities = Capabilities::new(Storage::Resident, software, 8, 64 * 1024);
+```
+
+The keys live in the backend and not in the reference; it takes 8 calls at
+once, and up to 64 KiB of data in each. The optional calls are declared one
+by one, and the server does not send the others. They must be the same each
+time the backend is opened.
+
+## 5. The calls
+
+Four are required: `capabilities`, `health`, `describe_key` and
+`destroy_key`. The example has four more: `create_key`, `export_key`,
+`find_key` and `random`. It does not encrypt: `crypt` is yours to add, with
+the cryptography of your backend.
+
+What decides whether a plugin is right is what it does when something goes
+wrong:
+
+- **Look at the deadline first**, and give it to whatever you wait for: a
+  thread that is waiting cannot be cut.
+
+  ```rust
+  fn in_time(ctx: &Context<'_>) -> Result<(), BackendError> {
+  ```
+
+- **Say `OutcomeUnknown` when you do not know.** Any other error promises
+  that nothing changed. The example does it when a key is in its place and
+  the disk does not say that it will stay.
+- **A creation that is repeated creates nothing**, if your backend has
+  labels: `AlreadyExists`. The example writes the key under another name and
+  then gives it its own, which fails if there is one.
+- **A creation that is cut leaves nothing behind.** The process can be
+  killed at any line. The example takes away what one left when it opens: a
+  file with a key that nobody would destroy.
+- **A reference is for ever.** It holds nothing that changes at a restart,
+  and its first byte is the version of its format:
+
+  ```rust
+        let key = KeyRef([&[1], req.id.0.as_bytes()].concat());
+  ```
+
+- **An error is read by people**, in the log of the server. Put nothing
+  secret in it.
+
+## 6. The checker
+
+In a test, against your code:
+
+```rust
+        let report = check(&Example, &Config::new(settings));
+```
+
+And **through the process**, as the server will reach it. Build the server
+from a copy of the repository, and write a file `plugin.yaml` beside your
+`Cargo.toml`:
+
+```bash
+git clone https://github.com/KMIPKit/KMIPKit-Server
+cargo build --manifest-path KMIPKit-Server/Cargo.toml --package kmipkit-server
+cargo build
+mkdir -m 700 keys
+```
+
+```yaml
+plugin:
+  name: example
+  program: target/debug/kmipkit-acme
+  settings:
+    folder: keys
+```
+
+```bash
+KMIPKit-Server/target/debug/kmipkit-server check-plugin plugin.yaml
+```
+
+It starts your program where you are, plays the eleven checks over its
+socket, stops it and ends with 0 if none failed:
+
+```
+8 passed, 0 failed, 3 skipped
+```
+
+A check is skipped when the backend does not declare what it is about: the
+example does not encrypt, keeps no states and does not list its keys. **The
+checker creates keys and destroys them**: give it a backend for tests.
+
+For a plugin that is running already, write `process` with its socket and
+its user in the place of `program`
+([`configuration.md`](configuration.md#a-plugin-in-another-process)). It has
+one connection: stop the server first.
+
+## 7. A server with it
+
+The [lab](installation.md#from-the-sources) takes the same block, in its lab
+file. It starts your program, and ends it when it stops:
+
+```bash
+KMIPKit-Server/target/debug/kmipkit-server lab lab.yaml lab
+```
+
+**Only a lab does this.** Your program is then of the same user as the
+server, so nothing keeps one from the memory and the files of the other. If
+it falls, nobody starts it again. If the server is killed, it stays.
+
+## 8. Installing it
+
+With systemd, as a user of its own:
+[`installation.md`](installation.md#with-systemd) has the steps, and
+[`kmipkit-plugin-example.service`](../contract/kmipkit-plugin-example/systemd/kmipkit-plugin-example.service)
+is the unit to copy. Change its name everywhere. What yours may need besides:
+
+| Your backend | In the unit |
+|---|---|
+| Is in the network | Take out `PrivateNetwork=`, and write `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`. In `IPAddressAllow=`, its address. **`IPAddressDeny=any` stays**: without it every address is allowed |
+| Is a device of this machine | `PrivateDevices=no`, `DevicePolicy=closed` and `DeviceAllow=` for that device |
+| Has a library that makes code as it runs | `MemoryDenyWriteExecute=no`. Ask its author why first |
+
+Without systemd, start it before the server:
+
+```
+kmipkit-acme --socket <whole path> --server-user <number> [--log-level <level>]
+```
+
+`--socket` is in a folder of its own, which it makes if it is missing.
+`--server-user` is what `id -u` says of the user of the server. The group of
+the process must be one that the user of the server is in: the folder and
+the socket are of it.
+
+## What the library does
+
+[Decision 0031](decisions/0031-a-plugin-in-another-process-its-own-side.md)
+has the reasons.
+
+| When | What happens |
+|---|---|
+| Another user connects, though it is in the group | It is closed before a byte is read. The log says who |
+| A second connection comes | It waits up to 5 seconds for the first to end, and is closed |
+| The connection is cut | The calls under way end, the backend is closed, and then the next connection is served |
+| A request is too large, is broken or comes late | It does not reach your code |
+| More calls come than your `max_concurrent` | They wait, until little of their time is left. The server is told that you take 512 at most |
+| Your code panics | The server is told `OutcomeUnknown`. The log has the line of the code, and not the text of the panic. The process goes on |
+| `SIGTERM` | The calls under way have 30 seconds to end and be answered, and then the backend is closed. One that changes something and is slower is waited for, though its answer is lost. The library never cuts it. The system does: in the unit, 90 seconds after the `SIGTERM` |
+
+**What is left to you:**
+
+- **A call that never returns keeps its place, and at the end the whole
+  plugin**: no other connection is served while it runs. Give every wait a
+  limit.
+- **Your log.** The library writes no secret in it. Use the crate `log`, and
+  do not write a request. Not `eprintln!`, which panics when it cannot write.
+- **The memory you use.** What the contract gives in a `Secret` is erased
+  when it is dropped. The copies you make are yours to erase. Those of the
+  HTTP/2 library, of the kernel and of a library in C are out of reach: a
+  key that is exported stays for a while in the memory of the process. There
+  are no core dumps. Swap is turned off in the unit.
+- **Threads.** `Backend` is called from many at once.
+
+## In another language
+
+The messages are in
+[`plugin.proto`](../contract/kmipkit-plugin-grpc/proto/plugin.proto), under
+Apache-2.0, and [`contract.md`](contract.md#the-contract-as-messages) has
+what the server expects of the process. What the library above does is what
+yours has to do. `check-plugin` works with it, whatever it is written in;
+with `program`, it must take the three options of the command line.

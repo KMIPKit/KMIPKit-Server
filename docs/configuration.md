@@ -313,8 +313,9 @@ in it, or in the library of a vendor, does not reach the memory of the
 server ([decision 0030](decisions/0030-a-plugin-in-another-process.md)).
 The two speak over a Unix socket.
 
-**There is no such plugin to install yet.** The server's side is what is
-here. The library to write one, and an example, come next.
+[`installation.md`](installation.md#with-systemd) says how to install one,
+and [`plugin-author.md`](plugin-author.md) how to write it. The software
+plugin can run so too ([`plugin-software.md`](plugin-software.md#in-a-process-of-its-own)).
 
 ```yaml
 plugin:
@@ -341,7 +342,10 @@ keys travel in the clear in that socket.
   other process: write it whole.
 
 **What the server checks, each time it connects.** Any of them that is not
-so, and it does not connect:
+so, and it does not connect. `kmipkit-server check-plugin <file>` tries it
+with the block `plugin` of a file, and plays the checker of the contract
+against the plugin. **It creates keys and destroys them**: not with a
+backend in use.
 
 | What | What it must be |
 |---|---|
@@ -354,6 +358,10 @@ so, and it does not connect:
 So the user of the server must be in the group of the folder and of the
 socket. The two can be the same user only in a laboratory: nothing keeps
 one from the other then, and the log warns of it.
+
+The server does not start the plugin: the system does. Only a lab may be
+told the `program` of one
+([`installation.md`](installation.md#a-plugin-the-lab-starts)).
 
 **When the plugin is down:**
 
