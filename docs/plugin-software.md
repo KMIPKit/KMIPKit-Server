@@ -160,14 +160,16 @@ key before.
 |---|---|
 | Creates and imports symmetric keys | AES of 128, 192 and 256 bits; 3DES of 168 bits (three keys, 24 bytes); ChaCha20 and ChaCha20-Poly1305 of 256 bits |
 | Imports | Secret data and opaque objects, of at most 65493 bytes |
-| Imports private keys | RSA and DSA, as PKCS#8, which is the format of the contract. It answers the public key of each. It makes none, and does nothing with one |
+| Makes key pairs | RSA of 2048, 3072 and 4096 bits; EC on P-256, P-384 and P-521 |
+| Imports private keys | RSA, DSA, and EC on the same curves, as PKCS#8, which is the format of the contract. It answers the public key of each |
+| Signs and verifies | See "What it signs with". Whole data, long data in pieces, or a digest |
 | Exports | Any of them, in the clear, if it was made to leave |
 | Encrypts and decrypts | See the table below. Whole data, or long data in pieces |
 | Gives random bytes | From the generator of OpenSSL |
 | Makes a reference again | After the master key was replaced |
 
-It keeps a private key and gives it back, and that is all: it does not
-sign and does not decrypt with one. A PKCS#8 is opened with OpenSSL when
+It decrypts nothing with a private key, and it keeps a DSA key and gives it
+back, and that is all. A PKCS#8 is opened with OpenSSL when
 it is imported, and must be a key of the algorithm and the size the
 server says: what is not is refused, `BadParameters`. It keeps no labels, no
 states and no list of its keys: it stores nothing, and the catalogue is
@@ -200,6 +202,25 @@ the only place where a key is.
   ChaCha20-Poly1305 gives each piece back before the tag is checked. The
   server keeps those pieces, and a client gets none of them until the tag
   has verified ([`crypt.md`](crypt.md)).
+
+## What it signs with
+
+| Key | Signs | Verifies | How |
+|---|---|---|---|
+| RSA | 2048 to 8192 bits | 1024 to 8192 bits | *PKCS1 v1.5*, and *PSS* with MGF1 |
+| EC | P-256, P-384, P-521 | The same | ECDSA. The signature is the DER of its two numbers |
+
+- **The hashes** are SHA-224, SHA-256, SHA-384 and SHA-512, and to verify
+  SHA-1 too. The mask of PSS takes the same ones.
+- **To verify with PSS**, if the request does not say the length of the salt
+  it is read in the signature, and if it does not say the hash of the mask
+  that of the data is tried, and then SHA-1, which is what KMIP writes as
+  the default.
+- **Any hash goes with any curve.** One as long as the curve is the usual:
+  SHA-256 with P-256, SHA-384 with P-384, SHA-512 with P-521.
+- **All the rest is refused**, `UnsupportedParameters`: Ed25519, DSA,
+  secp256k1, P-224, MD5, SHA-3, and what KMIP 3.0 adds
+  ([decision 0033](decisions/0033-key-pairs-and-signatures.md)).
 
 ## What it answers when it refuses
 
