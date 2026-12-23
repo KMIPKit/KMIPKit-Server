@@ -249,8 +249,8 @@ released yet.
   allows it. The audit trail tells these uses apart: `success (Deactivated
   key)`. The lab gives the permission to nobody.
 - [`docs/conformance.md`](docs/conformance.md): which mandatory OASIS cases
-  pass, case by case, and why the others do not (48 of 49 in KMIP 2.0, 49 of
-  49 in 2.1, 51 of 58 in 3.0), and what the battery of KMIPKit says. `cargo
+  pass, case by case, and why the others do not (57 of 59 in KMIP 2.0, 58 of
+  59 in 2.1, 60 of 68 in 3.0), and what the battery of KMIPKit says. `cargo
   xtask conformance` writes it, and the continuous integration checks it
   against the image. KMIPKit is taken at a later commit, whose player
   compares *Get Attribute List* in any order: SKFF-M-9 of KMIP 3.0 passes.

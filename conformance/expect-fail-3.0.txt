@@ -16,3 +16,6 @@ BL-M-21-30 Users: it enters as BL-M-15-30 and asks Create Group (KMIP 3.0, secti
 
 # The draft against itself.
 BL-M-20-30 The case and the specification disagree. After an Obliterate the case expects Item Not Found of Get Attributes, and the specification says of what was obliterated: "Any attempt to reference an object with the Unique Identifier SHALL return an Object Not Found error" (KMIP 3.0, section 6.1.41); Item Not Found is not among the errors of Get Attributes (section 6.1.26.1). The server follows the specification: every step but that one passes (decision 0020)
+
+# The player.
+CS-AC-M-6-30 The player, not the server. The case asks a MAC, and then verifies `$MAC_DATA`; it does not write that symbol where the MAC came, so nothing says that they are the same. The player puts bytes of its own in place of a symbol nobody gave a value, "a reasonable appearing datum of the expected type" (KMIP Profiles 3.0, section 4), and the server answers Invalid, which is right. The MAC of the step before is the one of the case, and CS-AC-M-5 verifies that same one (decision 0034)

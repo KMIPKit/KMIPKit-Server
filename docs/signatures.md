@@ -138,8 +138,7 @@ same key.
   *Sign*; *MAC Verify* processes, as *Signature Verify*.
 - **Which MAC.** The one the *Cryptographic Algorithm* of the parameters
   names, those of the request or else of the key. If they name none, the one
-  the key is of. The other fields change nothing, but for a *Hashing
-  Algorithm* that is not that of the MAC, which is refused.
+  the key is of.
 - **Data in several requests** goes as for a signature, and the *MAC Data*
   to verify comes in any one of them.
 
@@ -147,6 +146,7 @@ same key.
 |---|---|
 | No MAC is named, or the server or the backend does not make it: HMAC with SHA-1 or MD5, a CMAC | *Bad Cryptographic Parameters* |
 | The key is of another MAC than the parameters name | *Bad Cryptographic Parameters* |
+| The parameters say another *Hashing Algorithm* than that of the MAC, or a *Block Cipher Mode*, a *Tag Length* or a *Context String* | *Bad Cryptographic Parameters* |
 | ***MAC*, with a key of less than 112 bits** | *Bad Cryptographic Parameters* |
 | No *Data*; no *MAC Data* to verify | *Invalid Message* |
 

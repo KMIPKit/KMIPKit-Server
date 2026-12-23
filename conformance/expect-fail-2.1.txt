@@ -1,0 +1,7 @@
+# The mandatory cases of KMIP 2.1 the server is played with
+# (docs/conformance.md) that do not pass, each with its reason: what
+# `--expect-fail` of kmipkit-oasis-player reads. One that passes fails the
+# run until its line is taken out. A new line cites the specification and
+# has a decision record (docs/decisions/0027-the-lab-and-its-image.md).
+
+CS-AC-M-6-21 The player, not the server. The case asks a MAC, and then verifies `$MAC_DATA`; it does not write that symbol where the MAC came, so nothing says that they are the same. The player puts bytes of its own in place of a symbol nobody gave a value, "a reasonable appearing datum of the expected type" (KMIP Profiles 2.1, section 4), and the server answers Invalid, which is right. The MAC of the step before is the one of the case, and CS-AC-M-5 verifies that same one (decision 0034)

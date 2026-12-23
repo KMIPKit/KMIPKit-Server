@@ -6,14 +6,15 @@
 //! look at a proof, and are one path.
 //!
 //! The backend signs and makes a MAC with the key it holds, and verifies a
-//! signature with the public key the catalogue keeps. The core says whether the key may be
-//! used (the module `crypt`), and settles how: KMIP lets a client write the
-//! same signature in several ways, and a plugin is told it in one
-//! ([`settled`] and [`settled_mac`], and the contract,
+//! signature with the public key the catalogue keeps. The core says whether
+//! the key may be used (the module `crypt`), and settles how: KMIP lets a
+//! client write the same signature in several ways, and a plugin is told it
+//! in one ([`settled`] and [`settled_mac`], and the contract,
 //! `kmipkit_plugin::Sign`).
 //!
-//! Nothing here writes the data, its digest, a signature or a MAC anywhere but in
-//! the call to the backend and in the answer: `Asked` is never formatted.
+//! Nothing here writes the data, its digest, a signature or a MAC anywhere
+//! but in the call to the backend and in the answer: `Asked` is never
+//! formatted.
 
 use std::time::Instant;
 
@@ -285,6 +286,15 @@ fn settled_mac(
     }
     if said.hashing_algorithm.is_some_and(|other| other != hash) {
         return Err(bad("the parameters name another hash than the MAC's"));
+    }
+    // These would make another MAC: a CMAC, a shorter one, one bound to a
+    // context. Asked and not done is refused, as in `settled`.
+    if said.block_cipher_mode.is_some()
+        || said.tag_length.is_some()
+        || said.context_string.is_some()
+    {
+        let why = "an HMAC has no Block Cipher Mode, Tag Length or Context String";
+        return Err(bad(why));
     }
     if makes && first!(kept, CryptographicLength).is_some_and(|bits| bits < MAC_MAKES) {
         let why = format!("a key makes a MAC from {MAC_MAKES} bits");
@@ -714,6 +724,7 @@ mod tests {
     use HashingAlgorithm as H;
     use PaddingMethod as P;
     use ResultReason as R;
+    use kmipkit::spec::BlockCipherMode;
 
     use super::*;
 
@@ -913,8 +924,18 @@ mod tests {
                 hashing_algorithm: Some(H::Sha512.into()),
                 ..mac(A::HmacSha256)
             };
+            let shorter = Parameters {
+                tag_length: Some(16),
+                ..mac(A::HmacSha256)
+            };
+            let cmac = Parameters {
+                block_cipher_mode: Some(BlockCipherMode::Cmac.into()),
+                ..mac(A::HmacSha256)
+            };
             for (said, key) in [
                 (&none, &aes),
+                (&shorter, &aes),
+                (&cmac, &aes),
                 (&mac(A::HmacSha1), &aes),
                 (&mac(A::HmacMd5), &aes),
                 (&mac(A::Aes), &aes),
