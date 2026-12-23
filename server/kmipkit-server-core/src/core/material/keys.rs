@@ -24,9 +24,10 @@
 //! - An RSA private key has two primes and passes `RSA_check_key`: its
 //!   primes are primes, their product is the modulus, and the exponents
 //!   and the three values of the Chinese remainder theorem are theirs.
-//! - A DSA key has the parameters of FIPS 186-4, section 4.1: `p` and `q`
-//!   prime, `q` a divisor of `p - 1`, `g` of order `q`; its private number
-//!   is between 0 and `q`, and its public one is of order `q` too.
+//! - A DSA key has parameters that make a group (FIPS 186-4, section
+//!   4.1): `p` and `q` prime, `q` a divisor of `p - 1`, `g` of order `q`;
+//!   its private number is between 0 and `q`, and its public one is of
+//!   order `q` too. The pairs of sizes of that section are not asked for.
 //! - What fails any of it is *Invalid Field*: "some data in the request
 //!   (other than an attribute value) has an invalid value" (KMIP 2.1,
 //!   section 11.46).

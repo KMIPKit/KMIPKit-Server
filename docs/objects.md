@@ -142,8 +142,9 @@ each row is the default one of KMIP for that key (section 4.26, table
   not read as that format, a *PKCS#8* that is encrypted, a number that is
   negative, an RSA key that does not pass the check of OpenSSL
   (`RSA_check_key`) or has more than two primes, a DSA key whose
-  parameters are not those of FIPS 186-4 or whose numbers are not of
-  their group, a public key that is in fact a private one.
+  parameters make no group (`p` and `q` prime, `q` a divisor of `p - 1`,
+  `g` of order `q`) or whose numbers are not of it, a public key that is
+  in fact a private one.
 - **What the request says of the key is what the key is.** A *Key Block*
   with another algorithm or another length than its key has is *Invalid
   Field*; an attribute of the request with another, *Invalid Attribute

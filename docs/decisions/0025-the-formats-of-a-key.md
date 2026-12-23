@@ -70,9 +70,11 @@ about what is converted.
      passes `RSA_check_key`. A key of three primes passes that check and
      is refused all the same: the transparent format has no place for
      the third.
-   - A DSA key has the parameters of FIPS 186-4, section 4.1: `p` and
-     `q` prime, `q` a divisor of `p - 1`, `g` and the public number of
-     order `q`, the private number between 0 and `q`.
+   - A DSA key has parameters that make a group, as FIPS 186-4, section
+     4.1, describes them: `p` and `q` prime, `q` a divisor of `p - 1`,
+     `g` and the public number of order `q`, the private number between
+     0 and `q`. The pairs of sizes of that section are not asked for:
+     BL-M-13 has a key of 512 bits.
    - A public key in *PKCS#1* or *X.509* is read as one: a private key
      in its place is refused.
    - A number is positive: a Big Integer of KMIP has a sign (section
