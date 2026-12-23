@@ -315,7 +315,8 @@ fn usable(call: &Call<'_>, object: &Object, direction: Direction) -> Result<Usab
     }
     let (kept, now) = (attributes::read_all(object)?, attributes::now());
     let state = attributes::state_at(object.state.known(), &kept, call.version, now);
-    let special = state_allows(call, state, &kept, direction == Direction::Encrypt)?;
+    // What is not known to process is held to the rule of what protects.
+    let special = state_allows(call, state, &kept, direction != Direction::Decrypt)?;
     // Section 4.40: before the Process Start Date nothing is processed.
     // Section 4.41: from the Protect Stop Date nothing is protected.
     let (needed, out_of_time) = match direction {
