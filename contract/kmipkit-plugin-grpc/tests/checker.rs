@@ -1,0 +1,195 @@
+//! The whole checker of the contract with every call and every answer gone
+//! through the bytes of a message: the plugin must not notice.
+
+use std::fmt::Debug;
+use std::time::Instant;
+
+use kmipkit_plugin::kmipkit::Secret;
+use kmipkit_plugin::{
+    AttributeChange, Backend, BackendError, CONTRACT, Capabilities, Config, Context, CreateKey,
+    Created, Crypt, Crypted, Cursor, Destroyed, Found, Health, ImportKey, KeyFacts, KeyPage,
+    KeyRef, Material, ObjectId, Plugin, PluginInfo, StateChange,
+};
+use kmipkit_plugin_check::{Outcome, check};
+use kmipkit_plugin_fake::{FakePlugin, Fault};
+use kmipkit_plugin_grpc::{WireError, agree, proto};
+use prost::Message;
+
+/// A message as the other side receives it.
+fn sent<M: Message + Default>(message: Result<M, WireError>) -> M {
+    let bytes = message.expect("the message is written").encode_to_vec();
+    M::decode(&bytes[..]).expect("the message is decoded")
+}
+
+fn read<T: Debug>(value: Result<T, WireError>) -> T {
+    value.expect("the message is read")
+}
+
+/// A plugin at the other end of a channel that is only its messages.
+struct Far(FakePlugin);
+
+impl Plugin for Far {
+    fn info(&self) -> PluginInfo {
+        let theirs = read(sent(proto::GreetRequest::new()).read());
+        assert_eq!(agree(&self.0.info().contract, &theirs), Ok(CONTRACT));
+        let info = read(sent(proto::GreetReply::new(self.0.info())).read());
+        assert_eq!(agree(&[CONTRACT], &info.contract), Ok(CONTRACT));
+        info
+    }
+
+    fn open(&self, config: &Config) -> Result<Box<dyn Backend>, BackendError> {
+        let config = read(sent(proto::OpenRequest::new(config)).read());
+        let (opened, backend) = match self.0.open(&config) {
+            Ok(backend) => (Ok(()), Some(backend)),
+            Err(error) => (Err(error), None),
+        };
+        read(sent(proto::OpenReply::new(opened)).read())?;
+        Ok(Box::new(FarBackend(backend.unwrap())))
+    }
+}
+
+struct FarBackend(Box<dyn Backend>);
+
+/// A call: the request there, the call of the backend, and the answer back.
+macro_rules! call {
+    ($self:ident.$call:ident($ctx:ident $(, $arg:ident)*) $request:ident $reply:ident) => {{
+        let (ctx, $($arg),*) = read(sent(proto::$request::new($ctx $(, $arg)*)).read());
+        let answer = $self.0.$call(&ctx.as_context() $(, &$arg)*);
+        read(sent(proto::$reply::new(answer)).read())
+    }};
+}
+
+impl Backend for FarBackend {
+    fn capabilities(&self) -> Capabilities {
+        read(sent(proto::CapabilitiesReply::new(self.0.capabilities())).read())
+    }
+    fn health(&self, deadline: Instant) -> Health {
+        let deadline = read(sent(Ok(proto::HealthRequest::new(deadline))).read());
+        read(sent(proto::HealthReply::new(self.0.health(deadline))).read())
+    }
+    fn describe_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<KeyFacts, BackendError> {
+        call!(self.describe_key(ctx, id, key) DescribeKeyRequest DescribeKeyReply)
+    }
+    fn destroy_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Destroyed, BackendError> {
+        call!(self.destroy_key(ctx, id, key) DestroyKeyRequest DestroyKeyReply)
+    }
+    fn create_key(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        call!(self.create_key(ctx, req) CreateKeyRequest CreateKeyReply)
+    }
+    fn import_key(&self, ctx: &Context<'_>, req: &ImportKey) -> Result<Created, BackendError> {
+        call!(self.import_key(ctx, req) ImportKeyRequest ImportKeyReply)
+    }
+    fn export_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Material, BackendError> {
+        call!(self.export_key(ctx, id, key) ExportKeyRequest ExportKeyReply)
+    }
+    fn set_state(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        change: &StateChange,
+    ) -> Result<(), BackendError> {
+        call!(self.set_state(ctx, id, key, change) SetStateRequest SetStateReply)
+    }
+    fn set_attributes(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        change: &AttributeChange,
+    ) -> Result<(), BackendError> {
+        call!(self.set_attributes(ctx, id, key, change) SetAttributesRequest SetAttributesReply)
+    }
+    fn crypt(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Crypt<'_>,
+    ) -> Result<Crypted, BackendError> {
+        let (ctx, id, key, req) = read(sent(proto::CryptRequest::new(ctx, id, key, req)).read());
+        let answer = self.0.crypt(&ctx.as_context(), &id, &key, &req.as_crypt());
+        read(sent(proto::CryptReply::new(answer)).read())
+    }
+    fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
+        let (ctx, bytes) = read(sent(proto::RandomRequest::new(ctx, bytes)).read());
+        let answer = self.0.random(&ctx.as_context(), bytes);
+        read(sent(proto::RandomReply::new(answer)).read())
+    }
+    fn list_keys(
+        &self,
+        ctx: &Context<'_>,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<KeyPage, BackendError> {
+        let request = proto::ListKeysRequest::new(ctx, after, limit);
+        let (ctx, after, limit) = read(sent(request).read());
+        let answer = self.0.list_keys(&ctx.as_context(), after.as_ref(), limit);
+        read(sent(proto::ListKeysReply::new(answer)).read())
+    }
+    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
+        call!(self.find_key(ctx, id) FindKeyRequest FindKeyReply)
+    }
+    fn refresh_ref(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Option<KeyRef>, BackendError> {
+        call!(self.refresh_ref(ctx, id, key) RefreshRefRequest RefreshRefReply)
+    }
+}
+
+#[test]
+fn the_fake_passes_the_checker_through_the_messages() {
+    let report = check(&Far(FakePlugin::new()), &Config::new("{}"));
+    assert_eq!(report.checks.len(), 11);
+    for check in &report.checks {
+        assert_eq!(check.outcome, Outcome::Passed, "{report}");
+        assert_eq!(check.notes, Vec::<String>::new(), "{report}");
+    }
+}
+
+/// The messages hide no defect of a plugin either.
+#[test]
+fn a_faulty_plugin_fails_the_same_checks_through_the_messages() {
+    let outcomes = |plugin: &dyn Plugin| -> Vec<bool> {
+        let report = check(plugin, &Config::new("{}"));
+        let failed = |outcome: &Outcome| matches!(outcome, Outcome::Failed(_));
+        report.checks.iter().map(|c| failed(&c.outcome)).collect()
+    };
+    for fault in [
+        Fault::ShortRandom,
+        Fault::SettingsAsInternal,
+        Fault::FactsDiffer,
+        Fault::ForgetsOnClose,
+        Fault::DuplicatesOnRepeat,
+        Fault::SecondDestroyFails,
+        Fault::DecryptsWrong,
+        Fault::Unwrapped,
+        Fault::IgnoresDeadline,
+        Fault::AnyStateChange,
+        Fault::ListStopsEarly,
+        Fault::OneCallAtATime,
+    ] {
+        let near = outcomes(&FakePlugin::new().with_fault(fault));
+        assert!(near.contains(&true), "{fault:?}");
+        let far = outcomes(&Far(FakePlugin::new().with_fault(fault)));
+        assert_eq!(near, far, "{fault:?}");
+    }
+}

@@ -1,0 +1,954 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Contract 0.1 between KMIPKit-Server and a plugin, as the messages of a
+// plugin that runs in a process of its own.
+//
+// The contract is the Rust package `kmipkit-plugin`: these messages say it
+// and add nothing to it (docs/decisions/0004 and 0029). What a call or a
+// field means is written there and in docs/contract.md. Here is only what
+// the messages need besides.
+//
+// They travel over a local socket and never over a network: keys and data
+// are in the clear in them.
+//
+// RULES OF READING
+//
+// - Nothing is assumed. A field that the contract always has and the message
+//   does not is an error, never a zero, an empty text or a `false`. So every
+//   field of a number, a text or bytes is `optional`, to tell "absent" from
+//   "zero". A comment says which fields may really be absent.
+// - A value of an enumeration that the reader does not know is an error. So
+//   is a `oneof` with nothing in it: an answer that is not there is not a
+//   success.
+// - A field the reader does not know is ignored. What cannot be ignored
+//   safely comes with the name of a feature in `Context.must`, as in the
+//   contract.
+// - A number that is of KMIP (an algorithm, a mask, a tag) is the number of
+//   the KMIP specification. One that the reader does not know is kept, where
+//   the contract keeps it.
+//
+// RULES OF NUMBERING
+//
+// 1. The number and the type of a field, and the number of a value, never
+//    change. What is taken away leaves its number and its name `reserved`.
+// 2. What a later contract adds takes the next free number of its message,
+//    and its comment says since which version. Its reader does not ask for
+//    it from a side that speaks an older one.
+// 3. In every request about a key 1 is the context, 2 the identifier and 3
+//    the reference; what is only of that call starts at 4. A request
+//    without one of them does not use its number.
+// 4. In every answer that can be an error, 1 is the error and 2 the answer.
+// 5. In every enumeration 0 is `UNSPECIFIED`, which nobody sends.
+// 6. `Greet` and its messages are for ever: two sides of any two versions
+//    understand them. If a contract ever has to break the others, they move
+//    to a package with its number, and `Greet` stays here.
+syntax = "proto3";
+
+package kmipkit.plugin;
+
+// A plugin in a process of its own. Each call is a call of the traits
+// `Plugin` and `Backend`; `Greet` is `Plugin::info`, and `Close` is what
+// dropping the backend is in Rust.
+service Plugin {
+  // Always the first call of a connection. Each side says the versions of
+  // the contract it speaks. If they have none in common, both know it here,
+  // and no other call is made.
+  rpc Greet(GreetRequest) returns (GreetReply);
+  // Opens the backend. The calls below are about the backend that is open.
+  rpc Open(OpenRequest) returns (OpenReply);
+  // Closes the backend. Closing one that is not open is not an error.
+  rpc Close(CloseRequest) returns (CloseReply);
+  // What the backend can do.
+  rpc Capabilities(CapabilitiesRequest) returns (CapabilitiesReply);
+  // How the backend is.
+  rpc Health(HealthRequest) returns (HealthReply);
+  // What is really behind a reference.
+  rpc DescribeKey(DescribeKeyRequest) returns (DescribeKeyReply);
+  // Destroys a key.
+  rpc DestroyKey(DestroyKeyRequest) returns (DestroyKeyReply);
+  // Creates a key in the backend.
+  rpc CreateKey(CreateKeyRequest) returns (CreateKeyReply);
+  // Keeps a key made elsewhere.
+  rpc ImportKey(ImportKeyRequest) returns (ImportKeyReply);
+  // Gives the material of a key.
+  rpc ExportKey(ExportKeyRequest) returns (ExportKeyReply);
+  // Takes a change of state to a backend that has states of its own.
+  rpc SetState(SetStateRequest) returns (SetStateReply);
+  // Takes a change of attributes to a backend that keeps them.
+  rpc SetAttributes(SetAttributesRequest) returns (SetAttributesReply);
+  // Encrypts or decrypts with a key.
+  rpc Crypt(CryptRequest) returns (CryptReply);
+  // Gives random bytes from the backend.
+  rpc Random(RandomRequest) returns (RandomReply);
+  // Lists what is in the backend, a page at a time.
+  rpc ListKeys(ListKeysRequest) returns (ListKeysReply);
+  // Finds the keys that have a label.
+  rpc FindKey(FindKeyRequest) returns (FindKeyReply);
+  // Gives the newer reference of a key, if there is one.
+  rpc RefreshRef(RefreshRefRequest) returns (RefreshRefReply);
+}
+
+// --- What many messages use ---------------------------------------------------
+
+// Bytes that are never shown: a key, clear data, a password, or what only
+// the plugin understands and may be a wrapped key. They are apart from the
+// other bytes so that a program treats every one of them alike: it does not
+// print them, and it erases them when it is done.
+//
+// `value` absent is no bytes, which is not the same as no `Secret`.
+message Secret {
+  bytes value = 1;
+}
+
+// Nothing more to say.
+message Done {}
+
+// How a backend says no. It travels in the answer, and not as a status of
+// gRPC: a status is about the channel, and does not say what the plugin
+// did.
+message BackendError {
+  // What went wrong.
+  optional ErrorKind kind = 1;
+  // The detail, for the log of the server. No secret.
+  optional string detail = 2;
+}
+
+// What went wrong in a backend. Every kind but `OUTCOME_UNKNOWN` promises
+// that the backend changed nothing. So a kind that is not here is not read
+// as another: nobody knows what it promises.
+enum ErrorKind {
+  // Not sent.
+  ERROR_KIND_UNSPECIFIED = 0;
+  // The backend does not have this call.
+  ERROR_KIND_NOT_SUPPORTED = 1;
+  // The call needs a feature the backend does not know.
+  ERROR_KIND_MUST_UNDERSTAND = 2;
+  // Not for this algorithm, size, mode or other parameter.
+  ERROR_KIND_UNSUPPORTED_PARAMETERS = 3;
+  // The parameters contradict each other or the key.
+  ERROR_KIND_BAD_PARAMETERS = 4;
+  // A rule of the backend itself forbids it.
+  ERROR_KIND_DENIED = 5;
+  // The state the key has in the backend does not allow it.
+  ERROR_KIND_WRONG_STATE = 6;
+  // The backend never gives the material of this key.
+  ERROR_KIND_NOT_EXTRACTABLE = 7;
+  // The backend has no key for this reference.
+  ERROR_KIND_KEY_NOT_FOUND = 8;
+  // The backend already has a key with this label.
+  ERROR_KIND_ALREADY_EXISTS = 9;
+  // No room for one more key, or for a message this large.
+  ERROR_KIND_NO_SPACE = 10;
+  // The backend cannot be reached, and did nothing.
+  ERROR_KIND_UNAVAILABLE = 11;
+  // Nobody knows whether the backend did it.
+  ERROR_KIND_OUTCOME_UNKNOWN = 12;
+  // The cryptographic operation itself failed.
+  ERROR_KIND_CRYPTO_FAILURE = 13;
+  // The settings of the plugin are wrong. Only `Open` answers it.
+  ERROR_KIND_BAD_SETTINGS = 14;
+  // Anything else.
+  ERROR_KIND_INTERNAL = 15;
+}
+
+// Who asks, and until when the answer is useful.
+message Context {
+  // The number of the request: 16 bytes.
+  optional bytes request = 1;
+  // The tenant.
+  optional string tenant = 2;
+  // The client that asks. Absent: the server itself.
+  Client client = 3;
+  // The time left until the deadline when the message was written, in
+  // nanoseconds. Zero: it had passed. It is not a time of day, which two
+  // processes may not agree on. The reader counts from the moment it reads
+  // the message, so it must read it as soon as it arrives. The deadline of
+  // gRPC is of the channel, and does not take the place of this one.
+  optional uint64 remaining_nanos = 4;
+  // The names of the features the backend must understand.
+  repeated string must = 5;
+}
+
+// The client of the server that asks.
+message Client {
+  // Its name in the configuration of the server.
+  optional string name = 1;
+  // The SHA-256 of its certificate: 32 bytes.
+  optional bytes certificate_sha256 = 2;
+  // The subject of its certificate.
+  optional string subject = 3;
+  // The issuer of its certificate.
+  optional string issuer = 4;
+  // Its user name in KMIP. Absent: it gave none.
+  optional string username = 5;
+}
+
+// --- The greeting -------------------------------------------------------------
+
+// A version of the contract. Each number is at most 65535.
+message ContractVersion {
+  // Changes when a plugin written for the version before may stop working.
+  optional uint32 major = 1;
+  // Changes when something is added.
+  optional uint32 minor = 2;
+}
+
+// What the server says of itself.
+message GreetRequest {
+  // The versions of the contract the server speaks.
+  repeated ContractVersion contract = 1;
+}
+
+// What the plugin says of itself. It is answered whatever the versions of
+// the server are.
+message GreetReply {
+  // Who the plugin is.
+  PluginInfo plugin = 1;
+}
+
+// Who a plugin is.
+message PluginInfo {
+  // The versions of the contract it speaks.
+  repeated ContractVersion contract = 1;
+  // The name of the plugin.
+  optional string name = 2;
+  // Who wrote it.
+  optional string vendor = 3;
+  // Its own version.
+  optional string version = 4;
+}
+
+// --- Opening and closing ------------------------------------------------------
+
+// Opens the backend.
+message OpenRequest {
+  // The settings, and what the server speaks and understands.
+  Config config = 1;
+}
+
+// What `Open` receives.
+message Config {
+  // The `plugin` block of the configuration of the server: JSON, in UTF-8.
+  // It may hold a password.
+  Secret settings = 1;
+  // The version of the contract the server speaks with this plugin.
+  ContractVersion core = 2;
+  // The names of the features the server understands in an answer.
+  repeated string core_understands = 3;
+}
+
+// The backend is open, or it is not and nothing was left open.
+message OpenReply {
+  // One of the two.
+  oneof result {
+    // It is not open.
+    BackendError error = 1;
+    // It is open.
+    Done done = 2;
+  }
+}
+
+// Closes the backend.
+message CloseRequest {}
+
+// The backend is closed.
+message CloseReply {}
+
+// Asks what the backend can do.
+message CapabilitiesRequest {}
+
+// What the backend can do.
+message CapabilitiesReply {
+  // The capabilities.
+  Capabilities capabilities = 1;
+}
+
+// What a backend can do. It does not change while the backend is open.
+message Capabilities {
+  // The names of the features the backend understands.
+  repeated string understands = 1;
+  // Where the material lives.
+  optional Storage storage = 2;
+  // How the material is protected: a KMIP Protection Storage Mask.
+  optional uint32 protection = 3;
+  // How many calls the backend takes at the same time.
+  optional uint32 max_concurrent = 4;
+  // The largest request or answer the backend takes, counted as the bytes of
+  // its data.
+  optional uint32 max_message_bytes = 5;
+  // Whether the backend writes the identifier of a key as its label.
+  optional bool labels = 6;
+  // Whether the backend can list its keys.
+  optional Listing listing = 7;
+  // The KMIP attributes the backend keeps and applies itself: their tags.
+  repeated uint32 keeps = 8;
+  // What destroying a key does.
+  optional DestroyKind destroy = 9;
+  // The optional calls the backend answers, and for which keys.
+  repeated Support supports = 10;
+  // The libraries of others the plugin has loaded.
+  repeated LoadedLibrary loaded = 11;
+}
+
+// Where the material of the keys lives.
+enum Storage {
+  // Not sent.
+  STORAGE_UNSPECIFIED = 0;
+  // In the backend.
+  STORAGE_RESIDENT = 1;
+  // Inside the reference, wrapped.
+  STORAGE_IN_REFERENCE = 2;
+}
+
+// Whether a backend can list its keys.
+enum Listing {
+  // Not sent.
+  LISTING_UNSPECIFIED = 0;
+  // It cannot.
+  LISTING_NO = 1;
+  // It can, from the first key to the last.
+  LISTING_FULL = 2;
+  // It can, and a cursor stays good between passes.
+  LISTING_SINCE = 3;
+}
+
+// What destroying a key means in a backend.
+enum DestroyKind {
+  // Not sent.
+  DESTROY_KIND_UNSPECIFIED = 0;
+  // The key is gone when the call returns.
+  DESTROY_KIND_IMMEDIATE = 1;
+  // The backend erases the key later.
+  DESTROY_KIND_SCHEDULED = 2;
+}
+
+// An optional call the backend answers, and for which keys.
+message Support {
+  // The call.
+  optional Call call = 1;
+  // The class of key. Absent: any, or the call is not about a key.
+  optional KeyClass class = 2;
+  // The KMIP Cryptographic Algorithm. Absent: any.
+  optional uint32 algorithm = 3;
+  // The sizes, in bits. None: any.
+  repeated uint32 lengths = 4;
+}
+
+// The optional calls of a backend.
+enum Call {
+  // Not sent.
+  CALL_UNSPECIFIED = 0;
+  // `CreateKey`.
+  CALL_CREATE_KEY = 1;
+  // `ImportKey`.
+  CALL_IMPORT_KEY = 2;
+  // `ExportKey`.
+  CALL_EXPORT_KEY = 3;
+  // `Crypt`.
+  CALL_CRYPT = 4;
+  // `Random`.
+  CALL_RANDOM = 5;
+  // `ListKeys`.
+  CALL_LIST_KEYS = 6;
+  // `FindKey`.
+  CALL_FIND_KEY = 7;
+  // `RefreshRef`.
+  CALL_REFRESH_REF = 8;
+}
+
+// A library of somebody else that a plugin has loaded.
+message LoadedLibrary {
+  // Where it was loaded from.
+  optional string path = 1;
+  // The SHA-256 of the file: 32 bytes.
+  optional bytes sha256 = 2;
+}
+
+// Asks how the backend is.
+message HealthRequest {
+  // The time left to answer, as in `Context`.
+  optional uint64 remaining_nanos = 1;
+}
+
+// How the backend is.
+message HealthReply {
+  // One of the three.
+  oneof health {
+    // It works.
+    Done ok = 1;
+    // It works, with this problem.
+    string degraded = 2;
+    // It does not work, for this reason.
+    string down = 3;
+  }
+}
+
+// --- Keys ---------------------------------------------------------------------
+
+// What kind of secret a key is. It fixes the format of its material.
+enum KeyClass {
+  // Not sent.
+  KEY_CLASS_UNSPECIFIED = 0;
+  // A symmetric key. Material: the bytes of the key.
+  KEY_CLASS_SYMMETRIC = 1;
+  // A private key. Material: PKCS#8, in DER.
+  KEY_CLASS_PRIVATE = 2;
+  // A KMIP Secret Data object. Material: its bytes.
+  KEY_CLASS_SECRET_DATA = 3;
+  // A KMIP Opaque Object. Material: its bytes.
+  KEY_CLASS_OPAQUE = 4;
+}
+
+// What a key is.
+message KeySpec {
+  // The class.
+  optional KeyClass class = 1;
+  // The KMIP Cryptographic Algorithm. Absent for secret data and opaque
+  // objects.
+  optional uint32 algorithm = 2;
+  // The size, in bits.
+  optional uint32 length_bits = 3;
+  // The KMIP Recommended Curve. Absent for a key on no curve.
+  optional uint32 curve = 4;
+}
+
+// How the bytes of a material are protected.
+enum MaterialForm {
+  // Not sent.
+  MATERIAL_FORM_UNSPECIFIED = 0;
+  // Not protected: the bytes are the key.
+  MATERIAL_FORM_CLEAR = 1;
+}
+
+// The secret bytes of a key.
+message Material {
+  // The class, which says the format of the bytes.
+  optional KeyClass class = 1;
+  // Whether the bytes are in the clear.
+  optional MaterialForm form = 2;
+  // The bytes.
+  Secret bytes = 3;
+}
+
+// What a backend states of a key.
+message KeyFacts {
+  // What the key really is.
+  KeySpec spec = 1;
+  // Whether the backend would give its material.
+  optional bool extractable = 2;
+  // The public key of a private key, as a DER SubjectPublicKeyInfo. Absent:
+  // there is none.
+  optional bytes public_key = 3;
+  // Digests of the material, if the backend can give them.
+  repeated Digest digests = 4;
+  // The name of the key in the backend, for people. Absent: there is none.
+  optional string backend_id = 5;
+  // The KMIP attributes the backend stores for this key.
+  repeated Attribute kept = 6;
+}
+
+// A KMIP Digest.
+message Digest {
+  // The KMIP Hashing Algorithm.
+  optional uint32 hashing_algorithm = 1;
+  // The digest. Absent: the attribute says none.
+  optional bytes digest_value = 2;
+  // The KMIP Key Format Type that was hashed. Absent: the attribute says
+  // none.
+  optional uint32 key_format_type = 3;
+}
+
+// A KMIP attribute: the whole item in TTLV, as the KMIP specification
+// writes it. KMIP has more than a hundred of them, and their shape is
+// written there. It may hold a secret, so nobody shows it.
+message Attribute {
+  // The version of KMIP whose shape the item has. It is not the version the
+  // client of the server speaks. The side that writes takes 2.1, and 3.0
+  // for what 2.1 cannot say; the side that reads takes any version it knows.
+  optional uint32 kmip_major = 1;
+  // The minor number of that version.
+  optional uint32 kmip_minor = 2;
+  // The item.
+  Secret ttlv = 3;
+}
+
+// Asks what is behind a reference.
+message DescribeKeyRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference.
+  Secret key = 3;
+}
+
+// What is behind a reference.
+message DescribeKeyReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // What the key is.
+    KeyFacts facts = 2;
+  }
+}
+
+// Destroys a key.
+message DestroyKeyRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference.
+  Secret key = 3;
+}
+
+// The key is destroyed, or it is not.
+message DestroyKeyReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // What was done.
+    Destroyed destroyed = 2;
+  }
+}
+
+// What destroying a key did.
+message Destroyed {
+  // One of the two.
+  oneof when {
+    // The key is gone, or was gone already.
+    Done now = 1;
+    // The backend will erase the key then: seconds since 1970-01-01 UTC.
+    int64 scheduled_at = 2;
+  }
+}
+
+// What key to create.
+message CreateKey {
+  // The identifier of the new object.
+  optional string id = 1;
+  // What to create.
+  KeySpec spec = 2;
+  // What the key may be used for: a KMIP Cryptographic Usage Mask.
+  optional uint32 usage = 3;
+  // False: the backend must never give the material of this key.
+  optional bool extractable = 4;
+}
+
+// Creates a key. The identifier is in `create`, as in the contract.
+message CreateKeyRequest {
+  reserved 2, 3;
+  // Who asks.
+  Context context = 1;
+  // What to create.
+  CreateKey create = 4;
+}
+
+// A key the backend has just created or imported.
+message Created {
+  // The reference to find it again.
+  Secret key = 1;
+  // What was really created.
+  KeyFacts facts = 2;
+}
+
+// The new key, or none.
+message CreateKeyReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // The new key.
+    Created created = 2;
+  }
+}
+
+// What key to keep.
+message ImportKey {
+  // The identifier of the new object.
+  optional string id = 1;
+  // What the material is.
+  KeySpec spec = 2;
+  // What the key may be used for: a KMIP Cryptographic Usage Mask.
+  optional uint32 usage = 3;
+  // False: the backend must never give the material of this key.
+  optional bool extractable = 4;
+  // The material to keep.
+  Material material = 5;
+}
+
+// Keeps a key made elsewhere. The identifier is in `import`, as in the
+// contract.
+message ImportKeyRequest {
+  reserved 2, 3;
+  // Who asks.
+  Context context = 1;
+  // What to keep.
+  ImportKey import = 4;
+}
+
+// The new key, or none.
+message ImportKeyReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // The new key.
+    Created created = 2;
+  }
+}
+
+// Asks for the material of a key.
+message ExportKeyRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference.
+  Secret key = 3;
+}
+
+// The material of a key.
+message ExportKeyReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // The material.
+    Material material = 2;
+  }
+}
+
+// --- State and attributes -----------------------------------------------------
+
+// Takes a change of state to the backend.
+message SetStateRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference.
+  Secret key = 3;
+  // The change.
+  StateChange change = 4;
+}
+
+// A change of state.
+message StateChange {
+  // One of the three.
+  oneof change {
+    // Pre-Active to Active.
+    Done activate = 1;
+    // Active to Deactivated.
+    Done deactivate = 2;
+    // The KMIP Revoke.
+    Revoke revoke = 3;
+  }
+}
+
+// The KMIP Revoke.
+message Revoke {
+  // Why: a KMIP Revocation Reason Code.
+  optional uint32 reason = 1;
+  // When the key was compromised, in seconds since 1970-01-01 UTC. Absent:
+  // nobody said.
+  optional int64 compromised_at = 2;
+  // A text for people. Absent: there is none.
+  optional string message = 3;
+}
+
+// The change is made, or it is not.
+message SetStateReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // It is made.
+    Done done = 2;
+  }
+}
+
+// Takes a change of attributes to the backend.
+message SetAttributesRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference.
+  Secret key = 3;
+  // The change.
+  AttributeChange change = 4;
+}
+
+// A change of the attributes a backend keeps itself.
+message AttributeChange {
+  // Attributes to set, each with its new value.
+  repeated Attribute set = 1;
+  // Attributes to delete: their KMIP tags.
+  repeated uint32 delete = 2;
+}
+
+// The change is made, or it is not.
+message SetAttributesReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // It is made.
+    Done done = 2;
+  }
+}
+
+// --- Use ----------------------------------------------------------------------
+
+// Encrypts or decrypts with a key.
+message CryptRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference.
+  Secret key = 3;
+  // The data, and what to do with it.
+  Crypt crypt = 4;
+}
+
+// Data to encrypt or decrypt.
+message Crypt {
+  // Encrypt or decrypt.
+  optional Direction direction = 1;
+  // The whole data, or one piece of long data.
+  Step step = 2;
+  // The KMIP Cryptographic Parameters, whole. With none set, the message is
+  // there and empty.
+  CryptographicParameters parameters = 3;
+  // The plaintext to encrypt, or the ciphertext to decrypt.
+  Secret data = 4;
+  // The IV, counter or nonce. Absent: a backend that encrypts chooses it.
+  Secret iv = 5;
+  // The additional authenticated data. Absent: there is none.
+  Secret aad = 6;
+  // The tag to verify, when decrypting. Absent: there is none.
+  Secret tag = 7;
+}
+
+// The direction of a `Crypt`.
+enum Direction {
+  // Not sent.
+  DIRECTION_UNSPECIFIED = 0;
+  // Plaintext in, ciphertext out.
+  DIRECTION_ENCRYPT = 1;
+  // Ciphertext in, plaintext out.
+  DIRECTION_DECRYPT = 2;
+}
+
+// Which piece of the data a `Crypt` carries.
+message Step {
+  // One of the four.
+  oneof step {
+    // All the data, in one call.
+    Done whole = 1;
+    // The first piece.
+    Done begin = 2;
+    // A piece in the middle, with the reference the last answer gave.
+    Secret continue = 3;
+    // The last piece, with the reference the last answer gave.
+    Secret finish = 4;
+  }
+}
+
+// The KMIP Cryptographic Parameters, field by field. Any of them may be
+// absent. An enumeration is its KMIP number.
+message CryptographicParameters {
+  // Block Cipher Mode.
+  optional uint32 block_cipher_mode = 1;
+  // Padding Method.
+  optional uint32 padding_method = 2;
+  // Hashing Algorithm.
+  optional uint32 hashing_algorithm = 3;
+  // Key Role Type.
+  optional uint32 key_role_type = 4;
+  // Digital Signature Algorithm.
+  optional uint32 digital_signature_algorithm = 5;
+  // Cryptographic Algorithm.
+  optional uint32 cryptographic_algorithm = 6;
+  // Random IV.
+  optional bool random_iv = 7;
+  // IV Length, in bits.
+  optional int32 iv_length = 8;
+  // Tag Length, in bytes.
+  optional int32 tag_length = 9;
+  // Fixed Field Length, in bits.
+  optional int32 fixed_field_length = 10;
+  // Invocation Field Length, in bits.
+  optional int32 invocation_field_length = 11;
+  // Counter Length, in bits.
+  optional int32 counter_length = 12;
+  // Initial Counter Value.
+  optional int32 initial_counter_value = 13;
+  // Salt Length, in bytes.
+  optional int32 salt_length = 14;
+  // Mask Generator.
+  optional uint32 mask_generator = 15;
+  // Mask Generator Hashing Algorithm.
+  optional uint32 mask_generator_hashing_algorithm = 16;
+  // P Source.
+  optional bytes p_source = 17;
+  // Trailer Field.
+  optional int32 trailer_field = 18;
+  // KEM Algorithm.
+  optional uint32 kem_algorithm = 19;
+  // Deterministic.
+  optional bool deterministic = 20;
+  // Context String.
+  optional bytes context_string = 21;
+  // Input Key Material.
+  Secret input_key_material = 22;
+  // Internal.
+  optional bool internal = 23;
+  // External Mu.
+  optional bool external_mu = 24;
+  // Random.
+  Secret random = 25;
+}
+
+// The data, or none.
+message CryptReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // The data.
+    Crypted crypted = 2;
+  }
+}
+
+// What encrypting or decrypting gave.
+message Crypted {
+  // The ciphertext, or the plaintext.
+  Secret data = 1;
+  // The IV, counter or nonce. Absent: the backend did not choose it.
+  Secret iv = 2;
+  // The authentication tag. Absent: there is none.
+  Secret tag = 3;
+  // The reference to give with the next piece. Absent: there is no next
+  // piece.
+  Secret stream = 4;
+}
+
+// Asks for random bytes.
+message RandomRequest {
+  reserved 2, 3;
+  // Who asks.
+  Context context = 1;
+  // How many.
+  optional uint32 bytes = 4;
+}
+
+// Random bytes: exactly as many as were asked for.
+message RandomReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // The bytes.
+    Secret bytes = 2;
+  }
+}
+
+// --- Listing ------------------------------------------------------------------
+
+// Asks for a page of the keys of the backend.
+message ListKeysRequest {
+  reserved 2, 3;
+  // Who asks.
+  Context context = 1;
+  // Where the page before ended. Absent: from the start.
+  Secret after = 4;
+  // The most keys of the page.
+  optional uint32 limit = 5;
+}
+
+// A page, or none.
+message ListKeysReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // The page.
+    KeyPage page = 2;
+  }
+}
+
+// A page of the keys of a backend.
+message KeyPage {
+  // The keys of this page.
+  repeated Found keys = 1;
+  // Where to go on. Absent: this was the last page.
+  Secret next = 2;
+}
+
+// A key found in the backend.
+message Found {
+  // Its reference.
+  Secret key = 1;
+  // Its label. Absent: it has none.
+  optional string id = 2;
+  // Its facts.
+  KeyFacts facts = 3;
+}
+
+// Asks for the keys that have a label.
+message FindKeyRequest {
+  reserved 3;
+  // Who asks.
+  Context context = 1;
+  // The label: the identifier of an object.
+  optional string id = 2;
+}
+
+// The keys that have the label, or an error.
+message FindKeyReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // The keys.
+    FoundKeys found = 2;
+  }
+}
+
+// Every key that has a label.
+message FoundKeys {
+  // The keys. None: no key has it.
+  repeated Found keys = 1;
+}
+
+// Asks for the newer reference of a key.
+message RefreshRefRequest {
+  // Who asks.
+  Context context = 1;
+  // The identifier of the object.
+  optional string id = 2;
+  // The reference the server has.
+  Secret key = 3;
+}
+
+// The newer reference, or an error.
+message RefreshRefReply {
+  // One of the two.
+  oneof result {
+    // The backend says no.
+    BackendError error = 1;
+    // What there is.
+    RefreshedRef refreshed = 2;
+  }
+}
+
+// The newer reference of a key.
+message RefreshedRef {
+  // The reference. Absent: the one the server has is the current one.
+  Secret key = 1;
+}
