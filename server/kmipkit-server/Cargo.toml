@@ -16,6 +16,11 @@ kmipkit-server-postgres = { path = "../kmipkit-server-postgres" }
 # (docs/decisions/0007-one-server-one-plugin.md).
 kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
 kmipkit-plugin-software = { path = "../../plugins/kmipkit-plugin-software" }
+# A plugin in a process of its own
+# (docs/decisions/0030-a-plugin-in-another-process.md).
+kmipkit-server-grpc = { path = "../kmipkit-server-grpc" }
+# Turns the core dumps off. In the build already, through the package above.
+rustix = { version = "1.1", features = ["process"] }
 # Writes the settings of the plugin as the JSON text the contract gives it
 # (docs/decisions/0017-the-journal-and-the-gate.md). In the build already,
 # through the software plugin.
@@ -30,6 +35,8 @@ signal-hook = { version = "0.4", default-features = false }
 kmipkit-server-core = { path = "../kmipkit-server-core", features = ["testing"] }
 # A catalogue of its own for each test that starts the server.
 kmipkit-server-postgres = { path = "../kmipkit-server-postgres", features = ["testing"] }
+# The process the software plugin runs in, in the tests that want it so.
+kmipkit-server-grpc = { path = "../kmipkit-server-grpc", features = ["testing"] }
 # Makes the private keys of the tests. In the build already, through the
 # core.
 openssl = "0.10"

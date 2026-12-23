@@ -38,15 +38,16 @@ impl Socket {
             || parts.count() < 2
         {
             return Err(
-                "it must be the whole path of a socket in a folder, from the root and with no .."
+                "socket: it must be the whole path of a socket in a folder, from the root and with \
+                 no .."
                     .to_owned(),
             );
         }
-        SocketAddr::from_pathname(&path).map_err(|error| error.to_string())?;
+        SocketAddr::from_pathname(&path).map_err(|error| format!("socket: {error}"))?;
         match user {
-            0 => Err("a plugin does not run as root".to_owned()),
+            0 => Err("user_id: a plugin does not run as root".to_owned()),
             NOBODY => Err(format!(
-                "{NOBODY} is what the kernel says of any user it cannot name: give the plugin a \
+                "user_id: {NOBODY} is what the kernel says of any user it cannot name: give the plugin a \
                  user of its own"
             )),
             _ => Ok(Socket { path, user }),

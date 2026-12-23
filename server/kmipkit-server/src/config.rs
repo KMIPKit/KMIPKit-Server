@@ -12,6 +12,7 @@ use std::time::Duration;
 use kmipkit::spec::{Enumeration, Operation, State};
 use kmipkit_server_core::core;
 use kmipkit_server_core::door::{Clients, Enrolment, Limits, Settings, WrittenPermissions};
+use kmipkit_server_grpc::Socket;
 use kmipkit_server_postgres::PostgresConfig;
 use saphyr_parser::{Event, Parser, ScalarStyle};
 
@@ -29,6 +30,8 @@ pub struct Config {
     pub catalogue: PostgresConfig,
     /// The name of the plugin of the server.
     pub plugin: String,
+    /// Where it is, if it runs in a process of its own.
+    pub plugin_process: Option<Socket>,
     /// The settings of the plugin, as the JSON text the contract gives it.
     /// A secret: those of a plugin may hold one.
     pub plugin_settings: kmipkit::Secret<String>,
@@ -261,11 +264,28 @@ fn read(file: Node, folder: &Path) -> Result<Config, String> {
     if let Some(seconds) = section.number("timeout_seconds", DAY)? {
         core.call_timeout = Duration::from_secs(seconds);
     }
+    let plugin_process = match section.section("process")? {
+        None => None,
+        Some(mut process) => {
+            let socket = process.required("socket")?;
+            let user = process
+                .number("user_id", u32::MAX.into())?
+                .and_then(|user| u32::try_from(user).ok())
+                .ok_or_else(|| process.wrong("user_id", "is missing"))?;
+            process.end()?;
+            // It says which of the two is wrong.
+            let place = Socket::new(socket, user);
+            Some(place.map_err(|why| section.wrong("process", &why))?)
+        }
+    };
     let settings = section
         .take("settings")
         .map_or_else(|| json(Node::Map(Vec::new())), json);
-    let plugin_settings = crate::plugin::settings(&plugin, settings, folder)
-        .map_err(|(key, why)| section.wrong(key, &why))?;
+    let plugin_settings = match &plugin_process {
+        Some(_) => crate::plugin::settings_of_a_process(&settings),
+        None => crate::plugin::settings(&plugin, settings, folder)
+            .map_err(|(key, why)| section.wrong(key, &why))?,
+    };
     section.end()?;
 
     if let Some(mut journal) = file.section("journal")? {
@@ -322,6 +342,7 @@ fn read(file: Node, folder: &Path) -> Result<Config, String> {
         permissions,
         catalogue,
         plugin,
+        plugin_process,
         plugin_settings,
         core,
         log_level,

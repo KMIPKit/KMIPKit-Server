@@ -107,9 +107,15 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
         registered.map_err(|error| format!("the stop signals cannot be caught: {error}"))?;
     }
 
-    // The catalogue first: one that was made with another plugin stops
-    // the server here, before the backend is touched.
+    no_core_dumps();
+
+    // Who the plugin is, then the catalogue, then the backend: a catalogue
+    // that was made with another plugin stops the server here, before the
+    // backend is touched, and none is made with a name nobody has.
     let name = &config.plugin;
+    let timeout = config.core.call_timeout;
+    let plugin = plugin::find(name, config.plugin_process.as_ref(), timeout)
+        .map_err(|error| format!("the plugin {name}: {error}"))?;
     // The catalogue of a lab is of a lab: neither does a server open it
     // with `run`, nor a lab that of a server.
     let owner = match in_lab {
@@ -118,10 +124,10 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
     };
     let catalogue = PgStore::open(&config.catalogue, &owner)
         .map_err(|error| format!("the catalogue: {error}"))?;
-    let backend = plugin::open(name, &config.plugin_settings)
+    let backend = plugin::open(&*plugin, &config.plugin_settings)
         .map_err(|error| format!("the plugin {name}: {error}"))?;
     let gate = Gate::new(backend);
-    match gate.ask_health(Instant::now() + config.core.call_timeout) {
+    match gate.ask_health(Instant::now() + timeout) {
         Health::Ok => log::info!("the plugin {name} is open, and its backend is well"),
         Health::Degraded(why) => log::warn!("the plugin {name} is open, degraded: {why}"),
         Health::Down(why) => log::error!(
@@ -147,6 +153,20 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
     });
     log::info!("stopped");
     Ok(())
+}
+
+/// The memory of the server has keys, and what is sent to a plugin and what
+/// comes from it: the kernel writes none of it in a file if the server
+/// falls, and lets no other process of its user read it.
+fn no_core_dumps() {
+    #[cfg(target_os = "linux")]
+    if let Err(error) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        log::warn!("the core dumps of the server cannot be turned off: {error}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    log::warn!("the core dumps of the server are not turned off: this system has another way");
 }
 
 /// Makes a master key of the software plugin in a new file, which only
