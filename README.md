@@ -52,8 +52,8 @@ guide, with Docker and without it.
 
 **What it does not do**, among others: it makes no key pair, does not sign,
 does not wrap keys and does not make a key again (*Re-key*); it has no
-users nor passwords, no JSON, XML nor HTTPS; it runs as one process, with
-no other to take its place; and it has one plugin, which keeps the keys in
+users nor passwords, no JSON, XML nor HTTPS; it runs as one node,
+with no other to take its place; and it has one plugin, which keeps the keys in
 the server and is not an HSM. It claims no KMIP profile yet.
 
 **What it was tried with** is in

@@ -64,7 +64,9 @@ jobs:
   # nothing is pushed anywhere (decision 0027).
   conformance:
     name: conformance
-    runs-on: ubuntu-latest
+    # By its number: with an OpenSSL older than 3.5 the battery has a check
+    # less, and the page would be another.
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     env:
       COMPOSE_FILE: deploy/compose.yaml

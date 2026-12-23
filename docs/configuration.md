@@ -340,8 +340,8 @@ not that much to give. Data that comes in one request is held to
 `limits.max_request_bytes` instead.
 
 **It is of one process.** What is half way is lost when the server stops,
-and another server on the same catalogue does not know it: the client is
-answered *Invalid Correlation Value* and begins again.
+and is not shared between nodes, for the day there are several: the client
+is answered *Invalid Correlation Value* and begins again.
 
 ## `log_level`
 
@@ -386,9 +386,7 @@ with it.
 
 ## What it does not do yet
 
-- **A *Deactivated* or *Compromised* key does not decrypt.** Many servers
-  allow it. It is what the server does today and is still to be confirmed
-  ([decision 0026](decisions/0026-encrypt-and-decrypt.md), point 4).
+- A *Deactivated* or *Compromised* key does not decrypt: it is so today, and still to be confirmed ([0026](decisions/0026-encrypt-and-decrypt.md)).
 - **No time limit for a whole request.** A client that sends a request a
   little at a time, never silent for `idle_timeout_seconds`, keeps its
   connection. It is one of the client's own, within
