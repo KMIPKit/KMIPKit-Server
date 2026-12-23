@@ -1,0 +1,40 @@
+[package]
+name = "kmipkit-server-grpc"
+description = "The plugin of KMIPKit-Server that runs in a process of its own, over a Unix socket."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+# The smallest plugin process there can be, for tests: it can be told to be
+# wrong. The server does not turn it on.
+testing = ["dep:http-body-util", "hyper/server"]
+
+# docs/decisions/0030-a-plugin-in-another-process.md. `tonic` has no
+# transport and no TLS of its own here: `hyper` speaks HTTP/2 over the
+# stream this package opens, which is a Unix socket and nothing else.
+[dependencies]
+kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+kmipkit-plugin-grpc = { path = "../../contract/kmipkit-plugin-grpc" }
+hyper = { version = "1.13", features = ["client", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+log = "0.4"
+prost = "0.14.6"
+rustix = { version = "1.1", features = ["process"] }
+tokio = { version = "1.55", features = ["net", "rt-multi-thread", "time"] }
+tonic = { version = "0.14.11", default-features = false }
+tower-service = "0.3"
+
+http-body-util = { version = "0.1.5", optional = true }
+
+[dev-dependencies]
+kmipkit-plugin-check = { path = "../../contract/kmipkit-plugin-check" }
+kmipkit-plugin-fake = { path = "../../contract/kmipkit-plugin-fake" }
+# The package itself, with the plugin process of the tests.
+kmipkit-server-grpc = { path = ".", features = ["testing"] }
+
+[lints]
+workspace = true

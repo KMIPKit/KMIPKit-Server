@@ -13,7 +13,7 @@ use std::path::Path;
 
 use prost_build::Config;
 use protox::prost_reflect::prost_types::FileDescriptorSet;
-use protox::prost_reflect::{Cardinality, DescriptorPool, Kind};
+use protox::prost_reflect::{Cardinality, DescriptorPool, Kind, MessageDescriptor};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -122,4 +122,46 @@ fn the_service_is_the_trait() {
     calls.sort();
     expected.sort();
     assert_eq!(calls, expected);
+}
+
+/// Where the lists of a message are: what `bounded` counts. A list of
+/// numbers is not one: a number is no larger read than written, or four
+/// times.
+fn lists(message: &MessageDescriptor) -> Vec<Vec<u32>> {
+    let mut all = Vec::new();
+    for field in message.fields() {
+        let scalar = !matches!(field.kind(), Kind::Message(_) | Kind::String | Kind::Bytes);
+        if field.is_list() && !scalar {
+            all.push(vec![field.number()]);
+        }
+        if let Kind::Message(inside) = field.kind() {
+            for mut path in lists(&inside) {
+                path.insert(0, field.number());
+                all.push(path);
+            }
+        }
+    }
+    all
+}
+
+/// A list the contract adds to an answer, and `bounded` does not count,
+/// fails here.
+#[test]
+fn every_list_of_every_answer_is_counted() {
+    let pool = DescriptorPool::from_file_descriptor_set(read_proto()).unwrap();
+    let service = pool.get_service_by_name("kmipkit.plugin.Plugin").unwrap();
+    let counted = kmipkit_plugin_grpc::every_list();
+    assert_eq!(service.methods().count(), counted.len());
+    for method in service.methods() {
+        let reply = method.output();
+        let mut expected = lists(&reply);
+        let (_, paths) = counted
+            .iter()
+            .find(|(name, _)| *name == reply.name())
+            .unwrap();
+        let mut paths = paths.clone();
+        expected.sort();
+        paths.sort();
+        assert_eq!(paths, expected, "{}", reply.name());
+    }
 }

@@ -14,9 +14,9 @@ use kmipkit::spec::{Enumeration, ResultReason, Tag};
 use kmipkit_plugin::AttributeChange;
 
 use super::{
-    Asked, Core, JournalEnd, JournalEntry, JournalKind, Object, ObjectId, Saved, StoreError,
-    Stored, TENANT, Transaction, attributes, catalogue_refusal, open_row, outcome, own_context,
-    own_line, own_request, passing, told,
+    AT_ONCE, Asked, Core, JournalEnd, JournalEntry, JournalKind, Object, ObjectId, Saved,
+    StoreError, Stored, TENANT, Transaction, attributes, catalogue_refusal, open_row, outcome,
+    own_context, own_line, own_request, passing, told,
 };
 use crate::core::attributes::Changed;
 
@@ -36,8 +36,6 @@ impl Core {
         tag: Tag,
         wanted: impl Fn(Option<&Stored>) -> Result<(Object, Changed), Refusal>,
     ) -> Result<(), Refusal> {
-        let deadline = self.deadline();
-
         // 1. The intention.
         let first = |_: &mut dyn Transaction, stored: Option<Stored>| {
             Ok(wanted(stored.as_ref()).and_then(|(object, changed)| {
@@ -60,6 +58,8 @@ impl Core {
         };
         let (_working, row, (key, change)) =
             self.journal_begin(asked, id, JournalKind::Attributes, first)?;
+        // From here: the wait for the object may have taken as long.
+        let deadline = self.deadline();
 
         // 2. The backend.
         let context = asked.context(deadline);
@@ -95,9 +95,8 @@ impl Core {
                     asked.correlation,
                     id.0
                 );
-                let again = self.settings.journal_interval;
                 let why = format!("the catalogue did not save the change: {error}");
-                let _ = self.transact(|tx| tx.journal_retry(TENANT, row, &why, again));
+                let _ = self.transact(|tx| tx.journal_retry(TENANT, row, &why, AT_ONCE));
                 Err(catalogue_refusal(
                     "the catalogue failed after the backend changed the attribute: the server \
                      finishes it",
@@ -112,7 +111,7 @@ impl Core {
         let id = &entry.object;
         let stored = match self.transact(|tx| tx.object(&entry.tenant, id)) {
             Ok(stored) => stored,
-            Err(error) => return log::warn!("the journal: {}: {error}", id.0),
+            Err(error) => return self.catalogue_failed(entry, &error),
         };
         let Some((stored, key)) = stored.and_then(|stored| {
             let key = stored.object.key.clone()?;
@@ -128,7 +127,7 @@ impl Core {
             .call_always(deadline, |backend| backend.describe_key(&context, id, &key));
         let theirs = match facts {
             Ok(facts) => facts.kept,
-            Err(error) if passing(error.kind) => return self.later(entry, &told(&error)),
+            Err(error) if passing(error.kind) => return self.failed_for_now(entry, &error),
             Err(error) => return self.end(entry, JournalEnd::Failed, &told(&error)),
         };
 
@@ -176,7 +175,7 @@ impl Core {
             tx.journal_close(&entry.tenant, entry.id, JournalEnd::Done, None)
         });
         if let Err(error) = noted {
-            log::warn!("the journal: {}: {error}", id.0);
+            self.catalogue_failed(entry, &error);
         }
     }
 }

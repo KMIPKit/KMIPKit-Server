@@ -75,8 +75,13 @@ use kmipkit_plugin::{
 };
 
 mod calls;
+mod entries;
 mod secret;
 mod types;
+
+#[doc(hidden)]
+pub use entries::every_list;
+pub use entries::{Lists, MOST_ENTRIES, Reply, bounded};
 
 /// The messages, as `prost` writes them from `proto/plugin.proto`, and
 /// [`Secret`](proto::Secret), written by hand.

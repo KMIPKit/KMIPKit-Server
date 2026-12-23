@@ -900,6 +900,101 @@ fn a_backend_that_is_down_is_not_called_until_the_journal_has_had_its_pass() {
 }
 
 #[test]
+fn a_backend_that_was_down_waits_for_the_whole_journal() {
+    let lab = Lab::new();
+    lab.cuts.next("create_key", Cut::AnswerLost);
+    lab.create().unwrap_err();
+    // More rows than one pass takes: destructions of what has no key.
+    lab.catalogue
+        .client()
+        .batch_execute(
+            "INSERT INTO journal (tenant, object_id, kind, due_at) \
+             SELECT 'default', 'many-' || n, 'destroy', now() - interval '1 hour' \
+             FROM generate_series(1, 150) AS n",
+        )
+        .unwrap();
+    lab.cuts.next("health", Cut::RequestLost);
+    lab.core.pass();
+    let open = || lab.phases().iter().filter(|phase| *phase == "open").count();
+    assert_eq!((open(), lab.core.gate().is_open()), (151, false));
+
+    // The journal cannot be read: nobody knows what is open.
+    lab.store.away(true);
+    lab.core.pass();
+    assert!(!lab.core.gate().is_open());
+    lab.store.away(false);
+    lab.core.pass();
+    assert_eq!((open(), lab.core.gate().is_open()), (51, false));
+    lab.core.pass();
+    assert_eq!((open(), lab.core.gate().is_open()), (0, true));
+    lab.settled();
+}
+
+/// The catalogue says what is due, and fails when a row is settled: at each
+/// write of the settlement, the first being the end of reading what is due.
+#[test]
+fn a_backend_that_was_down_waits_for_a_row_the_catalogue_did_not_let_settle() {
+    for write in 2..=6 {
+        let lab = Lab::new();
+        lab.cuts.next("create_key", Cut::AnswerLost);
+        lab.create().unwrap_err();
+        lab.cuts.next("health", Cut::RequestLost);
+        lab.core.pass();
+        lab.store.fail_at(write);
+        lab.core.pass();
+        assert_eq!(lab.phases(), ["open"], "write {write}");
+        assert!(!lab.core.gate().is_open(), "write {write}");
+        lab.core.pass();
+        assert!(lab.core.gate().is_open(), "write {write}");
+        lab.settled();
+    }
+}
+
+/// A client that asks again for an object whose row is open has the object
+/// for an instant each time. That does not let requests in before the row
+/// is looked at, nor keep them out for ever.
+#[test]
+fn a_backend_that_was_down_waits_for_a_row_whose_object_is_taken_but_not_for_ever() {
+    let lab = Lab::new();
+    let id = lab.create().unwrap();
+    lab.cuts.next("destroy_key", Cut::AnswerLost);
+    lab.destroy(&id).unwrap_err();
+    lab.cuts.next("health", Cut::RequestLost);
+    lab.core.pass();
+    lab.core.gate().ask_health(Duration::from_secs(5));
+    let taken = lab.core.take(&ObjectId(id));
+    assert!(!lab.core.settle());
+    assert!(!lab.core.settle());
+    assert!(lab.core.settle());
+    drop(taken);
+    lab.settled();
+}
+
+/// The row of a request that is still at it is not the task's to see.
+#[test]
+fn a_backend_that_was_down_waits_for_the_requests_that_were_under_way() {
+    let lab = Lab::new();
+    lab.cuts
+        .next("create_key", Cut::Slow(Duration::from_millis(400)));
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| (lab.create(), Instant::now()));
+        while lab.phases().is_empty() {
+            std::thread::yield_now();
+        }
+        lab.cuts.next("health", Cut::RequestLost);
+        lab.core.pass();
+        assert!(!lab.core.gate().is_open());
+        lab.core.pass();
+        let opened = Instant::now();
+        assert!(lab.core.gate().is_open());
+        let (created, ended) = slow.join().unwrap();
+        created.unwrap();
+        assert!(opened >= ended - Duration::from_millis(20));
+    });
+    lab.settled();
+}
+
+#[test]
 fn what_the_door_answers_itself_has_its_line_too() {
     let lab = Lab::new();
     let version = Version::V2_1;

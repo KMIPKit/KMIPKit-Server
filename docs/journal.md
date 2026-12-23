@@ -226,9 +226,46 @@ few seconds. Each pass:
    destruction finished, and a change of state settled by what the
    backend says or told to the backend, as the tables say; or it notes
    why not and when to look again, after the interval of the task,
-   doubled with each attempt up to 64 times.
+   doubled with each attempt up to 64 times. A row a request left is due at
+   once.
 3. Only then do requests reach a backend that had been down: what it left
-   half done is settled before it is used again.
+   half done is settled before it is used again. **They go on waiting for the
+   next pass** if the journal could not be read, if there were more rows than
+   a pass takes (100), if the backend fell again, or if a row is still due:
+   the catalogue failed, or a request had the object. While requests wait, a
+   row that could not be settled is due at once, for its first three
+   attempts.
+
+The pass that finds the backend back first waits for the requests that were
+changing something when it fell, no longer than a call may take: until they
+end, their rows are theirs.
+
+**A creation whose key is not in the backend yet does not keep requests
+waiting.** The task looks for it for `look_for_seconds`, and most likely it
+was never made. Nor does a row that could not be settled in three attempts,
+even if the plugin falls each time because of it: one bad key would stop
+the server.
+
+### A plugin in another process that falls
+
+The socket is cut, or the plugin does not answer. What the core does is
+the same as with any backend that is down, in this order:
+
+1. The call under way is answered `OutcomeUnknown` if it changes something,
+   and its row stays open. Nothing else is sent, though the socket is open.
+2. The next pass finds the backend down, and the gate closes.
+3. A later pass connects again and settles the journal.
+4. The gate opens.
+
+The tests are in `server/kmipkit-server-core/tests/far.rs`:
+`nothing_new_is_sent_before_what_was_left_open_is_settled` looks at every
+call that arrives at the other end, and
+`a_plugin_that_falls_again_and_again_leaves_nothing_behind` has clients that
+do not stop. `a_key_that_makes_the_plugin_fall_each_time_does_not_stop_the_server`
+has a plugin that falls on one key, always. In `journal.rs`,
+`a_backend_that_was_down_waits_for_the_whole_journal` has a journal that
+cannot be read and one that is long, and two more tests have a row the
+catalogue does not let settle and one whose object is taken.
 
 Each row it ends has its audit line, with no client, and its note in the
 row.
@@ -239,14 +276,18 @@ Every call to the plugin goes through `Gate`:
 
 - **No more calls at once than the backend said** (`max_concurrent`). A
   call that finds no room waits, and the wait counts towards its
-  deadline. One that is still waiting at its deadline is answered
-  `NoSpace`, *Server Limit Exceeded* for the client, and never reaches
-  the backend.
-- **The deadline** is the moment the operation starts plus the setting.
-  It goes to the plugin in the context of the call. The plugin is in the process of
-  the server, and nothing can cut it short
+  deadline. One that is still waiting when a tenth of its time is left is
+  answered `NoSpace`, *Server Limit Exceeded* for the client, and never
+  reaches the backend: with no time to answer, nobody would know what it
+  did.
+- **The deadline** is the moment the operation starts plus the setting; for
+  one that waited for its object, the moment it has it.
+  It goes to the plugin in the context of the call. Nothing can cut short a
+  plugin in the process of the server
   ([decision 0003](decisions/0003-a-synchronous-core-one-thread-per-connection.md)):
-  one that does not keep its deadline holds its place until it returns.
+  one that does not keep its deadline holds its place until it returns. With
+  one in a process of its own the server stops waiting at the deadline
+  ([decision 0030](decisions/0030-a-plugin-in-another-process.md)).
 - **`checked` again**, whatever the plugin did in its `open`.
 - **A plugin that panics** is answered as `OutcomeUnknown`, and its place
   is given back.

@@ -37,15 +37,18 @@ with.
 
 1. It reads the file. What is wrong in it stops the server here, and
    `validate` says the same without starting anything.
-2. It opens the catalogue, and makes or changes its tables if it must
+2. If the plugin runs in a process of its own, it connects to it, looks at
+   who is there and greets it. A plugin that is not there, or is another,
+   stops the server.
+3. It opens the catalogue, and makes or changes its tables if it must
    ([`catalogue.md`](catalogue.md)). **A catalogue belongs to one
    plugin**: one that was made with another name does not open, and the
    server stops before it touches the backend.
-3. It opens the plugin, with its settings, and asks its backend how it
+4. It opens the plugin, with its settings, and asks its backend how it
    is. A plugin that does not open stops the server. A backend that is
    down does not: the server says so and what needs it fails until it is
    back.
-4. It listens. A task settles what an earlier run left half done in the
+5. It listens. A task settles what an earlier run left half done in the
    backend, now and every few seconds ([`journal.md`](journal.md)).
 
 ## A complete example
@@ -91,6 +94,10 @@ catalogue:
 
 plugin:
   name: software
+  # Only for a plugin in a process of its own:
+  # process:
+  #   socket: /run/kmipkit-acme/plugin.sock
+  #   user_id: 990
   timeout_seconds: 30
   settings:
     master_keys:
@@ -282,8 +289,9 @@ block is required.
 
 | Setting | Default | What it is |
 |---|---|---|
-| `name` | none | The plugin. This program has one: `software`, which keeps the keys itself, sealed inside the catalogue ([`plugin-software.md`](plugin-software.md)) |
-| `timeout_seconds` | 30 | How long one call to the plugin may take, its wait for a place among the calls of the others included. From 1 to 86400. A call that finds no place in that time is answered *Server Limit Exceeded* |
+| `name` | none | The plugin. This program has one: `software`, which keeps the keys itself, sealed inside the catalogue ([`plugin-software.md`](plugin-software.md)). With `process`, the name the plugin gives itself |
+| `process` | none | Where the plugin is, if it runs in a process of its own. [See below](#a-plugin-in-another-process) |
+| `timeout_seconds` | 30 | How long one call to the plugin may take, its wait for a place among the calls of the others included. From 1 to 86400. A call that finds no place in nine tenths of that time is answered *Server Limit Exceeded* |
 | `settings` | none | The settings of the plugin, which are its own: the server passes them on and the plugin checks them. Those of `software` are in [`plugin-software.md`](plugin-software.md), "Settings" |
 
 - **The settings are written in YAML and reach the plugin as JSON.** A
@@ -297,6 +305,72 @@ block is required.
   when the server starts, and stops it.
 - **The plugin of a catalogue is not changed.** To use another, start
   with an empty schema.
+
+### A plugin in another process
+
+A plugin can run in a process of its own, as another user, so that a defect
+in it, or in the library of a vendor, does not reach the memory of the
+server ([decision 0030](decisions/0030-a-plugin-in-another-process.md)).
+The two speak over a Unix socket.
+
+**There is no such plugin to install yet.** The server's side is what is
+here. The library to write one, and an example, come next.
+
+```yaml
+plugin:
+  name: acme
+  process:
+    socket: /run/kmipkit-acme/plugin.sock
+    user_id: 990
+  settings:
+    pin_file: /etc/kmipkit-acme/pin
+```
+
+| Setting | Default | What it is |
+|---|---|---|
+| `socket` | none | The whole path of the socket of the plugin, in a folder of its own. With no `..` and no symbolic link in it: `/run`, and not `/var/run` |
+| `user_id` | none | The number of the user the plugin runs as: `id -u kmipkit-acme`. Not root |
+
+It can only be on this machine: an address or a port is not a path, and
+keys travel in the clear in that socket.
+
+- **`name` is the name the plugin gives itself.** The server does not start
+  with another, and the catalogue is of that name.
+- **`settings` are passed on as they are written.** The server and
+  `validate` do not know what is right in them. A path in them is for the
+  other process: write it whole.
+
+**What the server checks, each time it connects.** Any of them that is not
+so, and it does not connect:
+
+| What | What it must be |
+|---|---|
+| Every folder of the path | Of root, of `user_id` or of the user of the server. Nobody else can write in it, except in a folder as `/tmp` |
+| The folder of the socket | The same, and nothing for others nor writing for its group: `chmod 750`, or `700` |
+| The socket | Of `user_id`, and nothing for others: `chmod 660`, or `600` |
+| The process that listens | Of `user_id`: the kernel says it, not the process |
+| The greeting | A version of the contract that both speak, and the `name` |
+
+So the user of the server must be in the group of the folder and of the
+socket. The two can be the same user only in a laboratory: nothing keeps
+one from the other then, and the log warns of it.
+
+**When the plugin is down:**
+
+| | |
+|---|---|
+| The server starts and the plugin is not there | It does not start, and says why. Start the plugin first |
+| The plugin falls, hangs or answers what cannot be read | What needs it fails: *Protection Storage Unavailable* when a client creates or registers, *General Failure* in the rest. What only the catalogue answers goes on: *Locate*, *Get Attributes* |
+| A creation or a destruction was under way | The client is told that nobody knows. The journal finds out when the plugin is back, before anything new is sent to it ([`journal.md`](journal.md#a-plugin-in-another-process-that-falls)) |
+| An *Encrypt* or a *Decrypt* in several requests was half way | It is lost: *Invalid Correlation Value*, and the client begins again |
+| The plugin comes back | The server connects by itself, some seconds later. It waits longer after each attempt that fails, up to 30 seconds |
+| It comes back with another name, or able to do other things than before | It is not used, and the log says it. Start the server again |
+| It refuses its settings when it comes back | It is not asked again until the server starts again: a wrong PIN tried many times locks a token |
+
+A plugin that hangs is noticed by the task of the journal, which asks it how
+it is every `journal.interval_seconds` and gives it `timeout_seconds` to
+answer: after the two together, and up to `timeout_seconds` more if all the
+places for calls are taken.
 
 The master key of the software plugin is made once, on purpose, and never
 by a server that starts:
@@ -373,7 +447,9 @@ server stamps it.
   of an operation, and a key that may have been left in a backend with
   nobody knowing.
 - `debug`: each connection and each request, with its *Server Correlation
-  Value* and the *Client Correlation Value* of the client.
+  Value* and the *Client Correlation Value* of the client. With a plugin in
+  another process, each call to it: its name, its sizes and its time, and
+  never what is in it.
 
 What a client sends is written between quotes, with its line breaks
 escaped: a client cannot write a line of its own in the log.

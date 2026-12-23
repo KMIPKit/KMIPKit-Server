@@ -1365,3 +1365,175 @@ fn anything_else_on_the_command_line_is_how_to_use_it() {
         assert!(String::from_utf8_lossy(&output.stderr).starts_with("usage: kmipkit-server"));
     }
 }
+
+// --- A plugin in a process of its own ----------------------------------------------
+
+/// Where [`plugin_process`] listens.
+const SOCKET: &str = "KMIPKIT_SERVER_TEST_SOCKET";
+
+/// Not a test: the software plugin in a process of its own, for the tests
+/// below, which run this same program and ask for this alone, and for
+/// whoever wants to try the server so (`CONTRIBUTING.md`).
+#[test]
+#[ignore = "it is the plugin process of other tests, and never ends"]
+fn plugin_process() {
+    let socket = PathBuf::from(std::env::var_os(SOCKET).expect("the path of the socket"));
+    let plugin = std::sync::Arc::new(kmipkit_plugin_software::SoftwarePlugin);
+    kmipkit_server_grpc::testing::serve(plugin, &socket).unwrap();
+}
+
+/// A private folder in `/tmp`, because the path of a socket is short.
+struct Place(PathBuf);
+
+impl Place {
+    fn new(name: &str) -> Place {
+        let folder = PathBuf::from(format!("/tmp/kmipkit-{name}-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Place(folder)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.0.join("plugin.sock")
+    }
+
+    /// Starts the plugin, and waits until it listens.
+    fn plugin(&self) -> Running {
+        std::fs::remove_file(self.socket()).ok();
+        let plugin = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "plugin_process"])
+            .env(SOCKET, self.socket())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let plugin = Running(plugin);
+        let start = std::time::Instant::now();
+        while !self.socket().exists() {
+            assert!(start.elapsed().as_secs() < 20, "the plugin does not listen");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        plugin
+    }
+
+    /// This configuration, with its plugin in the process of this place. A
+    /// path in its settings is for another process: it is whole.
+    fn process(&self, folder: &Folder, configuration: &str) -> String {
+        let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&self.0).unwrap());
+        let process = format!(
+            "  name: software\n  process:\n    socket: {}\n    user_id: {me}\n",
+            self.socket().display()
+        );
+        let key = folder.path.join("master-1.key");
+        configuration
+            .replace("  name: software\n", &process)
+            .replace("file: master-1.key", &format!("file: {}", key.display()))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// The whole of it, with a client at one end and a process that is killed
+/// at the other: what the client is told, and that a key made before is
+/// good after.
+#[test]
+fn a_plugin_in_another_process_is_killed_and_comes_back() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let place = Place::new("process");
+    let configuration = place.process(&folder, &folder.served(&catalogue));
+    let configuration = format!("{configuration}journal:\n  interval_seconds: 1\n");
+    let said = does_not_start(&folder, &configuration);
+    assert!(said.contains("the plugin software:"), "{said}");
+
+    let plugin = place.plugin();
+    let (server, said, mut log, port) = folder.start(&configuration);
+    // The kernel gives what a process that has no core dumps is to root.
+    let status = std::fs::metadata(format!("/proc/{}/environ", server.id())).unwrap();
+    assert_eq!(std::os::unix::fs::MetadataExt::uid(&status), 0);
+    let mut client = connect(&folder, port);
+    let usage = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
+    let create = |client: &mut Client| {
+        let key = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
+        let created = key.cryptographic_usage_mask(usage).send();
+        created.map(|created| created.unique_identifier)
+    };
+    let before = create(&mut client).unwrap();
+
+    drop(plugin);
+    let refused = create(&mut client).unwrap_err();
+    let Error::Server { reason, .. } = refused else {
+        panic!("{refused}");
+    };
+    let reason = reason.and_then(|reason| reason.known());
+    assert_eq!(reason, Some(ResultReason::ProtectionStorageUnavailable));
+    // What the catalogue answers alone, it answers.
+    client.get_attributes(before.clone()).send().unwrap();
+
+    let _plugin = place.plugin();
+    let start = std::time::Instant::now();
+    while create(&mut client).is_err() {
+        assert!(start.elapsed().as_secs() < 40, "it does not come back");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    client.get(before.clone()).send().unwrap();
+    client.destroy(before).send().unwrap();
+    stop(server, said, &mut log);
+
+    for line in [
+        "connected to the plugin software",
+        "runs as the user of the server",
+        "the connection with the plugin is lost",
+        "the backend is down",
+        "the backend is well again",
+    ] {
+        assert!(log.contains(line), "{line}: {log}");
+    }
+    let master = std::fs::read_to_string(folder.path.join("master-1.key")).unwrap();
+    assert!(!log.contains(master.trim()), "{log}");
+}
+
+#[test]
+fn where_a_plugin_is_can_only_be_the_path_of_a_socket() {
+    let folder = Folder::new();
+    let place = |lines: &str| {
+        let process = format!("  name: acme\n  process:\n{lines}");
+        folder
+            .configuration()
+            .replace("  name: software\n", &process)
+    };
+    // Neither its name nor its settings are the server's to know.
+    let valid = "    socket: /run/kmipkit-acme/plugin.sock\n    user_id: 990\n";
+    assert_eq!(folder.validate(&place(valid)), None);
+    for (lines, said) in [
+        ("    user_id: 990\n", "plugin.process.socket: is missing"),
+        (
+            "    socket: /run/acme/plugin.sock\n",
+            "plugin.process.user_id: is missing",
+        ),
+        (
+            "    socket: /run/acme/plugin.sock\n    user_id: acme\n",
+            "plugin.process.user_id: must be a whole number",
+        ),
+        (
+            "    socket: plugin.sock\n    user_id: 990\n",
+            "plugin.process: socket:",
+        ),
+        (
+            "    socket: 127.0.0.1:9000\n    user_id: 990\n",
+            "plugin.process: socket:",
+        ),
+        (
+            "    socket: /run/acme/plugin.sock\n    user_id: 65534\n",
+            "plugin.process: user_id:",
+        ),
+        (
+            "    address: 127.0.0.1:9000\n    socket: /run/acme/p.sock\n    user_id: 990\n",
+            "plugin.process.address: is not a setting",
+        ),
+    ] {
+        folder.refused(&place(lines), said);
+    }
+}

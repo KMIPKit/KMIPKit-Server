@@ -144,6 +144,8 @@ of data that is too large.
 A message takes more memory read than written. A page of empty keys is the
 worst: 2 bytes each, and 184 in memory. So 4 MiB of them, which only a
 broken plugin sends, take some 400 MB before they are refused.
+**Not any more**: their entries are counted first
+([0030](0030-a-plugin-in-another-process.md), point 7).
 
 ### 9. How the code is made
 

@@ -335,9 +335,11 @@ own. The contract is the same either way.
 ## The contract as messages
 
 A plugin in a process of its own speaks with the server over a local
-socket, with gRPC. **The server does not do it yet**: today a plugin is
-compiled in. The messages are written, in the package
-`kmipkit-plugin-grpc`, for who wants to read them:
+socket, with gRPC. **The server's side is written**, and `plugin.process` in
+the configuration chooses it
+([`configuration.md`](configuration.md#a-plugin-in-another-process)). The
+library that makes a process of a plugin is not written yet. The messages
+are in the package `kmipkit-plugin-grpc`:
 [`plugin.proto`](../contract/kmipkit-plugin-grpc/proto/plugin.proto).
 
 They say this contract and nothing more. Each call has a request and an
@@ -354,11 +356,31 @@ answer. What the messages have of their own:
   in. Everything else is plain fields.
 - **A message has at most `max_message_bytes` and 4 MiB more.** The 4 MiB
   are for all that is not data: the reference, the texts, the attributes, a
-  page of keys.
+  page of keys. The answer of a call that gives no data has the 4 MiB only.
+- **An answer has at most 65536 entries in all its lists**: the keys of a
+  page, their digests and their attributes.
+
+What the server expects of the process, whatever language it is written in:
+
+- **It opens its own socket**, in a folder that is its own (`chmod 750`),
+  and the socket gives nothing to others (`chmod 660`). It does not take it
+  from systemd: the kernel would say that root listens.
+- **A new connection begins with `Greet`, `Close`, `Open` and
+  `Capabilities`.** `Close` arrives also when nothing is open, and `Open`
+  works again after it, any number of times. The capabilities are the same
+  every time, but for the libraries loaded.
+- **An error of the contract goes in the answer**, not in the status of
+  gRPC. Any status that is not OK is a call with no answer.
+- **The server stops waiting at its deadline**, and then what the plugin
+  did is not known. If the call changed something, the connection is over: a
+  plugin that is slow and does not look at its deadline is one that falls.
+- **A reference of long data** is good for the connection it began on.
+- What the plugin writes in an error goes to the log of the server, 500
+  characters at most.
 
 A plugin in Rust writes the two traits, as always, and never sees a
-message. [Decision 0029](decisions/0029-the-messages-of-grpc.md) has the
-reasons.
+message. Decisions [0029](decisions/0029-the-messages-of-grpc.md) and
+[0030](decisions/0030-a-plugin-in-another-process.md) have the reasons.
 
 ## The checker
 

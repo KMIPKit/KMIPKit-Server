@@ -122,6 +122,21 @@ It fails if a case fails that is not in `conformance/expect-fail-*.txt`,
 or if one passes that is. A line is added to those files with a reason that
 cites the specification, and a decision record.
 
+**With the plugin in another process.** The page must come out the same. The
+tests have a process with the software plugin, which never ends by itself:
+
+```bash
+mkdir -m 700 /tmp/kmipkit-plugin
+KMIPKIT_SERVER_TEST_SOCKET=/tmp/kmipkit-plugin/plugin.sock \
+  cargo test -p kmipkit-server --test server -- --ignored --exact plugin_process
+```
+
+Then `kmipkit-server run` with an empty catalogue and a configuration file
+that has the certificates of the folder of a lab, its four clients, each with
+the operations the server performs, and `plugin.process` with that socket and
+your own `id -u`. The path of the master key must be whole. A `lab` cannot do
+it: it makes its own plugin.
+
 `git config core.hooksPath .githooks` turns on a hook that runs the first
 two before each push.
 
