@@ -90,5 +90,7 @@ named.
 - A client that sends credentials is refused though its certificate is
   good. That is on purpose, and the reason says where to look.
 - A request with *Undo* performs nothing, not even what would succeed.
+  (No longer: [decision 0024](0024-the-undo-of-a-batch.md) undoes what
+  is of the catalogue alone.)
 - A client cannot tell an operation the server lacks from one it was not
   given, unless it was given it.

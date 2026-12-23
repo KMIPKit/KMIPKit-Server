@@ -24,7 +24,7 @@ pub mod testing;
 
 pub use clients::{Clients, Enrolment, Permissions, WrittenPermissions, seen};
 pub use kmipkit::s2c::Refusal;
-pub use request::{Call, NoOperations, OPERATIONS, Operations};
+pub use request::{Call, NoOperations, OPERATIONS, Operations, Step};
 
 /// Where the server listens, and as whom.
 #[derive(Debug, Clone)]

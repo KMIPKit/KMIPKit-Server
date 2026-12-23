@@ -18,9 +18,10 @@ use kmipkit::spec::{Operation, ResultReason};
 use kmipkit::ttlv::Ttlv;
 use kmipkit_plugin::{BackendError, Call as Declared, Context, DestroyKind, ErrorKind, Health};
 
-use crate::door::{Call, Operations};
+use crate::door::{Call, Operations, Step};
 use crate::gate::Gate;
 use crate::store::{AuditLine, ObjectId, Store, StoreError, Transaction};
+use kmipkit_plugin::RequestId;
 
 // For the battery of the store, which holds a search to `state_at`.
 pub(crate) mod attributes;
@@ -30,6 +31,7 @@ mod locate;
 mod material;
 mod operations;
 mod states;
+mod undo;
 
 /// The one tenant, while the server has one.
 const TENANT: &str = Context::DEFAULT_TENANT;
@@ -390,6 +392,14 @@ impl Operations for Core {
             object: None,
             outcome: Some(outcome(refused)),
         })
+    }
+
+    fn undoes(&self, operation: Operation) -> bool {
+        self.can_undo(operation)
+    }
+
+    fn undo(&self, client: &str, request: RequestId, steps: &[Step]) -> Result<(), Refusal> {
+        self.undo_steps(client, request, steps)
     }
 }
 

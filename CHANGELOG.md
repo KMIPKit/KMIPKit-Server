@@ -186,3 +186,13 @@ released yet.
   [`docs/journal.md`](docs/journal.md)). An attribute with several
   values is not changed in such a backend. Nothing changes with the
   software plugin, which keeps none.
+- *Batch Error Continuation Option* *Undo*: when an item of the batch
+  fails, what the items before it changed is put back, and they are
+  answered *Operation Undone*. Only what is of the catalogue alone is
+  undone: a change of state or of an attribute that the backend does not
+  keep, and what only reads. A request with an item before its last that
+  could not be undone (*Create*, *Register*, *Get*, *Destroy*...) is
+  refused whole, *Feature Not Supported*, before anything is done.
+  *Query* says *Batch Undo Capability* true with a backend that lets a
+  change be undone, as the software plugin does (decision 0024). The
+  case BL-M-2 of the three versions passes, in continuous integration.
