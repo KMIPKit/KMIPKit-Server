@@ -54,9 +54,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
       # The OASIS test cases, played against the program with the software
-      # plugin: those of the Baseline Server, SKFF-M and SKLC-M, of KMIP
-      # 2.0, 2.1 and 3.0 (the test `the_oasis_cases_pass` has the list, and
-      # says which case is left out and why). The player and the cases are
+      # plugin: those of the Baseline Server, SKFF-M, SKLC-M and CS-BC-M,
+      # of KMIP 2.0, 2.1 and 3.0 (the test `the_oasis_cases_pass` has the
+      # list, and says which case is left out and why). The player and the cases are
       # of KMIPKit and are not copied here (decision 0017): they are taken
       # at this commit, after every step that looks at the whole folder.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

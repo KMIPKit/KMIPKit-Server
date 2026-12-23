@@ -195,7 +195,8 @@ impl Drop for Folder {
 /// performs.
 const OPERATIONS: &str = "[DiscoverVersions, Query, Interop, Log, Create, Register, Get, \
     GetAttributes, GetAttributeList, AddAttribute, ModifyAttribute, SetAttribute, \
-    AdjustAttribute, DeleteAttribute, Check, Locate, Activate, Revoke, Destroy, Obliterate]";
+    AdjustAttribute, DeleteAttribute, Check, Locate, Activate, Revoke, Destroy, Obliterate, \
+    Encrypt, Decrypt]";
 
 /// The example of `docs/configuration.md`, as it is written there.
 fn example() -> String {
@@ -436,9 +437,9 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, the two of the plugin and the fourteen of the
+    // Its own four, the four of the plugin and the fourteen of the
     // catalogue.
-    assert_eq!(answer.operations.len(), 20);
+    assert_eq!(answer.operations.len(), 22);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -770,10 +771,168 @@ fn a_private_key_is_registered_and_given_in_every_format_of_its_algorithm() {
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
 }
 
+/// Data is encrypted and decrypted, whole and in several requests, with
+/// ciphers that have a padding and ciphers that have a tag; what does not
+/// decrypt says no more than that; and nothing of the data, of an IV or
+/// of a tag is in the catalogue or in the log at its most.
+#[test]
+fn what_is_encrypted_is_nowhere_but_in_the_answers() {
+    use kmipkit::protocol::attributes::CryptographicParameters;
+    use kmipkit::protocol::operations::{DecryptRequest, EncryptRequest};
+    use kmipkit::spec::{BlockCipherMode, PaddingMethod};
+
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let (server, said, mut log, port) = folder.start(&folder.served(&catalogue));
+    let mut client = connect(&folder, port);
+    let refusal = |error| match error {
+        Error::Server {
+            reason, message, ..
+        } => (reason.and_then(|reason| reason.known()), message),
+        other => panic!("{other}"),
+    };
+    let clear = b"what nobody else may read, and is more than two blocks long".to_vec();
+    let mut nowhere = vec![clear[..16].to_vec(), clear[16..32].to_vec()];
+    let mut refused = Vec::new();
+    let mode = |mode: BlockCipherMode| CryptographicParameters::new().block_cipher_mode(mode);
+    let padded = |name| mode(name).padding_method(PaddingMethod::Pkcs5);
+    for (algorithm, bits, parameters) in [
+        (
+            CryptographicAlgorithm::Aes,
+            256,
+            padded(BlockCipherMode::Cbc),
+        ),
+        (
+            CryptographicAlgorithm::TripleDes,
+            168,
+            padded(BlockCipherMode::Cbc),
+        ),
+        (CryptographicAlgorithm::Aes, 128, mode(BlockCipherMode::Gcm)),
+        (
+            CryptographicAlgorithm::ChaCha20Poly1305,
+            256,
+            CryptographicParameters::new(),
+        ),
+    ] {
+        let usage = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
+        let key = client.create_symmetric_key(algorithm, bits);
+        let key = key.cryptographic_usage_mask(usage).send().unwrap();
+        let id = key.unique_identifier;
+        client.activate(id.clone()).send().unwrap();
+        let encrypt = |data: &[u8]| EncryptRequest {
+            unique_identifier: Some(id.clone()),
+            cryptographic_parameters: Some(parameters.clone()),
+            data: Some(data.to_vec().into()),
+            ..EncryptRequest::default()
+        };
+        let made = client.send(&encrypt(&clear)).unwrap();
+        let (data, iv) = (made.data.unwrap(), made.iv_counter_nonce.unwrap());
+        let tag = made.authenticated_encryption_tag;
+        let decrypt = |data: &[u8]| DecryptRequest {
+            unique_identifier: Some(id.clone()),
+            cryptographic_parameters: Some(parameters.clone()),
+            data: Some(data.to_vec().into()),
+            iv_counter_nonce: Some(iv.clone()),
+            authenticated_encryption_tag: tag.clone(),
+            ..DecryptRequest::default()
+        };
+        let whole = client.send(&decrypt(&data)).unwrap();
+        assert_eq!(whole.data.unwrap().as_slice(), clear);
+
+        // The same in three requests: the first of 20 bytes, which is no
+        // whole number of blocks.
+        let first = EncryptRequest {
+            init_indicator: Some(true),
+            iv_counter_nonce: Some(iv.clone()),
+            ..encrypt(&clear[..20])
+        };
+        let begun = client.send(&first).unwrap();
+        let next = |data: &[u8], last| EncryptRequest {
+            cryptographic_parameters: None,
+            correlation_value: begun.correlation_value.clone(),
+            final_indicator: Some(last),
+            ..encrypt(data)
+        };
+        let middle = client.send(&next(&clear[20..41], false)).unwrap();
+        let last = client.send(&next(&clear[41..], true)).unwrap();
+        let pieces = [&begun.data, &middle.data, &last.data];
+        let pieces: Vec<u8> = pieces
+            .into_iter()
+            .flatten()
+            .flat_map(|piece| piece.to_vec())
+            .collect();
+        assert_eq!(pieces, *data);
+        assert_eq!(last.authenticated_encryption_tag, tag);
+        let first = DecryptRequest {
+            init_indicator: Some(true),
+            ..decrypt(&data[..20])
+        };
+        let begun = client.send(&first).unwrap();
+        let last = DecryptRequest {
+            unique_identifier: Some(id.clone()),
+            data: Some(data[20..].to_vec().into()),
+            correlation_value: begun.correlation_value,
+            final_indicator: Some(true),
+            ..DecryptRequest::default()
+        };
+        let last = client.send(&last).unwrap();
+        // With a tag, nothing is given before it verifies.
+        assert_eq!(begun.data.is_none(), tag.is_some());
+        let pieces = [begun.data, last.data].into_iter().flatten();
+        let pieces: Vec<u8> = pieces.flat_map(|piece| piece.to_vec()).collect();
+        assert_eq!(pieces, clear);
+
+        // Another end, another length and, if there is one, another tag:
+        // the same answer, to the letter.
+        let mut wrong = data.to_vec();
+        *wrong.last_mut().unwrap() ^= 0xFF;
+        for data in [&wrong[..], &data[..data.len() - 1]] {
+            let answer = client.send(&decrypt(data));
+            refused.push(refusal(answer.map(drop).unwrap_err()));
+        }
+        if let Some(mut tag) = tag.clone() {
+            tag[3] ^= 1;
+            let answer = client.send(&DecryptRequest {
+                authenticated_encryption_tag: Some(tag),
+                ..decrypt(&data)
+            });
+            refused.push(refusal(answer.map(drop).unwrap_err()));
+        }
+        nowhere.extend([data[..16].to_vec(), iv]);
+        nowhere.extend(tag);
+    }
+    assert_eq!(refused.len(), 10);
+    assert_eq!(refused[0].0, Some(ResultReason::CryptographicFailure));
+    for answer in &refused {
+        assert_eq!(answer, &refused[0]);
+    }
+    stop(server, said, &mut log);
+
+    // Every table of the catalogue, whole.
+    let mut sql = catalogue.client();
+    let kept = "SELECT concat((SELECT string_agg(o::text, ' ') FROM objects o), \
+                (SELECT string_agg(a::text, ' ') FROM attributes a), \
+                (SELECT string_agg(a::text, ' ') FROM audit a), \
+                (SELECT string_agg(j::text, ' ') FROM journal j))";
+    let kept: String = sql.query_one(kept, &[]).unwrap().get(0);
+    assert!(kept.contains("Decrypt") && kept.contains("failed: CryptographicFailure"));
+    for secret in nowhere {
+        assert!(secret.len() >= 8);
+        let hex: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        let list = format!("{secret:?}");
+        let list = list.trim_matches(['[', ']']);
+        let text = String::from_utf8_lossy(&secret);
+        for place in [&kept, &log.to_lowercase(), &log] {
+            assert!(!place.contains(&hex) && !place.contains(list));
+            assert!(!place.contains(&*text), "{text}");
+        }
+    }
+}
+
 /// The OASIS cases the server passes, of the profiles of KMIP 2.0, 2.1 and
 /// 3.0, played by `kmipkit-oasis-player` against the server with the
 /// software plugin: the Baseline Server, BL-M; the twelve formats of a
-/// symmetric key, SKFF-M; and its life, SKLC-M.
+/// symmetric key, SKFF-M; its life, SKLC-M; and what is encrypted with it,
+/// CS-BC-M.
 ///
 /// A name that ends in `{}` is played in each version, and another in its
 /// own. **SKFF-M-9-30 is not here**: it expects the answer of *Get
@@ -785,7 +944,7 @@ fn a_private_key_is_registered_and_given_in_every_format_of_its_algorithm() {
 /// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
 /// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
 /// of the continuous integration sets both (`CONTRIBUTING.md`).
-const CASES: [&str; 30] = [
+const CASES: [&str; 52] = [
     "BL-M-1-{}",
     "BL-M-2-{}",
     "BL-M-3-{}",
@@ -816,6 +975,28 @@ const CASES: [&str; 30] = [
     "SKLC-M-1-{}",
     "SKLC-M-2-{}",
     "SKLC-M-3-{}",
+    "CS-BC-M-1-{}",
+    "CS-BC-M-2-{}",
+    "CS-BC-M-3-{}",
+    "CS-BC-M-4-{}",
+    "CS-BC-M-5-{}",
+    "CS-BC-M-6-{}",
+    "CS-BC-M-7-{}",
+    "CS-BC-M-8-{}",
+    "CS-BC-M-9-{}",
+    "CS-BC-M-10-{}",
+    "CS-BC-M-11-{}",
+    "CS-BC-M-12-{}",
+    "CS-BC-M-13-{}",
+    "CS-BC-M-14-{}",
+    "CS-BC-M-GCM-1-{}",
+    "CS-BC-M-GCM-2-{}",
+    "CS-BC-M-GCM-3-{}",
+    "CS-BC-M-CHACHA20-1-{}",
+    "CS-BC-M-CHACHA20-2-{}",
+    "CS-BC-M-CHACHA20-3-{}",
+    "CS-BC-M-CHACHA20-4-30",
+    "CS-BC-M-CHACHA20POLY1305-1-{}",
 ];
 
 /// Plays the mandatory cases of each version whose names have one of
@@ -1051,6 +1232,18 @@ fn the_plugin_and_the_journal_are_settings_like_any_other() {
         &leased("4294967296"),
         "objects.lease_time_seconds: must be a whole number",
     );
+    for (setting, most) in [
+        ("max_bytes", "4294967296"),
+        ("idle_timeout_seconds", "86401"),
+        ("max_per_client", "65537"),
+    ] {
+        let with = |value: &str| format!("{valid}streams:\n  {setting}: {value}\n");
+        assert_eq!(folder.validate(&with("7")), None);
+        for wrong in ["0", most] {
+            let named = format!("streams.{setting}: must be a whole number");
+            folder.refused(&with(wrong), &named);
+        }
+    }
 }
 
 #[test]
