@@ -68,6 +68,9 @@ pub(super) struct Stream {
     touched: Instant,
 }
 
+/// The long data a request leaves half way, if it does, and its name.
+type GoesOn = Option<(Correlation, Stream)>;
+
 /// Which part of the data a request brings.
 #[derive(Debug, PartialEq, Eq)]
 enum Part {
@@ -501,7 +504,7 @@ impl Core {
         asked: &Asked,
         key: &KeyRef,
         work: Work,
-    ) -> Result<(Vec<Ttlv>, Option<(Correlation, Stream)>), Refusal> {
+    ) -> Result<(Vec<Ttlv>, GoesOn), Refusal> {
         let (parameters, name, stream, no_tag) = match work {
             Work::New { parameters, no_tag } => (parameters, None, None, no_tag),
             Work::Begun(name, stream) => {

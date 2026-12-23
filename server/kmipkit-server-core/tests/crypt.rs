@@ -19,6 +19,17 @@ const VERSIONS: [Version; 3] = [Version::V2_0, Version::V2_1, Version::V3_0];
 /// Something to look for where it must not be.
 const CLEAR: &[u8] = b"what nobody else may read";
 
+/// A backend that keeps no state: a key is made with its dates.
+fn lab() -> Lab {
+    lab_with(Settings::default())
+}
+
+fn lab_with(settings: Settings) -> Lab {
+    let mut capabilities = FakePlugin::full_capabilities();
+    capabilities.keeps.clear();
+    Lab::with(FakePlugin::new().with_capabilities(capabilities), settings)
+}
+
 fn gcm() -> CryptographicParameters {
     CryptographicParameters {
         block_cipher_mode: Some(BlockCipherMode::Gcm.into()),
@@ -134,8 +145,10 @@ fn limits(total: i64, unit: UsageLimitsUnit) -> Attribute {
 
 #[test]
 fn what_is_encrypted_is_decrypted_in_every_version() {
+    // With a backend that keeps the state too.
     let lab = Lab::new();
-    let id = lab.key(vec![]);
+    let id = lab.create().unwrap();
+    lab.activate(&id).unwrap();
     for version in VERSIONS {
         let made = lab
             .encrypt_as("lab", version, &encrypt(&id, CLEAR))
@@ -166,7 +179,7 @@ fn what_is_encrypted_is_decrypted_in_every_version() {
 
 #[test]
 fn the_parameters_are_those_of_the_request_or_else_those_of_the_key() {
-    let lab = Lab::new();
+    let lab = lab();
     let with = lab.key(vec![Attribute::CryptographicParameters(gcm())]);
     let without = lab.key(vec![]);
     let silent = |id: &str| EncryptRequest {
@@ -187,7 +200,7 @@ fn the_parameters_are_those_of_the_request_or_else_those_of_the_key() {
 #[test]
 fn a_key_is_used_when_its_state_its_dates_and_its_mask_allow_it() {
     use ResultReason::{IncompatibleCryptographicUsageMask, WrongKeyLifecycleState};
-    let lab = Lab::new();
+    let lab = lab();
     let good = lab.key(vec![]);
     let made = lab.encrypt(&encrypt(&good, CLEAR)).unwrap();
     let ask = |version, id: &str| {
@@ -268,7 +281,7 @@ fn a_key_is_used_when_its_state_its_dates_and_its_mask_allow_it() {
 fn what_is_not_a_symmetric_key_encrypts_nothing() {
     use kmipkit::protocol::objects::{KeyBlock, KeyMaterial, KeyValue, SecretData};
     use kmipkit::spec::SecretDataType;
-    let lab = Lab::new();
+    let lab = lab();
     let block = |format: KeyFormatType, bytes: Vec<u8>| {
         let mut block = KeyBlock::new(format, Vec::new());
         block.key_value = Some(KeyValue::Plain {
@@ -306,7 +319,7 @@ fn what_is_not_a_symmetric_key_encrypts_nothing() {
 
 #[test]
 fn a_request_that_is_not_whole_is_refused_and_says_what_it_lacks() {
-    let lab = Lab::new();
+    let lab = lab();
     let id = lab.key(vec![]);
     let made = lab.encrypt(&encrypt(&id, CLEAR)).unwrap();
     let sent = || encrypt(&id, CLEAR);
@@ -419,7 +432,7 @@ fn a_request_that_is_not_whole_is_refused_and_says_what_it_lacks() {
 /// clear data is given until the tag has verified.
 #[test]
 fn long_data_comes_in_several_requests() {
-    let lab = Lab::new();
+    let lab = lab();
     let id = lab.key(vec![]);
     let first = EncryptRequest {
         init_indicator: Some(true),
@@ -491,7 +504,7 @@ fn long_data_comes_in_several_requests() {
 /// One answer, one text, for every value that is not good.
 #[test]
 fn a_correlation_value_is_of_the_client_the_key_and_the_operation_that_began() {
-    let lab = Lab::new();
+    let lab = lab();
     let (id, another) = (lab.key(vec![]), lab.key(vec![]));
     let theirs = {
         let mut attributes = key_attributes();
@@ -550,7 +563,7 @@ fn long_data_has_a_size_a_number_and_a_time() {
         streams_per_client: 2,
         ..Settings::default()
     };
-    let lab = Lab::with(FakePlugin::new(), settings);
+    let lab = lab_with(settings);
     let id = lab.key(vec![]);
     let too_much = ResultReason::ServerLimitExceeded;
 
@@ -582,7 +595,7 @@ fn long_data_has_a_size_a_number_and_a_time() {
 
 #[test]
 fn usage_limits_are_taken_before_and_only_by_what_protects() {
-    let lab = Lab::new();
+    let lab = lab();
     let id = lab.key(vec![limits(10, UsageLimitsUnit::Byte)]);
     let made = lab.encrypt(&encrypt(&id, b"123456")).unwrap();
     assert_eq!(lab.count_left(&id), Some(4));
@@ -623,7 +636,7 @@ fn usage_limits_are_taken_before_and_only_by_what_protects() {
 /// begins to be used for applying cryptographic protection".
 #[test]
 fn usage_limits_are_not_changed_once_they_are_used() {
-    let lab = Lab::new();
+    let lab = lab();
     let id = lab.key(vec![limits(10, UsageLimitsUnit::Byte)]);
     let set = |total| lab.change(&id, Change::Set(limits(total, UsageLimitsUnit::Byte)));
     set(20).unwrap();
@@ -639,7 +652,7 @@ fn usage_limits_are_not_changed_once_they_are_used() {
 /// no transaction open meanwhile.
 #[test]
 fn uses_of_one_key_run_at_the_same_time() {
-    let lab = Lab::new();
+    let lab = lab();
     let id = lab.key(vec![]);
     std::thread::scope(|scope| {
         for _ in 0..8 {
@@ -659,7 +672,7 @@ fn uses_of_one_key_run_at_the_same_time() {
 
 #[test]
 fn what_cannot_be_audited_is_not_answered() {
-    let lab = Lab::new();
+    let lab = lab();
     let id = lab.key(vec![]);
     lab.encrypt(&encrypt(&id, CLEAR)).unwrap();
     // The look at the object is saved, and the line of the use is not.
@@ -686,7 +699,7 @@ fn what_cannot_be_audited_is_not_answered() {
 /// sent again, it would be encrypted twice, and the rest out of place.
 #[test]
 fn a_piece_that_is_not_audited_ends_the_data() {
-    let lab = Lab::new();
+    let lab = lab();
     let id = lab.key(vec![]);
     let mut again = Vec::new();
     for at in 1..12 {

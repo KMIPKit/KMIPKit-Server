@@ -211,9 +211,9 @@ impl Core {
 
     /// One pass of the task: forgets the long data that waited too long,
     /// asks the backend how it is and, unless it is down, settles the rows
-    /// of the journal that are due. Only then do
-    /// requests reach a backend that was down: what it left half done is
-    /// settled before it is used again.
+    /// of the journal that are due. Only then do requests reach a backend
+    /// that was down: what it left half done is settled before it is used
+    /// again.
     pub fn pass(&self) -> Health {
         // Looking at the table forgets what is old in it.
         drop(self.streams());

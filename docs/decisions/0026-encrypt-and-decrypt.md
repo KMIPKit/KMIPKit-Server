@@ -109,6 +109,9 @@ requests.
     ask *Decrypt* gets the clear data anyway. What must not happen is that
     an application passes on to a stranger whether it failed; a mode with
     a tag has no such trap.
+    The time says no more than the answer does: OpenSSL looks at the
+    padding once all the data is decrypted, and each answer, good or bad,
+    waits for its line of the audit trail.
 12. **Data in several requests.** A request with *Init Indicator* begins
     and is answered a *Correlation Value* of 16 random bytes; the next
     bring it; the one with *Final Indicator* ends.
@@ -116,7 +119,9 @@ requests.
       value that was never given, of another client, another key or the
       other operation, ended, expired or in use by another request at this
       moment is *Invalid Correlation Value*, with one text for all.
-    - A request that fails after its value was accepted ends the data.
+    - A request that fails after its value was accepted ends the data, also
+      when what fails is its audit line: the backend has had the piece, and
+      the client that sends it again would have it encrypted twice.
     - The parameters may be repeated, the same. The IV, the additional
       data and the tag come with the first request (the specification:
       "this data MUST be supplied on the initial Decrypt request") and are
@@ -148,7 +153,15 @@ requests.
 
 ## Consequences
 
-- The 64 mandatory cases CS-BC-M pass.
+- The mandatory cases CS-BC-M pass, in continuous integration, but
+  **CS-BC-M-13-20**. It registers a key with *Random IV* true, encrypts,
+  and has as the answer the IV and the data of one run. A server passes it
+  to the letter only if its random IV is `FF0203...16` every time. The
+  profiles let the output vary where "the operation inherently contains
+  variable output" (KMIP Profiles 2.0, section 4.1.1), and the cases of
+  2.1 and 3.0 have a symbol there. The player lets it vary only with a key
+  the server made. It is the player that must change, in KMIPKit. The same
+  case with the two symbols passes.
 - **KMIP 3.0 deactivates a key when its *Usage Limits* are reached**
   (section 4.67), and this server does not: the case CS-BC-M-7-30 expects
   *Permission Denied* of the next *Encrypt*, which is what it gets, and

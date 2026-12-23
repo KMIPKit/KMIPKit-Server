@@ -221,7 +221,9 @@ released yet.
   of the clear data is given until the tag has verified. A client needs
   `Encrypt` and `Decrypt` among its `operations`. New settings: `streams`
   (decision 0026, and [`docs/crypt.md`](docs/crypt.md)). The CS-BC-M cases
-  of the three versions pass, in continuous integration.
+  of the three versions pass, in continuous integration, but CS-BC-M-13
+  of KMIP 2.0: it asks for a random IV and has the one of one run, which
+  the player compares.
 - The lines of the audit trail that change nothing are written in groups,
   one transaction for all those that wait.
 - *Usage Limits* are no longer changed nor deleted once some are used.

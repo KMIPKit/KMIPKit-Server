@@ -938,13 +938,16 @@ fn what_is_encrypted_is_nowhere_but_in_the_answers() {
 /// own. **SKFF-M-9-30 is not here**: it expects the answer of *Get
 /// Attribute List* in one order and SKFF-M-10-30, 11 and 12 in another,
 /// the player compares in order, and the server answers the order of the
-/// three (decision 0022).
+/// three (decision 0022). **Nor is CS-BC-M-13-20**: it asks for a random
+/// IV and has the IV and the data of one run, where those of 2.1 and 3.0
+/// have a symbol. The profiles let that output vary (2.0, section 4.1.1),
+/// and the player does not (decision 0026).
 ///
 /// The player and the cases are of the repository of KMIPKit, and neither
 /// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
 /// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
 /// of the continuous integration sets both (`CONTRIBUTING.md`).
-const CASES: [&str; 52] = [
+const CASES: [&str; 53] = [
     "BL-M-1-{}",
     "BL-M-2-{}",
     "BL-M-3-{}",
@@ -987,7 +990,8 @@ const CASES: [&str; 52] = [
     "CS-BC-M-10-{}",
     "CS-BC-M-11-{}",
     "CS-BC-M-12-{}",
-    "CS-BC-M-13-{}",
+    "CS-BC-M-13-21",
+    "CS-BC-M-13-30",
     "CS-BC-M-14-{}",
     "CS-BC-M-GCM-1-{}",
     "CS-BC-M-GCM-2-{}",
