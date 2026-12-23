@@ -117,7 +117,9 @@ impl Served {
 impl Drop for Served {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
+            // Waits for the listener to be closed: one that still is there takes
+            // a connection and resets it, and the test expects a refusal.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         }
         log::debug!("nobody listens at {}", self.socket.display());
     }

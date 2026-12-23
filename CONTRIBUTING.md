@@ -69,7 +69,7 @@ is built on, uses OpenSSL).
 - A new dependency is a decision, written in
   [`docs/decisions/`](docs/decisions/README.md).
 - A change to the plugin contract (`contract/kmipkit-plugin`) is a
-  decision too, with its record: version 0.1 is closed
+  decision too, with its record
   ([decision 0009](docs/decisions/0009-contract-0-1-is-closed.md)). It
   comes with its change in the checker, in the fake backend, in the
   messages of gRPC and in [`docs/contract.md`](docs/contract.md).

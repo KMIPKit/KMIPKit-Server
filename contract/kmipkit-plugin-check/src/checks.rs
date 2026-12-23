@@ -1428,10 +1428,6 @@ impl Run<'_> {
 }
 
 fn signatures(run: &mut Run<'_>) -> Checked {
-    let calls = [Call::CreateKeyPair, Call::Sign, Call::Verify];
-    if !calls.iter().any(|call| run.declares(*call)) {
-        return skip("none of create_key_pair, sign and verify is declared");
-    }
     let mut tried = 0;
     for kind in KeyKind::ALL {
         let spec = kind.spec();
@@ -1511,8 +1507,8 @@ fn signatures(run: &mut Run<'_>) -> Checked {
     }
     if tried == 0 {
         return skip(
-            "none of the keys declared is one the checker knows: RSA of 2048 bits, EC on P-256 \
-             and Ed25519",
+            "no private key is made or imported, and no signature verified, of the kinds the \
+             checker knows: RSA of 2048 bits, EC on P-256 and Ed25519",
         );
     }
     Ok(())
@@ -1665,27 +1661,26 @@ fn verify_with(run: &mut Run<'_>, kind: KeyKind) -> Checked {
         *changed.last_mut().unwrap_or(&mut 0) ^= 1;
         let mut other_data = data.clone();
         other_data[0] ^= 1;
-        let wrong: [(&str, &[u8], &[u8], &[u8]); 5] = [
-            ("a signature with a bit changed", &public, &data, &changed),
+        let half = &signature[..signature.len() / 2];
+        for (what, answer) in [
+            (
+                "a signature with a bit changed",
+                whole(&public, &data, &changed),
+            ),
             (
                 "the signature of other data",
-                &public,
-                &other_data,
-                &signature,
+                whole(&public, &other_data, &signature),
             ),
-            ("the signature of another key", &other, &data, &signature),
             (
-                "half a signature",
-                &public,
-                &data,
-                &signature[..signature.len() / 2],
+                "the signature of another key",
+                whole(&other, &data, &signature),
             ),
-            ("an empty signature", &public, &data, &[]),
-        ];
-        for (what, public, data, signature) in wrong {
+            ("half a signature", whole(&public, &data, half)),
+            ("an empty signature", whole(&public, &data, &[])),
+        ] {
             let answer = ok(
                 &format!("verify, {what}, with {name}: a wrong signature is not an error; it"),
-                whole(public, data, signature),
+                answer,
             )?;
             ensure!(
                 answer.valid == Some(false),
