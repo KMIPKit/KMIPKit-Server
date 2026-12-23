@@ -1,0 +1,196 @@
+# Installing it: the lab
+
+> **This is a laboratory. Not for production, and not for a real key.**
+> The lab makes its own test certificates and its own test master key.
+> Whoever can read its folder, or is an administrator of the machine, has
+> every key in it. The server says so each time it starts.
+
+**What "at your own risk" means today.** Nobody from outside has audited
+this server. One person maintains it. There is no release, no promise that
+the next version opens the catalogue of this one, and no way yet to restore
+a backup that has been tried. If it loses your keys or gives them to
+somebody, there is nobody to call. So put in it only what you can lose and
+what anybody may read.
+
+There are two ways to run the lab. Both need the sources: nothing is
+published, neither a program nor an image.
+
+| | You need | Use it to |
+|---|---|---|
+| [With Docker](#with-docker) | Docker with Compose, and `openssl` | Try the server |
+| [From the sources](#from-the-sources) | Rust, OpenSSL with its headers, and a PostgreSQL 18 | Change the server, or try it without its image |
+
+## With Docker
+
+From the root of the repository:
+
+```bash
+(umask 077; echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)" > deploy/.env)
+docker compose --file deploy/compose.yaml up --build --detach --wait
+```
+
+The first line makes the password of PostgreSQL, in a file that is not
+committed ([`deploy/.env.example`](../deploy/.env.example)). The second
+builds the image, which takes some minutes the first time, and ends when
+the server listens. It listens on `127.0.0.1:5696`, for this machine and
+nobody else. For another port, write `KMIP_PORT=5796` in `deploy/.env`.
+
+Take out what a client needs:
+
+```bash
+docker compose --file deploy/compose.yaml cp server:/home/nonroot/lab/clients lab-clients
+```
+
+Then [use it](#using-it). The rest of its life:
+
+```bash
+docker compose --file deploy/compose.yaml logs server      # what it says
+docker compose --file deploy/compose.yaml stop             # everything stays
+docker compose --file deploy/compose.yaml down --volumes   # EVERYTHING GOES: keys, catalogue, certificates
+```
+
+### What is in it
+
+- **The server**, in an image built from this repository
+  ([`deploy/Dockerfile`](../deploy/Dockerfile)). It runs as the user 65532,
+  not root, with no capability of the system. The image has the program, its
+  licence, the C library and OpenSSL. It has no shell, and no secret.
+- **PostgreSQL 18**, the official image. It has no network: the server
+  reaches it through a Unix socket in a volume the two share, with the
+  password of `deploy/.env`.
+- **Three volumes**: `lab`, with the certificates and the master key;
+  `postgres-data`, with the catalogue; and the socket. **The first two go
+  together**: the catalogue without its master key opens no key.
+- **Two health checks.** That of the server is `kmipkit-server health`
+  ([below](#is-it-there)).
+
+Its settings are in [`deploy/lab.yaml`](../deploy/lab.yaml). After changing
+them: `docker compose --file deploy/compose.yaml restart server`.
+
+## From the sources
+
+Rust 1.94 or later, a C compiler, and OpenSSL 3 with its headers. And a
+PostgreSQL 18 or later, with a database and a role that owns it. If you have
+none, the script of the tests starts one in a container, on port 55432, and
+prints its address, `postgresql://kmipkit:<password>@127.0.0.1:55432/kmipkit`:
+
+```bash
+scripts/test-postgres.sh start
+```
+
+Write the password, alone, in a file `postgres-password`, and beside it a
+**lab file**, `lab.yaml`, that says where PostgreSQL is:
+
+```yaml
+catalogue:
+  host: 127.0.0.1
+  port: 55432
+  database: kmipkit
+  user: kmipkit
+  password_file: postgres-password
+```
+
+```bash
+chmod 600 postgres-password
+cargo build --release --locked --package kmipkit-server
+target/release/kmipkit-server lab lab.yaml lab
+```
+
+The last argument is the folder of what the lab makes. The server runs until
+`Ctrl+C` or `SIGTERM`.
+
+## What `lab` does
+
+```
+kmipkit-server lab <lab file> <folder>
+```
+
+1. It says that it is not for production, and that it is a lab. Always,
+   whatever its `log_level`.
+2. It makes in the folder what is not there:
+
+   | File | What it is |
+   |---|---|
+   | `clients/test-ca.pem` | The authority that signed the certificates. **Its key is written nowhere**: nothing else can be signed with it |
+   | `clients/test-client-1.pem` and `.key`, to `test-client-4` | Four clients |
+   | `test-server.pem` and `.key` | The certificate of the server, for `localhost` and `127.0.0.1` |
+   | `test-master.key` | The master key of the software plugin |
+
+   Every name starts with `test-`, and the name in every certificate with
+   `TEST`. The keys are for their owner alone.
+3. It starts a server with them and with the software plugin.
+
+- **The lab file is a [configuration file](configuration.md) without what
+  the lab makes.** `clients` and `plugin` are refused, and `listen` has
+  `address` alone. Any other setting may be written, with the same meaning
+  and default.
+- **It listens on `127.0.0.1:5696`** unless `listen.address` says otherwise.
+  If it is asked to listen beyond the machine it does, and warns each time.
+- **The four clients may ask for every operation**, *Obliterate* too. None
+  sees the objects of another.
+- **The certificates end after 60 days.** A lab that starts on their last
+  day, or later, makes all of them again: take the files of the clients out
+  again. The clients keep their objects. The master key is never made again.
+- **The catalogue of a lab is of a lab.** `kmipkit-server run` does not open
+  it, and `lab` does not open the catalogue of a server.
+- **Do not lose the folder and keep the catalogue**: without its master key
+  no key opens. Throw both away.
+
+## Using it
+
+Any client of KMIP 2.0, 2.1 or 3.0 that speaks TTLV over TLS and has a
+certificate. For one, the command line of
+[KMIPKit](https://github.com/garaguv/KMIPKit)
+(`cargo install --locked kmipkit-cli`):
+
+```bash
+export KMIP="--host 127.0.0.1 --ca lab-clients/test-ca.pem
+  --cert lab-clients/test-client-1.pem --key lab-clients/test-client-1.key"
+kmipkit config check $KMIP
+kmipkit key create --name payments --activate $KMIP
+kmipkit key list $KMIP
+```
+
+(From the sources the folder is `lab/clients`.) A client on another machine
+finds a certificate that is not for the name it used: the lab is for this
+machine.
+
+### When something does not work
+
+The server says why in its log, and nothing to the client.
+
+| What happens | Why |
+|---|---|
+| The TLS handshake fails | The client shows no certificate of this lab. After a `down --volumes` the lab is another, and so are its certificates: take them out again |
+| `the catalogue was made with the plugin ...` | The catalogue is of a server and not of a lab, or the other way round. Use an empty one |
+| A key of before gives *Permission Denied* on *Get* | The master key is not the one of the catalogue: the folder of the lab was lost. Start with both empty |
+| `others than its owner can open it` | `chmod 600` on the file it names |
+
+## Is it there?
+
+```bash
+kmipkit-server health 127.0.0.1:5696
+```
+
+It ends with 0 if a server attends at that address, and with 1 if not. It
+opens a connection, says nothing and waits for the server to close it, so a
+server that hangs with its port open is not well. It needs no certificate,
+asks for nothing, and leaves no line in the audit trail; in the log, one at
+`debug`.
+
+It does not say how PostgreSQL or the backend are. A server with its
+database down attends, and answers errors.
+
+## A server that is not a lab
+
+There is no guide for one, because it is not for production. How `run`
+starts, with certificates and a master key of your own and the clients you
+enrol, is in [`configuration.md`](configuration.md). The image runs it too:
+its entry point is the program, and what it reads is given to it in volumes.
+
+## What it does
+
+[`conformance.md`](conformance.md) has what it was tried with and what does
+not pass. [`configuration.md`](configuration.md),
+["What it does not do yet"](configuration.md#what-it-does-not-do-yet), has
+what is missing.

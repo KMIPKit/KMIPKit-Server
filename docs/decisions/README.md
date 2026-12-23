@@ -32,3 +32,4 @@ record supersedes the old one and both stay.
 | [0024](0024-the-undo-of-a-batch.md) | The undo of a batch | Accepted |
 | [0025](0025-the-formats-of-a-key.md) | The formats of a key | Accepted |
 | [0026](0026-encrypt-and-decrypt.md) | Encrypt and Decrypt | Accepted |
+| [0027](0027-the-lab-and-its-image.md) | The lab, its image, and how conformance is shown | Accepted |
