@@ -6,6 +6,8 @@
 
 use std::future::Future;
 use std::marker::PhantomData;
+use std::net::Shutdown;
+use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -18,7 +20,6 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use kmipkit_plugin_grpc::{Reply, bounded};
 use prost::Message;
 use prost::bytes::Buf;
-use tokio::task::JoinHandle;
 use tonic::body::Body;
 use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
@@ -43,24 +44,28 @@ pub(crate) struct Connection {
     /// Its number, which no other connection of this process has.
     pub(crate) number: u64,
     sender: SendRequest<Body>,
-    driver: JoinHandle<()>,
+    /// The same socket the connection is on.
+    socket: std::os::unix::net::UnixStream,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // It would wait for a plugin that hangs to read what is left.
-        self.driver.abort();
+        // The socket is in a task of `hyper`, which would wait for a plugin
+        // that hangs to read what is left. This ends it, and that task.
+        self.socket.shutdown(Shutdown::Both).ok();
     }
 }
 
 impl Connection {
     /// Connects to the plugin. Nobody has greeted it yet.
     pub(crate) async fn new(socket: &Socket, number: u64) -> Result<Connection, String> {
-        let stream = TokioIo::new(socket.connect().await?);
-        let (sender, driver) = handshake(TokioExecutor::new(), stream)
+        let stream = socket.connect().await?;
+        let same = stream.as_fd().try_clone_to_owned();
+        let same = same.map_err(|error| format!("the socket of the plugin: {error}"))?;
+        let (sender, driver) = handshake(TokioExecutor::new(), TokioIo::new(stream))
             .await
             .map_err(|error| format!("the plugin does not speak HTTP/2: {error}"))?;
-        let driver = tokio::spawn(async move {
+        tokio::spawn(async move {
             if let Err(error) = driver.await {
                 log::debug!("the connection {number} with the plugin: {error}");
             }
@@ -68,7 +73,7 @@ impl Connection {
         Ok(Connection {
             number,
             sender,
-            driver,
+            socket: same.into(),
         })
     }
 
@@ -173,5 +178,53 @@ impl<Q, R: Reply> Decoder for Messages<Q, R> {
         // Its text names a field, and quotes nothing of the message.
         read.map(Some)
             .map_err(|error| Status::internal(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::time::Duration;
+
+    use kmipkit_plugin::Config;
+    use kmipkit_plugin_grpc::{largest_message, proto};
+
+    use super::*;
+    use crate::socket::tests::{Folder, me};
+
+    /// A plugin that is stopped with the socket full: what is left to send
+    /// would wait for it, and be sent, after the connection is given up.
+    #[test]
+    fn a_connection_that_is_dropped_is_closed_though_nobody_reads() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let folder = Folder::new("full");
+        let (listener, path) = folder.listener();
+        let socket = Socket::new(path, me()).unwrap();
+        let connection = runtime.block_on(Connection::new(&socket, 1)).unwrap();
+        let (mut plugin, _) = listener.accept().unwrap();
+        // It lets a message of any size come (RFC 9113, sections 6.5 and
+        // 6.9): SETTINGS_INITIAL_WINDOW_SIZE, and WINDOW_UPDATE. And it
+        // reads nothing.
+        plugin
+            .write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff])
+            .unwrap();
+        plugin
+            .write_all(&[0, 0, 4, 8, 0, 0, 0, 0, 0, 0x7f, 0, 0, 0])
+            .unwrap();
+        let request = proto::OpenRequest::new(&Config::new(" ".repeat(3 << 20))).unwrap();
+        let path = "/kmipkit.plugin.Plugin/Open";
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let answer = connection.call(path, request, largest_message(0), deadline);
+        let answer: Result<proto::OpenReply, Failed> = runtime.block_on(answer);
+        assert!(matches!(answer, Err(Failed::NoAnswer(_))), "{answer:?}");
+
+        drop(connection);
+        // A frame of a type nobody knows is ignored (section 4.1): only a
+        // socket that is closed refuses it.
+        let start = Instant::now();
+        while plugin.write_all(&[0, 0, 0, 0xfa, 0, 0, 0, 0, 0]).is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(2), "it is open");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

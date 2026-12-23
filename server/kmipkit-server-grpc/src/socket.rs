@@ -134,17 +134,16 @@ impl Socket {
     /// other end until the kernel has said who it is.
     pub(crate) async fn connect(&self) -> Result<UnixStream, String> {
         self.check()?;
+        self.reach().await
+    }
+
+    /// The process that listens at the path, if it is of the user of the
+    /// plugin. It is the kernel that says it (`SO_PEERCRED`), of the process
+    /// that called `listen`, as it was then.
+    async fn reach(&self) -> Result<UnixStream, String> {
         let stream = UnixStream::connect(&self.path)
             .await
             .map_err(|error| format!("{}: {error}", self.path.display()))?;
-        self.is_the_plugin(&stream)?;
-        Ok(stream)
-    }
-
-    /// Whether the process that listens at the other end is of the user of
-    /// the plugin. It is the kernel that says it (`SO_PEERCRED`), of the
-    /// process that called `listen`, as it was then.
-    fn is_the_plugin(&self, stream: &UnixStream) -> Result<(), String> {
         let peer = stream
             .peer_cred()
             .map_err(|error| format!("the kernel does not say who is at the other end: {error}"))?;
@@ -156,7 +155,7 @@ impl Socket {
                 self.user
             ));
         }
-        Ok(())
+        Ok(stream)
     }
 }
 
@@ -173,29 +172,29 @@ fn look(path: &Path) -> Result<Metadata, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::{DirBuilder, Permissions, set_permissions};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
 
     use super::*;
 
-    fn me() -> u32 {
+    pub(crate) fn me() -> u32 {
         rustix::process::geteuid().as_raw()
     }
 
     /// A private folder of a test, in `/tmp`: the path of a socket is
     /// short.
-    struct Folder(PathBuf);
+    pub(crate) struct Folder(PathBuf);
 
     impl Folder {
-        fn new(name: &str) -> Folder {
+        pub(crate) fn new(name: &str) -> Folder {
             let folder = PathBuf::from(format!("/tmp/kmipkit-{name}-{}", std::process::id()));
             DirBuilder::new().mode(0o700).create(&folder).unwrap();
             Folder(folder)
         }
         /// A socket somebody listens at, for its owner alone.
-        fn listener(&self) -> (UnixListener, PathBuf) {
+        pub(crate) fn listener(&self) -> (UnixListener, PathBuf) {
             let path = self.0.join("plugin.sock");
             let listener = UnixListener::bind(&path).unwrap();
             set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
@@ -292,7 +291,8 @@ mod tests {
     }
 
     /// The path may be right and the process not: what decides is what the
-    /// kernel says of who listens.
+    /// kernel says of who listens. The path is not looked at here: with one
+    /// user it would be refused first.
     #[test]
     fn a_process_of_another_user_is_not_the_plugin() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -302,10 +302,9 @@ mod tests {
         let folder = Folder::new("peer");
         let (_listener, path) = folder.listener();
         runtime.block_on(async {
-            let stream = UnixStream::connect(&path).await.unwrap();
             let socket = |user| Socket::new(&path, user).unwrap();
-            assert_eq!(socket(me()).is_the_plugin(&stream), Ok(()));
-            let said = socket(me() + 1).is_the_plugin(&stream).unwrap_err();
+            assert!(socket(me()).reach().await.is_ok());
+            let said = socket(me() + 1).reach().await.unwrap_err();
             assert!(said.contains("a process of the user"), "{said}");
         });
     }
