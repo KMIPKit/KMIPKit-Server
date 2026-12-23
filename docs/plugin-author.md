@@ -41,12 +41,12 @@ In `Cargo.toml`:
 
 ```toml
 [dependencies]
-kmipkit-plugin = { git = "https://github.com/KMIPKit/KMIPKit-Server" }
-kmipkit-plugin-process = { git = "https://github.com/KMIPKit/KMIPKit-Server" }
+kmipkit-plugin = { git = "https://github.com/garaguv/KMIPKit-Server" }
+kmipkit-plugin-process = { git = "https://github.com/garaguv/KMIPKit-Server" }
 serde_json = "1"
 
 [dev-dependencies]
-kmipkit-plugin-check = { git = "https://github.com/KMIPKit/KMIPKit-Server" }
+kmipkit-plugin-check = { git = "https://github.com/garaguv/KMIPKit-Server" }
 ```
 
 `Cargo.lock` keeps the commit you began with. The contract is version 0.2,
@@ -56,7 +56,7 @@ Then put the example in the place of `src/main.rs`, and follow the page with
 it at hand:
 
 ```bash
-curl --fail --output src/main.rs https://raw.githubusercontent.com/KMIPKit/KMIPKit-Server/main/contract/kmipkit-plugin-example/src/main.rs
+curl --fail --output src/main.rs https://raw.githubusercontent.com/garaguv/KMIPKit-Server/main/contract/kmipkit-plugin-example/src/main.rs
 cargo test
 ```
 
@@ -169,7 +169,7 @@ from a copy of the repository, and write a file `plugin.yaml` beside your
 `Cargo.toml`:
 
 ```bash
-git clone https://github.com/KMIPKit/KMIPKit-Server
+git clone https://github.com/garaguv/KMIPKit-Server
 cargo build --manifest-path KMIPKit-Server/Cargo.toml --package kmipkit-server
 cargo build
 mkdir -m 700 keys

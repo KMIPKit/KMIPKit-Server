@@ -25,7 +25,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
-repository = "https://github.com/KMIPKit/KMIPKit-Server"
+repository = "https://github.com/garaguv/KMIPKit-Server"
 
 [workspace.dependencies]
 # By version, as any user of the library. A change of KMIPKit that is not

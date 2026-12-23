@@ -25,7 +25,7 @@ RUN cargo build --release --locked --package kmipkit-server --package kmipkit-pl
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 LABEL org.opencontainers.image.title="KMIPKit-Server" \
       org.opencontainers.image.description="A KMIP server for a laboratory. Not for production." \
-      org.opencontainers.image.source="https://github.com/KMIPKit/KMIPKit-Server" \
+      org.opencontainers.image.source="https://github.com/garaguv/KMIPKit-Server" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY LICENSE /licenses/LICENSE
 COPY --from=build /source/target/release/kmipkit-server /usr/local/bin/kmipkit-server
