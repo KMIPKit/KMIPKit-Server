@@ -16,6 +16,7 @@ const CHANGES: &[(&str, &str)] = &[
         include_str!("../migrations/0001_catalogue.sql"),
     ),
     ("0002_search", include_str!("../migrations/0002_search.sql")),
+    ("0003_names", include_str!("../migrations/0003_names.sql")),
 ];
 
 /// The oldest PostgreSQL the store opens: the one it is tested with

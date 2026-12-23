@@ -34,7 +34,10 @@ The exact text of the interface is in the code:
    the object changed since. Transactions are serializable: two that
    check a rule and then write cannot both commit
    ([decision 0012](decisions/0012-serializable-transactions-and-a-version-per-object.md)).
-   `Conflict` is ordinary: the transaction is tried again.
+   `Conflict` is ordinary: the transaction is tried again, after a wait
+   that grows from a millisecond. The wait matters: while the
+   transaction that won is finishing its commit, PostgreSQL answers the
+   one that lost with a serialization failure as many times as it asks.
 4. **A query names its tenant.** It is the first argument of every
    method. The one exception is `journal_due_all_tenants`, for the
    server's own task. What belongs to another tenant is not there.
@@ -43,10 +46,19 @@ The exact text of the interface is in the code:
    ([decision 0007](decisions/0007-one-server-one-plugin.md)). It is
    opened with the name of the plugin, and the first opening writes it
    down. With another name it does not open.
+7. **A name is of one object.** The attribute rows called `Name` of
+   an object that is not destroyed are its names, and no other such
+   object of the tenant has the same text: `insert_object` and
+   `replace_object` answer `NameTaken`, and the database is who decides,
+   with a constraint, so that two transactions at once cannot both pass
+   ([decision 0022](decisions/0022-the-attributes-one-at-a-time.md)).
+   `name_taken` is a look, for whoever wants to know before it does
+   something costly.
 
 | Part of `Transaction` | For |
 |---|---|
 | `insert_object`, `object`, `replace_object`, `delete_object` | Creating, reading, changing and removing an object with its attributes |
+| `name_taken` | Whether an object that is not destroyed has a name |
 | `find_objects`, `count_objects` | *Locate*: a page of the objects a search asks for, the newest first, and how many there are, counted up to a number |
 | `journal_open`, `journal_close`, `journal_retry`, `journal_open_on`, `journal_due_all_tenants` | The journal: an operation that goes to the backend, and the task that finishes or undoes what was left |
 | `audit`, `audit_of_object` | The audit trail |
@@ -56,15 +68,18 @@ The exact text of the interface is in the code:
 
 They are in one schema of a database, `kmipkit` unless told. The file
 [`0001_catalogue.sql`](../server/kmipkit-server-postgres/migrations/0001_catalogue.sql)
-has them with their comments, and
+has them with their comments,
 [`0002_search.sql`](../server/kmipkit-server-postgres/migrations/0002_search.sql)
-what a search needs.
+what a search needs, and
+[`0003_names.sql`](../server/kmipkit-server-postgres/migrations/0003_names.sql)
+the names.
 
 | Table | What it holds |
 |---|---|
 | `meta` | One row: the name of the plugin the catalogue was made with |
 | `objects` | One row per object: identifier, tenant, version, type, state, owner, the reference of the plugin, the class of the key, the format it was registered in, its public part, and what a search asks of the object itself: the three dates that move its state, and its usage mask |
 | `attributes` | One row per value of an attribute: its name, the whole value as the core encodes it, and what a search compares, a text or a number |
+| `names` | One row per name of an object that is not destroyed: the tenant, the SHA-256 of the text, and the object. The tenant and the hash are its primary key, which is what makes a name unique. The text itself is in `attributes` |
 | `journal` | One row per operation that changes something in the backend: the object, the kind, the phase (`open`, `done`, `failed`, `undone`), the attempts, the last error, when it was opened and when it is due |
 | `audit` | One row per line: when, the number of the request, the tenant, the client, the operation, the object and the outcome. Rows are added and never changed |
 | `schema_migrations` | Which schema changes have been applied |

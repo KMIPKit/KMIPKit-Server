@@ -24,6 +24,7 @@ use crate::store::{AuditLine, ObjectId, Store, StoreError, Transaction};
 
 // For the battery of the store, which holds a search to `state_at`.
 pub(crate) mod attributes;
+mod change;
 mod journal;
 mod locate;
 mod material;
@@ -33,9 +34,24 @@ mod states;
 /// The one tenant, while the server has one.
 const TENANT: &str = Context::DEFAULT_TENANT;
 
-/// How many times a transaction is tried again when another change wins
-/// (decision 0012: `Conflict` is ordinary).
-const CONFLICT_RETRIES: u32 = 5;
+/// How many times a transaction that lost to another is tried again
+/// (decision 0012: `Conflict` is ordinary), each after a wait twice as
+/// long as the one before, from a millisecond: a quarter of a second in
+/// all.
+///
+/// The wait is not a courtesy. PostgreSQL answers a serialization failure
+/// in the place of a unique violation while the transaction that won is
+/// still finishing its commit (it is over for everybody else, and not yet
+/// for the checks of serializable transactions), so a loser that tries
+/// again at once is told the same, as many times as it asks: two requests
+/// that took one *Name* at once were seen to use six tries in a few
+/// milliseconds (`tests/attributes.rs`).
+const CONFLICT_RETRIES: u32 = 8;
+
+/// Waits before the try number `tries` of a transaction that lost.
+fn wait_to_try_again(tries: u32) {
+    std::thread::sleep(Duration::from_millis(1 << tries));
+}
 
 /// How many times, and how far apart, the catalogue is read again after a
 /// failure that does not say whether a transaction was saved.
@@ -63,6 +79,9 @@ pub struct Settings {
     /// Up to how many objects a *Locate* counts to say its *Located
     /// Items*. A search that finds more does not say how many. 10000.
     pub locate_count_most: u32,
+    /// The *Lease Time* of every object: the longest lease the server
+    /// gives, in seconds. 3600.
+    pub lease_time: u32,
 }
 
 impl Default for Settings {
@@ -73,6 +92,7 @@ impl Default for Settings {
             journal_look_for: Duration::from_secs(300),
             locate_most: 1000,
             locate_count_most: 10_000,
+            lease_time: 3600,
         }
     }
 }
@@ -116,6 +136,13 @@ impl Core {
             Operation::Register,
             Operation::Get,
             Operation::GetAttributes,
+            Operation::GetAttributeList,
+            Operation::AddAttribute,
+            Operation::ModifyAttribute,
+            Operation::SetAttribute,
+            Operation::AdjustAttribute,
+            Operation::DeleteAttribute,
+            Operation::Check,
             Operation::Locate,
             Operation::Activate,
             Operation::Revoke,
@@ -186,7 +213,10 @@ impl Core {
                 Err(error) => Err(error),
             };
             match done {
-                Err(StoreError::Conflict) if tries < CONFLICT_RETRIES => tries += 1,
+                Err(StoreError::Conflict) if tries < CONFLICT_RETRIES => {
+                    wait_to_try_again(tries);
+                    tries += 1;
+                }
                 done => return done,
             }
         }
@@ -230,6 +260,7 @@ impl Core {
             if failure != StoreError::Conflict || tries >= CONFLICT_RETRIES {
                 break (failure, sent);
             }
+            wait_to_try_again(tries);
             tries += 1;
         };
         // Any other failure says that nothing was saved (`store`, rules 1
@@ -331,6 +362,13 @@ impl Operations for Core {
             Some(Operation::Get) => self.get(call),
             Some(Operation::Obliterate) => self.obliterate(call),
             Some(Operation::GetAttributes) => self.get_attributes(call),
+            Some(Operation::GetAttributeList) => self.get_attribute_list(call),
+            Some(Operation::AddAttribute) => self.add_attribute(call),
+            Some(Operation::ModifyAttribute) => self.modify_attribute(call),
+            Some(Operation::SetAttribute) => self.set_attribute(call),
+            Some(Operation::AdjustAttribute) => self.adjust_attribute(call),
+            Some(Operation::DeleteAttribute) => self.delete_attribute(call),
+            Some(Operation::Check) => self.check(call),
             Some(Operation::Locate) => self.locate(call),
             Some(Operation::Activate) => self.activate(call),
             Some(Operation::Revoke) => self.revoke(call),

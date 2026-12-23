@@ -610,6 +610,23 @@ The contract is closed, so none of this changed it.
   *State* that it changed.** `keeps` may name them, and no call carries
   them: for contract 0.2, with the first plugin that keeps attributes.
 
+### The attributes the server gives, when the core came to write them
+
+Written with the operations that change one attribute
+([decision 0022](decisions/0022-the-attributes-one-at-a-time.md)). The
+contract is closed, so none of this changed it.
+
+- **A backend cannot say what generated a key.** KMIP has the attribute
+  *Random Number Generator* for it (section 4.46), mandatory after a
+  *Create*, and `KeyFacts` has no place for it. Every key the server
+  makes says *Unspecified*, which the section allows "if the server does
+  not know", and a *Create* that asks for a generator is refused. **For
+  contract 0.2:** `KeyFacts` says the generator, or `Capabilities` does
+  for the whole backend.
+- **`Capabilities::protection` is of the backend, not of a key.** The
+  *Protection Storage Mask* of every key is that one. A backend with
+  keys in more than one kind of storage cannot say which.
+
 ### Different from the design
 
 - **A registered object is kept in two parts, and the catalogue has the

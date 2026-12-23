@@ -31,6 +31,7 @@ use kmipkit_plugin::{
     Storage,
 };
 
+use super::operations::name_taken;
 use super::{
     Core, Saved, TENANT, Working, attributes, backend_refusal, catalogue_refusal, outcome, told,
 };
@@ -203,9 +204,12 @@ impl Core {
                 // The backend has a key the catalogue does not know. It
                 // is destroyed now, while its reference is in hand.
                 self.undo_now(asked, id, row, &created.key, &error);
-                Err(catalogue_refusal(
-                    "the catalogue failed: the key was not kept",
-                ))
+                Err(match error {
+                    // Another object took a name of this one since the
+                    // request looked (`store`, rule 7).
+                    StoreError::NameTaken => name_taken(),
+                    _ => catalogue_refusal("the catalogue failed: the key was not kept"),
+                })
             }
             Saved::Unknown(error) => {
                 // The object may be in the catalogue, whole: its key is

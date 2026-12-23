@@ -80,12 +80,16 @@ fn what_is_created_is_what_the_catalogue_says() {
             attribute("Cryptographic Algorithm", &aes),
             attribute("Cryptographic Length", "256"),
             attribute("Key Format Type", "1"),
+            attribute("Random Number Generator", "-"),
             attribute("Extractable", "1"),
             attribute("Never Extractable", "0"),
             attribute("Sensitive", "0"),
             attribute("Always Sensitive", "0"),
             attribute("Fresh", "1"),
             attribute("Short Unique Identifier", "-"),
+            attribute("Lease Time", "3600"),
+            attribute("Protection Storage Mask", "1"),
+            attribute("Object Class", "1"),
             attribute("Cryptographic Usage Mask", "12"),
         ]
     );
@@ -145,8 +149,10 @@ fn create_refuses_what_it_would_not_keep() {
         refused([all(), vec![length.clone()]].concat()),
         ResultReason::AttributeSingleValued
     );
+    let not_kept = [all(), vec![Attribute::RotateInterval(60)]].concat();
+    assert_eq!(refused(not_kept), ResultReason::UnsupportedAttribute);
     let lease = [all(), vec![Attribute::LeaseTime(60)]].concat();
-    assert_eq!(refused(lease), ResultReason::UnsupportedAttribute);
+    assert_eq!(refused(lease), ResultReason::AttributeReadOnly);
     let no_bits = vec![
         aes.clone(),
         Attribute::CryptographicLength(0),
@@ -177,7 +183,7 @@ fn create_refuses_what_it_would_not_keep() {
         .iter()
         .filter(|line| line.3.starts_with("failed: "))
         .count();
-    assert_eq!(refusals, 6);
+    assert_eq!(refusals, 7);
     lab.settled();
 }
 
@@ -941,6 +947,13 @@ fn query_offers_what_the_backend_declares() {
         Operation::Register,
         Operation::Get,
         Operation::GetAttributes,
+        Operation::GetAttributeList,
+        Operation::AddAttribute,
+        Operation::ModifyAttribute,
+        Operation::SetAttribute,
+        Operation::AdjustAttribute,
+        Operation::DeleteAttribute,
+        Operation::Check,
         Operation::Locate,
         Operation::Activate,
         Operation::Revoke,

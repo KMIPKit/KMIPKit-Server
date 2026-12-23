@@ -1,0 +1,241 @@
+//! The attributes of an object, asked for one at a time: *Add Attribute*,
+//! *Modify Attribute*, *Set Attribute*, *Adjust Attribute* and *Delete
+//! Attribute*, which change one, and *Get Attribute List* and *Check*,
+//! which read (decision 0022).
+//!
+//! What each change does to the object is decided by `attributes::apply`,
+//! which touches nothing. [`Core::change_attribute`] writes it: in the
+//! catalogue alone, which is one transaction with its line of the audit
+//! trail.
+
+use kmipkit::protocol::Error as Unreadable;
+use kmipkit::protocol::Identifier;
+use kmipkit::protocol::attributes::Attribute as Given;
+use kmipkit::protocol::operations::{
+    AddAttributeRequest, AdjustAttributeRequest, CheckRequest, DeleteAttributeRequest,
+    GetAttributeListRequest, GetAttributeListResponse, ModifyAttributeRequest, Payload, Raw,
+    SetAttributeRequest,
+};
+use kmipkit::s2c::Refusal;
+use kmipkit::spec::{Mask, ResultReason, Tag};
+use kmipkit::ttlv::Ttlv;
+
+use super::attributes::{self, Asked, At};
+use super::operations::{first, identifier, invalid, named, no_dates, refusal, too_large, visible};
+use super::{Core, catalogue_refusal};
+use crate::door::Call;
+use crate::store::{Object, Stored};
+
+impl Core {
+    /// *Add Attribute* (KMIP 2.1, section 6.1.2).
+    pub(super) fn add_attribute(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let read = AddAttributeRequest::decode(&call.item.payload, call.version)
+            .map(|request| (request.unique_identifier, Asked::Add(request.new_attribute)));
+        self.change_attribute(call, read)
+    }
+
+    /// *Modify Attribute* (section 6.1.34).
+    pub(super) fn modify_attribute(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let read =
+            ModifyAttributeRequest::decode(&call.item.payload, call.version).map(|request| {
+                let asked = Asked::Modify {
+                    current: request.current_attribute,
+                    new: request.new_attribute,
+                };
+                (request.unique_identifier, asked)
+            });
+        self.change_attribute(call, read)
+    }
+
+    /// *Set Attribute* (section 6.1.51).
+    pub(super) fn set_attribute(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let read = SetAttributeRequest::decode(&call.item.payload, call.version)
+            .map(|request| (request.unique_identifier, Asked::Set(request.new_attribute)));
+        self.change_attribute(call, read)
+    }
+
+    /// *Adjust Attribute* (section 6.1.3).
+    pub(super) fn adjust_attribute(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let read = AdjustAttributeRequest::decode(&call.item.payload, call.version)
+            .map_err(invalid)
+            .and_then(|request| {
+                let how = request.adjustment_type.known().ok_or_else(|| {
+                    refusal(ResultReason::InvalidField, "unknown Adjustment Type")
+                })?;
+                let asked = Asked::Adjust {
+                    reference: request.attribute_reference,
+                    how,
+                    by: request.adjustment_value,
+                };
+                Ok((request.unique_identifier, asked))
+            });
+        match read {
+            Ok(read) => self.change_attribute(call, Ok(read)),
+            Err(refused) => self.refuse(call, refused),
+        }
+    }
+
+    /// *Delete Attribute* (section 6.1.13).
+    pub(super) fn delete_attribute(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let read =
+            DeleteAttributeRequest::decode(&call.item.payload, call.version).map(|request| {
+                let asked = Asked::Delete {
+                    current: request.current_attribute,
+                    reference: request.attribute_reference,
+                };
+                (request.unique_identifier, asked)
+            });
+        self.change_attribute(call, read)
+    }
+
+    /// Does to one attribute of the object a client names what it asks,
+    /// and answers the *Unique Identifier* of the object, which is the
+    /// whole answer of the five operations.
+    fn change_attribute(
+        &self,
+        call: &mut Call<'_>,
+        read: Result<(Option<Identifier>, Asked), Unreadable>,
+    ) -> Result<Vec<Ttlv>, Refusal> {
+        let read = read.map_err(invalid).and_then(|(id, asked)| {
+            let id = named(call, id)?;
+            Ok((self.answer_of_a_change(call, &id)?, id, asked))
+        });
+        let (payload, id, asked) = match read {
+            Ok(read) => read,
+            Err(refused) => return self.refuse(call, refused),
+        };
+        // What a backend with a key of the object must hear of first: a
+        // date that moves the state, if it has states of its own, and an
+        // attribute it keeps itself (the contract, `Capabilities::keeps`).
+        let tag = asked.tag();
+        let dated = self.keeps_state()
+            && matches!(
+                tag,
+                Some(Tag::ActivationDate | Tag::DeactivationDate | Tag::ProtectStopDate)
+            );
+        let keeps = &self.gate.capabilities().keeps;
+        let kept_there = tag.is_some_and(|tag| tag != Tag::State && keeps.contains(&tag));
+        let changed = |stored: Option<&Stored>| -> Result<Object, Refusal> {
+            let mut object = visible(call, stored)?.clone();
+            if object.key.is_some() && dated {
+                return Err(no_dates());
+            }
+            if object.key.is_some() && kept_there {
+                // shortcut: an attribute the backend keeps is changed
+                // there first, through the journal, which is the next
+                // piece of this work: until then it is not changed.
+                let why = "the backend keeps this attribute, and this server does not change it \
+                           there yet";
+                return Err(refusal(ResultReason::FeatureNotSupported, why));
+            }
+            let (kept, now) = (attributes::read_all(&object)?, attributes::now());
+            let state = attributes::state_at(object.state.known(), &kept, call.version, now);
+            attributes::apply(&mut object.attributes, &asked, &At { state, now })?;
+            Ok(object)
+        };
+        self.alter(call, &id, |stored| changed(stored).map(Some))?;
+        *call.placeholder = Some(id.0);
+        Ok(payload)
+    }
+
+    /// *Get Attribute List* (KMIP 2.1, section 6.1.21): the names of the
+    /// attributes the object has, as the version of the request names
+    /// them, each once.
+    pub(super) fn get_attribute_list(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let id = GetAttributeListRequest::decode(&call.item.payload, call.version)
+            .map_err(invalid)
+            .and_then(|request| named(call, request.unique_identifier));
+        let id = match id {
+            Ok(id) => id,
+            Err(refused) => return self.refuse(call, refused),
+        };
+        let found = self.look(call, &id).and_then(|stored| {
+            let said = attributes::all(&stored.object, call.version, attributes::now())?;
+            let response = GetAttributeListResponse {
+                unique_identifier: Identifier::Id(id.0.clone()),
+                attribute_references: attributes::listed(&said, call.version),
+                raw_ttlv: Raw::default(),
+                raw_json: Raw::default(),
+                raw_xml: Raw::default(),
+                extensions: Vec::new(),
+                unread_attributes: Vec::new(),
+            };
+            let failed = |_| catalogue_refusal("the server failed");
+            let payload = response.encode(call.version).map_err(failed)?;
+            match call.fits(&payload) {
+                true => Ok(payload),
+                false => Err(too_large()),
+            }
+        });
+        let payload = self.answer(call, &id, found)?;
+        *call.placeholder = Some(id.0);
+        Ok(payload)
+    }
+
+    /// *Check* (KMIP 2.1, section 6.1.7): whether the object may be used
+    /// as the request says. If it may, its *Unique Identifier*; if not,
+    /// "the server empties the ID Placeholder and does not return the
+    /// Unique Identifier".
+    ///
+    /// The specification has a failed *Check* answer what it was refused
+    /// for in its payload. A batch item that fails has no payload (section
+    /// 9.2, and the test cases BL-M-2 and BL-M-3): the reason says which
+    /// of the three it was.
+    pub(super) fn check(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let read = CheckRequest::decode(&call.item.payload, call.version)
+            .map_err(invalid)
+            .and_then(|request| Ok((named(call, request.unique_identifier.clone())?, request)));
+        let (id, request) = match read {
+            Ok(read) => read,
+            Err(refused) => return self.refuse(call, refused),
+        };
+        let found = self.look(call, &id).and_then(|stored| {
+            self.checked(&stored.object, &request)?;
+            let identifier = identifier(&id, call.version)?;
+            match call.fits(std::slice::from_ref(&identifier)) {
+                true => Ok(vec![identifier]),
+                false => Err(too_large()),
+            }
+        });
+        let found = self.answer(call, &id, found);
+        *call.placeholder = found.is_ok().then_some(id.0);
+        found
+    }
+
+    /// Whether an object may be used as a *Check* says: what it asks of
+    /// the three it may name, and nothing else.
+    fn checked(&self, object: &Object, request: &CheckRequest) -> Result<(), Refusal> {
+        let kept = attributes::read_all(object)?;
+        if let Some(asked) = request.cryptographic_usage_mask {
+            // Section 6.1.7.1, *Illegal Object Type*: "Check cannot be
+            // performed on this object type".
+            let mask = first!(kept, CryptographicUsageMask).ok_or_else(|| {
+                let why = "the object has no Cryptographic Usage Mask to check";
+                refusal(ResultReason::IllegalObjectType, why)
+            })?;
+            if !mask.contains(asked) {
+                let why = "the Cryptographic Usage Mask of the object does not allow it";
+                return Err(refusal(
+                    ResultReason::IncompatibleCryptographicUsageMask,
+                    why,
+                ));
+            }
+        }
+        // Section 4.59: an object without *Usage Limits* is used without
+        // limit.
+        if let Some((asked, limits)) = request.usage_limits_count.zip(first!(kept, UsageLimits))
+            && limits.count.unwrap_or(limits.total) < asked
+        {
+            let why = "the Usage Limits of the object do not allow that much";
+            return Err(refusal(ResultReason::UsageLimitExceeded, why));
+        }
+        // The table of errors of *Check* has no reason for a lease: the
+        // client "is not allowed to perform the specified operation".
+        let longest = first!(kept, LeaseTime).unwrap_or(self.settings.lease_time);
+        if request.lease_time.is_some_and(|asked| asked > longest) {
+            let why = "the server gives no lease that long";
+            return Err(refusal(ResultReason::PermissionDenied, why));
+        }
+        Ok(())
+    }
+}

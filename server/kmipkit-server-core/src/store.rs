@@ -33,6 +33,13 @@
 //! 6. **A catalogue belongs to one plugin** (decision 0007). It is opened
 //!    with the name of the plugin, and one made with another name does not
 //!    open: [`StoreError::WrongPlugin`].
+//! 7. **A name is of one object** (decision 0022). The texts of the
+//!    attributes called [`UNIQUE_NAME`] of the objects of a tenant that are
+//!    not destroyed are all different, and it is the catalogue that sees
+//!    to it, not a look before a write: of two transactions that give two
+//!    objects one name at once, one is saved and the other answers
+//!    [`StoreError::NameTaken`] or [`StoreError::Conflict`]. An object
+//!    cannot have the same name twice either.
 //!
 //! # Key material
 //!
@@ -59,6 +66,12 @@ mod failing;
 #[cfg(feature = "testing")]
 pub use failing::FailingStore;
 
+/// The name of the attribute whose texts no two objects of a tenant share
+/// (rule 7): the one the specification gives the attribute *Name* (KMIP
+/// 2.1, section 4.32: "Names SHALL be unique within a given key
+/// management server").
+pub const UNIQUE_NAME: &str = "Name";
+
 /// The catalogue. One per server; every thread of the server uses the same.
 pub trait Store: Send + Sync {
     /// Starts a change. Reading goes through a transaction too: what it
@@ -80,7 +93,9 @@ pub trait Transaction {
     // --- Objects ---------------------------------------------------------------
 
     /// Adds an object, at version 1. [`StoreError::AlreadyExists`] if an
-    /// object has that identifier, in any tenant.
+    /// object has that identifier, in any tenant;
+    /// [`StoreError::NameTaken`] if another object of the tenant has one
+    /// of its names (rule 7).
     fn insert_object(&mut self, tenant: &str, object: &Object) -> Result<(), StoreError>;
 
     /// The object and its version. `None` if this tenant has no such
@@ -92,7 +107,9 @@ pub trait Transaction {
     /// read; the object then has the next one.
     ///
     /// [`StoreError::Conflict`] if the object has another version now;
-    /// [`StoreError::NotFound`] if this tenant has no such object.
+    /// [`StoreError::NotFound`] if this tenant has no such object;
+    /// [`StoreError::NameTaken`] if another object of the tenant has one
+    /// of its names, or it has one twice (rule 7).
     fn replace_object(
         &mut self,
         tenant: &str,
@@ -109,6 +126,12 @@ pub trait Transaction {
         version: u64,
         id: &ObjectId,
     ) -> Result<(), StoreError>;
+
+    /// Whether an object of the tenant that is not destroyed has this
+    /// name (rule 7), whoever owns it. For a caller that would rather not
+    /// start what the name will make fail: the answer may be another by
+    /// the time it writes, and then the write says so.
+    fn name_taken(&mut self, tenant: &str, name: &str) -> Result<bool, StoreError>;
 
     /// The objects of the tenant a search asks for, the most recently
     /// created first, which is the order KMIP asks of *Locate*: no more
@@ -454,6 +477,9 @@ pub enum StoreError {
     NotFound,
     /// An object with this identifier exists.
     AlreadyExists,
+    /// Another object of the tenant has this name, or the object would
+    /// have it twice.
+    NameTaken,
     /// Another change won. Nothing was overwritten: read again, and try the
     /// whole transaction again.
     Conflict,
@@ -490,6 +516,9 @@ impl fmt::Display for StoreError {
             StoreError::NotFound => f.write_str("the catalogue has no such thing for this tenant"),
             StoreError::AlreadyExists => {
                 f.write_str("the catalogue already has an object with this identifier")
+            }
+            StoreError::NameTaken => {
+                f.write_str("the catalogue already has an object of that name")
             }
             StoreError::Conflict => {
                 f.write_str("another change to the catalogue won: read again and retry")

@@ -43,6 +43,18 @@ pub(crate) const UPDATE_OBJECT: &str = "\
 pub(crate) const DELETE_ATTRIBUTES: &str =
     "DELETE FROM attributes WHERE tenant = $1 AND object_id = $2";
 
+/// A name no other object of the tenant may have: its hash, which is the
+/// key of the table. The name is a value of the statement, as every text
+/// from outside is.
+pub(crate) const INSERT_NAME: &str = "\
+    INSERT INTO names (tenant, name_hash, object_id) \
+    VALUES ($1, sha256(convert_to($2, 'UTF8')), $3)";
+
+pub(crate) const DELETE_NAMES: &str = "DELETE FROM names WHERE tenant = $1 AND object_id = $2";
+
+pub(crate) const NAME_TAKEN: &str = "\
+    SELECT 1 FROM names WHERE tenant = $1 AND name_hash = sha256(convert_to($2, 'UTF8'))";
+
 pub(crate) const DELETE_OBJECT: &str =
     "DELETE FROM objects WHERE tenant = $1 AND id = $2 AND version = $3";
 

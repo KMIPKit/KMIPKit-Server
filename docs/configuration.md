@@ -92,6 +92,9 @@ locate:
   maximum_items: 1000
   count_up_to: 10000
 
+objects:
+  lease_time_seconds: 3600
+
 log_level: info
 ```
 
@@ -280,6 +283,14 @@ The block is optional.
 |---|---|---|
 | `maximum_items` | 1000 | The most identifiers one *Locate* answers, and how many it answers when the client names no *Maximum Items*. A client reads the rest in pages, with *Offset Items*. From 1 to 100000 |
 | `count_up_to` | 10000 | Up to how many objects a *Locate* counts to say its *Located Items*. A search that finds more is answered without it. Higher, and a search that finds many objects costs more each time. From 1 to 10000000 |
+
+## `objects`: what every object is given
+
+The block is optional.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `lease_time_seconds` | 3600 | The *Lease Time* of every object made from then on: the longest lease the server would give for it, which a *Check* is held to. The server grants no lease yet (*Obtain Lease*), so today it is what a client reads and no more. From 1 to 4294967295 |
 
 ## `log_level`
 

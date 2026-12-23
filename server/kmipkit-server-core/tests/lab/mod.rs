@@ -16,13 +16,17 @@ pub use kmipkit::protocol::attributes::{Name, RevocationReason};
 pub use kmipkit::protocol::message::{RequestBatchItem, RequestMessage, ResponseMessage};
 pub use kmipkit::protocol::objects::ManagedObject;
 pub use kmipkit::protocol::operations::{
-    ActivateRequest, CreateRequest, CreateResponse, DestroyRequest, GetAttributesRequest,
+    ActivateRequest, AddAttributeRequest, AdjustAttributeRequest, AdjustmentValue,
+    AttributeReference, CheckRequest, CreateRequest, CreateResponse, DeleteAttributeRequest,
+    DestroyRequest, GetAttributeListRequest, GetAttributeListResponse, GetAttributesRequest,
     GetAttributesResponse, GetRequest, GetResponse, LocateRequest, LocateResponse,
-    ObliterateRequest, Payload, QueryRequest, RegisterRequest, RegisterResponse, RevokeRequest,
+    ModifyAttributeRequest, ObliterateRequest, Payload, QueryRequest, RegisterRequest,
+    RegisterResponse, RevokeRequest, SetAttributeRequest,
 };
 pub use kmipkit::spec::{
-    CryptographicAlgorithm, CryptographicUsageMask, Enumeration, KeyFormatType, ObjectType,
-    Operation, QueryFunction, ResultReason, ResultStatus, RevocationReasonCode, State, Tag,
+    AdjustmentType, CryptographicAlgorithm, CryptographicUsageMask, Enumeration, KeyFormatType,
+    ObjectType, Operation, QueryFunction, ResultReason, ResultStatus, RevocationReasonCode, State,
+    Tag,
 };
 pub use kmipkit::ttlv;
 pub use kmipkit_plugin::{
@@ -281,6 +285,48 @@ impl Lab {
         found.unwrap().0
     }
 
+    /// One of the five operations that change an attribute
+    /// ([`Change::item`]), which answer the identifier and nothing else.
+    pub fn change_as(
+        &self,
+        client: &str,
+        version: Version,
+        id: &str,
+        change: Change,
+    ) -> Answer<()> {
+        let fields = self.one(client, version, change.item(version, Some(id)))?;
+        let said = Identifier::Id(id.to_owned())
+            .encode(Tag::UniqueIdentifier, version)
+            .unwrap();
+        assert_eq!(fields, [said]);
+        Ok(())
+    }
+
+    /// The same, asked by `lab` in KMIP 2.1.
+    pub fn change(&self, id: &str, change: Change) -> Answer<()> {
+        self.change_as("lab", Version::V2_1, id, change)
+    }
+
+    /// *Get Attribute List*.
+    pub fn list(&self, version: Version, id: &str) -> Answer<Vec<AttributeReference>> {
+        let request = GetAttributeListRequest {
+            unique_identifier: Some(Identifier::Id(id.to_owned())),
+        };
+        let operation = Operation::GetAttributeList;
+        let item = RequestBatchItem::new(operation, request.encode(version).unwrap());
+        let fields = self.one("lab", version, item)?;
+        let response = GetAttributeListResponse::decode(&fields, version).unwrap();
+        assert_eq!(response.unique_identifier, Identifier::Id(id.to_owned()));
+        Ok(response.attribute_references)
+    }
+
+    /// *Check*, of a mask.
+    pub fn check(&self, id: &str, mask: CryptographicUsageMask) -> Answer<()> {
+        let version = Version::V2_1;
+        self.one("lab", version, check_item(version, Some(id), Some(mask)))
+            .map(drop)
+    }
+
     /// *Obliterate*, which only KMIP 3.0 has.
     pub fn obliterate(&self, client: &str, id: &str) -> Answer<()> {
         let version = Version::V3_0;
@@ -515,6 +561,77 @@ pub fn locate_request(attributes: Vec<Attribute>) -> LocateRequest {
     }
 }
 
+/// What a client asks of one attribute of an object.
+pub enum Change {
+    Add(Attribute),
+    Modify(Option<Attribute>, Attribute),
+    Set(Attribute),
+    Adjust(AttributeReference, AdjustmentType, Option<AdjustmentValue>),
+    Delete(Option<Attribute>, Option<AttributeReference>),
+}
+
+impl Change {
+    pub fn item(self, version: Version, id: Option<&str>) -> RequestBatchItem {
+        let unique_identifier = id.map(|id| Identifier::Id(id.to_owned()));
+        let (operation, payload) = match self {
+            Change::Add(new_attribute) => {
+                let request = AddAttributeRequest {
+                    unique_identifier,
+                    new_attribute,
+                };
+                (Operation::AddAttribute, request.encode(version))
+            }
+            Change::Modify(current_attribute, new_attribute) => {
+                let request = ModifyAttributeRequest {
+                    unique_identifier,
+                    current_attribute,
+                    new_attribute,
+                };
+                (Operation::ModifyAttribute, request.encode(version))
+            }
+            Change::Set(new_attribute) => {
+                let request = SetAttributeRequest {
+                    unique_identifier,
+                    new_attribute,
+                };
+                (Operation::SetAttribute, request.encode(version))
+            }
+            Change::Adjust(attribute_reference, how, adjustment_value) => {
+                let request = AdjustAttributeRequest {
+                    unique_identifier,
+                    attribute_reference,
+                    adjustment_type: how.into(),
+                    adjustment_value,
+                };
+                (Operation::AdjustAttribute, request.encode(version))
+            }
+            Change::Delete(current_attribute, attribute_reference) => {
+                let request = DeleteAttributeRequest {
+                    unique_identifier,
+                    current_attribute,
+                    attribute_reference,
+                };
+                (Operation::DeleteAttribute, request.encode(version))
+            }
+        };
+        RequestBatchItem::new(operation, payload.unwrap())
+    }
+}
+
+pub fn check_item(
+    version: Version,
+    id: Option<&str>,
+    mask: Option<CryptographicUsageMask>,
+) -> RequestBatchItem {
+    let request = CheckRequest {
+        unique_identifier: id.map(|id| Identifier::Id(id.to_owned())),
+        usage_limits_count: None,
+        cryptographic_usage_mask: mask,
+        lease_time: None,
+    };
+    RequestBatchItem::new(Operation::Check, request.encode(version).unwrap())
+}
+
 pub fn activate_item(version: Version, id: Option<&str>) -> RequestBatchItem {
     let request = ActivateRequest {
         unique_identifier: id.map(|id| Identifier::Id(id.to_owned())),
@@ -562,6 +679,15 @@ pub fn destroy_item(version: Version, id: Option<&str>) -> RequestBatchItem {
         unique_identifier: id.map(|id| Identifier::Id(id.to_owned())),
     };
     RequestBatchItem::new(Operation::Destroy, request.encode(version).unwrap())
+}
+
+/// A request of several items, each with the number a batch needs.
+pub fn batch(version: Version, items: Vec<RequestBatchItem>) -> RequestMessage {
+    let mut request = RequestMessage::new(version, items);
+    for (number, item) in request.batch_items.iter_mut().enumerate() {
+        item.unique_batch_item_id = Some(vec![number as u8]);
+    }
+    request
 }
 
 pub fn answer_of(response: &ResponseMessage, item: usize) -> Answer<Vec<ttlv::Ttlv>> {

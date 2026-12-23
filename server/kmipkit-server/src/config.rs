@@ -207,6 +207,13 @@ fn read(text: &str, folder: &Path) -> Result<Config, String> {
         locate.end()?;
     }
 
+    if let Some(mut objects) = file.section("objects")? {
+        if let Some(seconds) = objects.number("lease_time_seconds", u32::MAX.into())? {
+            core.lease_time = seconds as u32;
+        }
+        objects.end()?;
+    }
+
     let log_level = match file.text("log_level")? {
         None => log::LevelFilter::Info,
         Some(level) => level

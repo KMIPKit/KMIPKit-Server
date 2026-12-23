@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use kmipkit::protocol::Enumerated;
 use kmipkit::spec::{ObjectType, State};
-use kmipkit_server_core::store::{KeyRef, Object, ObjectId, Search, Store, StoreError};
+use kmipkit_server_core::store::{
+    Attribute, KeyRef, Object, ObjectId, Search, SearchKey, Store, StoreError, UNIQUE_NAME,
+};
 use kmipkit_server_postgres::testing::{TestCatalogue, client};
 use kmipkit_server_postgres::{PgStore, PostgresConfig};
 
@@ -60,6 +62,7 @@ fn the_first_opening_makes_the_tables_and_the_next_changes_nothing() {
         "audit",
         "journal",
         "meta",
+        "names",
         "objects",
         "schema_migrations",
     ];
@@ -80,11 +83,66 @@ fn the_first_opening_makes_the_tables_and_the_next_changes_nothing() {
         .iter()
         .map(|change| (change.0, change.1.as_str()))
         .collect();
-    assert_eq!(names, [(1, "0001_catalogue"), (2, "0002_search")]);
+    assert_eq!(
+        names,
+        [(1, "0001_catalogue"), (2, "0002_search"), (3, "0003_names")]
+    );
 
     drop(catalogue.open("software").expect("the second opening"));
     assert_eq!(tables(&mut client), expected);
     assert_eq!(applied(&mut client), first);
+}
+
+/// The third schema change, on a catalogue that already has objects: of
+/// two with one name, which no server before it refused, the older keeps
+/// the name, and a destroyed object keeps none.
+#[test]
+fn the_names_a_catalogue_already_has_are_of_the_older_object() {
+    let catalogue = TestCatalogue::new();
+    let store = catalogue.open("software").expect("the opening");
+    let object = |id: &str, name: &str, state| Object {
+        id: ObjectId(id.to_owned()),
+        object_type: Enumerated::Known(ObjectType::SymmetricKey),
+        state: Enumerated::Known(state),
+        owner: "alice".to_owned(),
+        key: None,
+        class: None,
+        format: None,
+        public: None,
+        attributes: vec![Attribute {
+            name: UNIQUE_NAME.to_owned(),
+            value: name.as_bytes().to_vec(),
+            key: SearchKey::Text(name.to_owned()),
+        }],
+    };
+    let mut transaction = store.begin().expect("begin");
+    for (id, name, state) in [
+        ("older", "one", State::Active),
+        ("newer", "two", State::PreActive),
+        ("gone", "three", State::Destroyed),
+    ] {
+        let object = object(id, name, state);
+        transaction
+            .insert_object("default", &object)
+            .expect("added");
+    }
+    transaction.commit().expect("saved");
+
+    // As a catalogue of before the change had them.
+    let mut client = catalogue.client();
+    let before = "UPDATE attributes SET text_key = 'shared' WHERE object_id <> 'gone'; \
+                  DELETE FROM names";
+    client.batch_execute(before).expect("as it was");
+    let change = include_str!("../migrations/0003_names.sql");
+    let fill = &change[change.find("INSERT INTO names").expect("the statement")..];
+    client
+        .batch_execute(fill)
+        .expect("the names of the catalogue");
+    let names = client
+        .query("SELECT object_id FROM names", &[])
+        .expect("the names");
+    let of: Vec<String> = names.iter().map(|row| row.get(0)).collect();
+    assert_eq!(of, ["older"]);
 }
 
 #[test]
@@ -94,15 +152,15 @@ fn a_schema_newer_than_the_program_is_refused() {
     let mut client = catalogue.client();
     client
         .execute(
-            "INSERT INTO schema_migrations (version, name) VALUES (3, '0003_from_the_future')",
+            "INSERT INTO schema_migrations (version, name) VALUES (4, '0004_from_the_future')",
             &[],
         )
         .expect("a change this program does not know");
     assert_eq!(
         refused(catalogue.open("software")),
         StoreError::NewerSchema {
-            catalogue: 3,
-            program: 2
+            catalogue: 4,
+            program: 3
         }
     );
     // And it was not touched.
@@ -110,7 +168,7 @@ fn a_schema_newer_than_the_program_is_refused() {
         .query_one("SELECT count(*) FROM schema_migrations", &[])
         .expect("the changes")
         .get(0);
-    assert_eq!(changes, 3);
+    assert_eq!(changes, 4);
 }
 
 #[test]

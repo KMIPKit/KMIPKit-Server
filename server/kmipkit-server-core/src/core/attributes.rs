@@ -19,14 +19,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kmipkit::Version;
 use kmipkit::protocol::Identifier;
-use kmipkit::protocol::attributes::{Attribute as Given, VendorAttribute};
+use kmipkit::protocol::attributes::{Attribute as Given, RngParameters, VendorAttribute};
 use kmipkit::protocol::operations::AttributeReference;
 use kmipkit::s2c::Refusal;
-use kmipkit::spec::{Enumeration, ResultReason, State, Tag};
+use kmipkit::spec::{
+    Enumeration, ObjectClass, ProtectionStorageMask, ResultReason, RngAlgorithm, State, Tag,
+};
 use kmipkit::ttlv::{self, Value};
 
 use super::catalogue_refusal;
 use crate::store::{Attribute, Condition, Match, Object, ObjectId, SearchKey};
+
+mod change;
+
+pub(super) use change::{Asked, At, apply};
 
 /// The version every attribute is kept in: one form, whatever the version
 /// of the request that brought it.
@@ -50,99 +56,180 @@ fn refusal(reason: ResultReason, why: impl Into<String>) -> Refusal {
 
 // --- The rules -------------------------------------------------------------------
 
-/// Who gives an attribute its first value.
+/// Who gives an attribute its first value: "Initially set by".
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum By {
-    /// The client may, in the request that makes the object.
+    /// The client may: in the request that makes the object, and later
+    /// with *Add Attribute*.
     Client,
+    /// The server, with what the request that makes the object says of
+    /// the object: a client gives it there and nowhere else.
+    Request,
     /// The server alone.
     Server,
 }
 
+/// When a client may change the value an object has: "Modifiable by
+/// client".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// "No".
+    Never,
+    /// "Yes".
+    Always,
+    /// "Yes, only while in Pre-Active state" (*Activation Date*).
+    PreActive,
+    /// "Yes, only while in Pre-Active or Active state" (*Deactivation
+    /// Date*), and for *Process Start Date* and *Protect Stop Date* "as
+    /// long as" that date "has been not reached".
+    InUse,
+}
+
 /// What the table of rules of an attribute says, of what this server
-/// looks at when an object is made: "Initially set by" and "Multiple
-/// instances permitted".
+/// looks at: "Initially set by", "Multiple instances permitted",
+/// "Modifiable by client" and "Deletable by client".
+#[derive(Clone, Copy)]
 struct Rule {
     tag: Tag,
     by: By,
     many: bool,
+    change: Change,
+    delete: bool,
+}
+
+const fn rule_of(tag: Tag, by: By, many: bool) -> Rule {
+    let (change, delete) = (Change::Never, false);
+    Rule {
+        tag,
+        by,
+        many,
+        change,
+        delete,
+    }
 }
 
 const fn once(tag: Tag) -> Rule {
-    let (by, many) = (By::Client, false);
-    Rule { tag, by, many }
+    rule_of(tag, By::Client, false)
 }
 
 const fn many(tag: Tag) -> Rule {
-    let (by, many) = (By::Client, true);
-    Rule { tag, by, many }
+    rule_of(tag, By::Client, true)
 }
 
 const fn server(tag: Tag) -> Rule {
-    let (by, many) = (By::Server, false);
-    Rule { tag, by, many }
+    rule_of(tag, By::Server, false)
+}
+
+impl Rule {
+    /// "Modifiable by client: Yes" and "Deletable by client: Yes".
+    const fn free(mut self) -> Rule {
+        self.change = Change::Always;
+        self.delete = true;
+        self
+    }
+
+    /// "Modifiable by client", when it is not a plain "Yes" or "No", or
+    /// when "Deletable by client" is "No".
+    const fn changed(mut self, change: Change) -> Rule {
+        self.change = change;
+        self
+    }
+
+    /// Set by the server, with what the request says.
+    const fn asked(mut self) -> Rule {
+        self.by = By::Request;
+        self
+    }
 }
 
 /// The attributes this server keeps, each with the rules of its table in
-/// section 4 of the specification, which KMIP 2.0, 2.1 and 3.0 give alike.
-/// They are those of the Baseline Server (KMIP Profiles 2.1 and 3.0,
-/// section 5.1.2) that an object of this server can have today. Any other
-/// is refused with *Unsupported Attribute*: an attribute that is accepted
-/// and then not kept, or kept and not obeyed, would be a lie.
+/// section 4 of the specification, which KMIP 2.0, 2.1 and 3.0 give alike
+/// but where it is said. They are those of the Baseline Server (KMIP
+/// Profiles 2.1 and 3.0, section 5.1.2) that an object of this server can
+/// have today. Any other is refused: an attribute that is accepted and
+/// then not kept, or kept and not obeyed, would be a lie.
 ///
 /// *Unique Identifier*, *Object Type* and *State* are here too, though
 /// they are no rows: a client cannot give them either.
 const RULES: &[Rule] = &[
-    once(Tag::ActivationDate),
-    many(Tag::AlternativeName),
+    once(Tag::ActivationDate).changed(Change::PreActive),
+    many(Tag::AlternativeName).free(),
     server(Tag::AlwaysSensitive),
     server(Tag::CertificateLength),
     server(Tag::CertificateType),
-    once(Tag::Comment),
+    once(Tag::Comment).free(),
     server(Tag::CompromiseDate),
     server(Tag::CompromiseOccurrenceDate),
-    once(Tag::ContactInformation),
-    // "Initially set by: Server", and yet the three a key is asked with.
-    once(Tag::CryptographicAlgorithm),
-    once(Tag::CryptographicLength),
-    many(Tag::CryptographicParameters),
+    once(Tag::ContactInformation).free(),
+    // "Initially set by: Server", with what a key is asked with.
+    once(Tag::CryptographicAlgorithm).asked(),
+    once(Tag::CryptographicLength).asked(),
+    many(Tag::CryptographicParameters).free(),
     once(Tag::CryptographicUsageMask),
-    once(Tag::DeactivationDate),
-    once(Tag::Description),
+    once(Tag::DeactivationDate).changed(Change::InUse),
+    once(Tag::Description).free(),
     server(Tag::DestroyDate),
     server(Tag::Digest),
     server(Tag::DigitalSignatureAlgorithm),
-    once(Tag::Extractable),
+    // KMIP 3.0, sections 4.26 and 4.61: "Yes (but only from True to
+    // False)", and for Sensitive "from False to True". KMIP 2.x says
+    // "Yes", and this server holds every version to the rule of 3.0
+    // (decision 0022): `one_way`.
+    once(Tag::Extractable).changed(Change::Always),
     once(Tag::Fresh),
     server(Tag::InitialDate),
     server(Tag::KeyFormatType),
-    many(Tag::KeyValueLocation),
+    many(Tag::KeyValueLocation).free(),
     server(Tag::LastChangeDate),
+    // Sections 4.30 of KMIP 2.1 and 4.34 of 3.0: the longest lease the
+    // server gives, which is a setting of its operator.
+    server(Tag::LeaseTime),
     // The links of KMIP 3.0 that 2.1 has a type for are this one.
-    many(Tag::Link),
-    many(Tag::Name),
+    many(Tag::Link).free(),
+    many(Tag::Name).free(),
     server(Tag::NeverExtractable),
     many(Tag::NistKeyType),
-    many(Tag::ObjectGroup),
+    // KMIP 3.0 alone (section 4.40). "Client or Server", and "if an
+    // Object Class is not explicitly specified when creating an object,
+    // the Object Class SHALL be User": every object of this server is of
+    // a user, so nobody is asked.
+    server(Tag::ObjectClass),
+    many(Tag::ObjectGroup).free(),
     server(Tag::ObjectType),
     server(Tag::OpaqueDataType),
     // Of the client in a Register, and of the server in a Create
     // (section 4.38), which refuses it there.
     once(Tag::OriginalCreationDate),
-    once(Tag::ProcessStartDate),
-    once(Tag::ProtectStopDate),
-    once(Tag::ProtectionLevel),
-    once(Tag::ProtectionPeriod),
-    once(Tag::QuantumSafe),
+    once(Tag::ProcessStartDate).changed(Change::InUse),
+    once(Tag::ProtectStopDate).changed(Change::InUse),
+    once(Tag::ProtectionLevel).free(),
+    once(Tag::ProtectionPeriod).free(),
+    // Section 4.44: "records which of the requested mask values have been
+    // used": what the plugin declares.
+    server(Tag::ProtectionStorageMask),
+    once(Tag::QuantumSafe).free(),
+    // Section 4.46: of the client in a Register "or at a later time
+    // through an Add Attribute", and of the server in a Create. "Once
+    // the Random Number Generator attribute is set, it SHALL NOT be
+    // deleted or updated."
+    once(Tag::RandomNumberGenerator),
     server(Tag::RevocationReason),
-    once(Tag::Sensitive),
+    once(Tag::Sensitive).changed(Change::Always),
     server(Tag::ShortUniqueIdentifier),
     server(Tag::State),
     server(Tag::UniqueIdentifier),
-    once(Tag::UsageLimits),
+    // Section 4.59: "as long as Get Usage Allocation has not been
+    // performed", which this server does not perform yet.
+    once(Tag::UsageLimits).free(),
 ];
 
-/// The rule of an attribute, if this server keeps it.
+/// The rule of every *Vendor Attribute* a client may name (section 4.60):
+/// it is the client's, to add, change and delete, with as many values as
+/// it gives.
+const VENDOR: Rule = many(Tag::Attribute).free();
+
+/// The rule of an attribute of the specification, if this server keeps
+/// it.
 fn rule(tag: Tag) -> Option<&'static Rule> {
     // The parts of the names of a certificate (KMIP 2.1, section 4.6) are
     // twenty-four tags in a row with one table of rules: the server sets
@@ -167,40 +254,54 @@ pub(super) fn given(attributes: &[Given]) -> Result<Vec<Given>, Refusal> {
     let mut seen = Vec::new();
     let mut checked = Vec::with_capacity(attributes.len());
     for attribute in attributes {
-        let (mut attribute, tag) = as_kept(attribute);
-        match &mut attribute {
-            Given::Vendor(vendor) => vendor_rules(vendor)?,
-            Given::UsageLimits(limits) => {
-                // KMIP 2.1, section 4.59: the count starts at the total,
-                // and "the server SHALL ignore the Usage Limits Count
-                // value" of an operation that creates.
-                limits.count = Some(limits.total);
-            }
-            Given::Name(name) if name.name_type.known().is_none() => {
-                let why = "unknown Name Type";
-                return Err(refusal(ResultReason::InvalidAttributeValue, why));
-            }
-            _ => {}
+        let (attribute, rule) = heard(attribute)?;
+        let name = row_name(&attribute);
+        let Some(rule) = rule else {
+            let why = format!("this server does not keep the attribute {name}");
+            return Err(refusal(ResultReason::UnsupportedAttribute, why));
+        };
+        if rule.by == By::Server {
+            return Err(read_only(ResultReason::AttributeReadOnly, &name));
         }
-        if !matches!(attribute, Given::Vendor(_)) {
-            let name = tag.map_or("of an unknown tag", Enumeration::name);
-            let Some(rule) = tag.and_then(rule) else {
-                let why = format!("this server does not keep the attribute {name}");
-                return Err(refusal(ResultReason::UnsupportedAttribute, why));
-            };
-            if rule.by == By::Server {
-                let why = format!("the attribute {name} is set by the server alone");
-                return Err(refusal(ResultReason::AttributeReadOnly, why));
-            }
-            if !rule.many && seen.contains(&rule.tag) {
-                let why = format!("the attribute {name} is given more than once");
-                return Err(refusal(ResultReason::AttributeSingleValued, why));
-            }
-            seen.push(rule.tag);
+        if !rule.many && seen.contains(&rule.tag) {
+            let why = format!("the attribute {name} is given more than once");
+            return Err(refusal(ResultReason::AttributeSingleValued, why));
         }
+        seen.push(rule.tag);
         checked.push(attribute);
     }
     Ok(checked)
+}
+
+/// One attribute a client gives, in the form it is kept in, and its rule
+/// if this server keeps it. Refused if its value cannot be.
+fn heard(attribute: &Given) -> Result<(Given, Option<Rule>), Refusal> {
+    let (mut attribute, tag) = as_kept(attribute);
+    match &mut attribute {
+        Given::Vendor(vendor) => {
+            vendor_rules(vendor)?;
+            return Ok((attribute, Some(VENDOR)));
+        }
+        Given::UsageLimits(limits) => {
+            // KMIP 2.1, section 4.59: the count starts at the total. "The
+            // server SHALL ignore the Usage Limits Count value" of an
+            // operation that creates, and it "SHALL NOT be set or
+            // modified by the client via the Add Attribute or Modify
+            // Attribute operations".
+            limits.count = Some(limits.total);
+        }
+        Given::Name(name) if name.name_type.known().is_none() => {
+            let why = "unknown Name Type";
+            return Err(refusal(ResultReason::InvalidAttributeValue, why));
+        }
+        _ => {}
+    }
+    Ok((attribute, tag.and_then(rule).copied()))
+}
+
+fn read_only(reason: ResultReason, name: &str) -> Refusal {
+    let why = format!("the attribute {name} is set by the server alone");
+    refusal(reason, why)
 }
 
 /// An attribute in the one form it is kept in, and the tag its rules are
@@ -286,12 +387,19 @@ pub(super) struct Born<'a> {
     pub extractable: bool,
     pub sensitive: bool,
     pub fresh: bool,
+    /// The longest lease the server gives: its *Lease Time*.
+    pub lease: u32,
+    /// How what is secret of it is protected: what the plugin declares
+    /// for its key, and software for what the catalogue keeps whole.
+    pub protection: ProtectionStorageMask,
 }
 
 /// The attributes the server gives every new object (KMIP 2.1, section
 /// 4): its dates (4.25 and 4.29), whether its value may leave and whether
 /// it ever could (4.23, 4.33, 4.55 and 4.3), whether a *Get* has served
-/// it (4.24), and the hash of its identifier (4.56).
+/// it (4.24), the hash of its identifier (4.56), its *Lease Time* (4.30),
+/// its *Protection Storage Mask* (4.44) and, which only KMIP 3.0 says
+/// (section 4.40), its *Object Class*.
 pub(super) fn born(born: &Born<'_>) -> Vec<Given> {
     let short = openssl::sha::sha256(born.id.0.as_bytes());
     vec![
@@ -303,7 +411,28 @@ pub(super) fn born(born: &Born<'_>) -> Vec<Given> {
         Given::AlwaysSensitive(born.sensitive),
         Given::Fresh(born.fresh),
         Given::ShortUniqueIdentifier(short.to_vec()),
+        Given::LeaseTime(born.lease),
+        Given::ProtectionStorageMask(born.protection),
+        Given::ObjectClass(ObjectClass::User.into()),
     ]
+}
+
+/// The *Random Number Generator* of a key this server made (KMIP 2.1,
+/// section 4.46): "If the specific details of the random number generator
+/// are unknown then the RNG Algorithm within the RNG Parameters structure
+/// SHALL be set to Unspecified." The contract has nothing for a plugin to
+/// say which it used (`docs/contract-notes.md`).
+pub(super) fn unknown_generator() -> RngParameters {
+    RngParameters {
+        rng_algorithm: RngAlgorithm::Unspecified.into(),
+        cryptographic_algorithm: None,
+        cryptographic_length: None,
+        hashing_algorithm: None,
+        drbg_algorithm: None,
+        recommended_curve: None,
+        fips186_variation: None,
+        prediction_resistance: None,
+    }
 }
 
 // --- The form they are kept in ---------------------------------------------------
@@ -457,6 +586,99 @@ pub(super) fn names(reference: &AttributeReference, attribute: &Given) -> bool {
         }
         _ => false,
     }
+}
+
+/// The order of the attributes *Get Attribute List* names.
+///
+/// The specification gives none (KMIP 2.1, section 6.1.21). The test
+/// cases SKFF-M-9 to 12 of the Profiles do, and what reads them holds a
+/// server to it: one order in KMIP 2.0 and 2.1, and two in 3.0, where
+/// SKFF-M-9-30 has *Object Class* third and SKFF-M-10-30, 11-30 and
+/// 12-30 after *Never Extractable*. This server answers the order of the
+/// three (decision 0022). An attribute that is in neither list comes
+/// after, in the order the object has it.
+const LISTED_2: &[Tag] = &[
+    Tag::UniqueIdentifier,
+    Tag::ShortUniqueIdentifier,
+    Tag::ObjectType,
+    Tag::CryptographicAlgorithm,
+    Tag::CryptographicLength,
+    Tag::ActivationDate,
+    Tag::AlwaysSensitive,
+    Tag::CompromiseDate,
+    Tag::CompromiseOccurrenceDate,
+    Tag::CryptographicUsageMask,
+    Tag::Digest,
+    Tag::KeyFormatType,
+    Tag::Extractable,
+    Tag::Fresh,
+    Tag::InitialDate,
+    Tag::LastChangeDate,
+    Tag::LeaseTime,
+    Tag::Name,
+    Tag::NeverExtractable,
+    Tag::OriginalCreationDate,
+    Tag::ProtectionStorageMask,
+    Tag::RandomNumberGenerator,
+    Tag::RevocationReason,
+    Tag::Sensitive,
+    Tag::State,
+];
+const LISTED_3: &[Tag] = &[
+    Tag::UniqueIdentifier,
+    Tag::ObjectType,
+    Tag::ActivationDate,
+    Tag::AlwaysSensitive,
+    Tag::CompromiseDate,
+    Tag::CompromiseOccurrenceDate,
+    Tag::CryptographicAlgorithm,
+    Tag::CryptographicLength,
+    Tag::CryptographicUsageMask,
+    Tag::Digest,
+    Tag::KeyFormatType,
+    Tag::Extractable,
+    Tag::Fresh,
+    Tag::InitialDate,
+    Tag::LastChangeDate,
+    Tag::LeaseTime,
+    Tag::Name,
+    Tag::NeverExtractable,
+    Tag::ObjectClass,
+    Tag::OriginalCreationDate,
+    Tag::ProtectionStorageMask,
+    Tag::RandomNumberGenerator,
+    Tag::RevocationReason,
+    Tag::Sensitive,
+    Tag::ShortUniqueIdentifier,
+    Tag::State,
+];
+
+/// What *Get Attribute List* answers of the attributes an object has in
+/// `version` ([`all`]): each named once, however many values it has.
+pub(super) fn listed(said: &[Given], version: Version) -> Vec<AttributeReference> {
+    let order = match version {
+        Version::V3_0 => LISTED_3,
+        _ => LISTED_2,
+    };
+    let mut references = Vec::new();
+    for attribute in said {
+        let reference = match attribute {
+            Given::Vendor(vendor) => AttributeReference::Vendor {
+                vendor_identification: vendor.vendor_identification.clone(),
+                attribute_name: vendor.attribute_name.clone(),
+            },
+            other => AttributeReference::Standard(other.tag()),
+        };
+        if !references.contains(&reference) {
+            references.push(reference);
+        }
+    }
+    let place = |reference: &AttributeReference| match reference {
+        AttributeReference::Standard(tag) => order.iter().position(|listed| tag == listed),
+        AttributeReference::Vendor { .. } => None,
+    };
+    references.sort_by_key(|reference| place(reference).unwrap_or(order.len()));
+    references
 }
 
 // --- The state -------------------------------------------------------------------
@@ -658,7 +880,7 @@ mod tests {
             assert_eq!(reason(given(&[read_only])), ResultReason::AttributeReadOnly);
         }
         // Valid in the specification, and not kept here.
-        let not_kept = Given::LeaseTime(60);
+        let not_kept = Given::RotateInterval(60);
         assert_eq!(
             reason(given(&[not_kept])),
             ResultReason::UnsupportedAttribute

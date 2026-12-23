@@ -220,7 +220,11 @@ impl Core {
 
     /// The *Unique Identifier* a change of state answers, asked whether it
     /// fits before anything changes.
-    fn answer_of_a_change(&self, call: &Call<'_>, id: &ObjectId) -> Result<Vec<Ttlv>, Refusal> {
+    pub(super) fn answer_of_a_change(
+        &self,
+        call: &Call<'_>,
+        id: &ObjectId,
+    ) -> Result<Vec<Ttlv>, Refusal> {
         let identifier = identifier(id, call.version)?;
         match call.fits(std::slice::from_ref(&identifier)) {
             true => Ok(vec![identifier]),
