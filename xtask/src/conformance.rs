@@ -23,12 +23,19 @@ const VERSIONS: [(&str, &str, &str); 3] = [
 /// The client of the battery.
 const BATTERY: &str = "client-4";
 
-/// The profiles that are played: how the names of their cases start.
-const PROFILES: [(&str, &str); 4] = [
-    ("BL-M-", "Baseline Server"),
-    ("SKLC-M-", "Symmetric Key Lifecycle Server"),
-    ("SKFF-M-", "Symmetric Key Foundry Server"),
-    ("CS-BC-M-", "Basic Cryptographic Server"),
+/// The profiles that are played: how the names of their cases start. Of
+/// the last, only the cases of what the server does: the page says so
+/// ([`page`]).
+const PROFILES: [(&[&str], &str); 6] = [
+    (&["BL-M-"], "Baseline Server"),
+    (&["SKLC-M-"], "Symmetric Key Lifecycle Server"),
+    (&["SKFF-M-"], "Symmetric Key Foundry Server"),
+    (&["AKLC-M-"], "Asymmetric Key Lifecycle Server"),
+    (&["CS-BC-M-"], "Basic Cryptographic Server"),
+    (
+        &["CS-AC-M-1-", "CS-AC-M-2-", "CS-AC-M-3-", "CS-AC-M-8-"],
+        "Advanced Cryptographic Server, the cases of signatures",
+    ),
 ];
 
 /// The page, from the root of the repository.
@@ -75,7 +82,7 @@ pub fn run(kmipkit: &str, clients: &str, port: &str) -> Result<(), String> {
         play.arg("--cases").arg(kmipkit.join(format!(
             "tests/vectors/oasis/{profiles}/test-cases/kmip-v{version}/mandatory"
         )));
-        for (name, _) in PROFILES {
+        for name in PROFILES.iter().flat_map(|(names, _)| *names) {
             play.args(["--only", &format!("{name}*")]);
         }
         let expected = root.join(format!("conformance/expect-fail-{version}.txt"));
@@ -208,7 +215,11 @@ yet. *Query* announces no profile.
 ## The OASIS test cases
 
 OASIS publishes test cases with each version of KMIP. These are the
-mandatory ones of four server profiles. Those of KMIP 3.0 are of a draft.
+mandatory ones of five server profiles, and four of a sixth, *Advanced
+Cryptographic Server*: those of signatures. The rest of that profile is not
+played, because the server does not do it yet: MACs (CS-AC-M-4 to 6), *Hash*
+(CS-AC-M-7) and encryption with RSA (CS-AC-M-OAEP). Those of KMIP 3.0 are of
+a draft.
 
 | KMIP | Cases | Pass | Fail, as expected |
 |---|---:|---:|---:|
@@ -238,7 +249,7 @@ these that passed.
     page.push_str("\nThe reasons are those of the files in [`conformance/`](../conformance).\n");
 
     page.push_str("\n### Case by case\n");
-    for (start, profile) in PROFILES {
+    for (starts, profile) in PROFILES {
         let heads: Vec<&str> = versions.iter().map(|(version, _)| *version).collect();
         let _ = write!(
             page,
@@ -249,7 +260,8 @@ these that passed.
         // A case has one name in every version, but for its end: -20.
         let mut rows: Vec<&str> = Vec::new();
         let all = versions.iter().flat_map(|(_, cases)| cases);
-        for (name, _) in all.filter(|(name, _)| name.starts_with(start)) {
+        for (name, _) in all.filter(|(name, _)| starts.iter().any(|start| name.starts_with(start)))
+        {
             let row = without_version(name);
             if !rows.contains(&row) {
                 rows.push(row);

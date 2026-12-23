@@ -17,13 +17,17 @@ yet. *Query* announces no profile.
 ## The OASIS test cases
 
 OASIS publishes test cases with each version of KMIP. These are the
-mandatory ones of four server profiles. Those of KMIP 3.0 are of a draft.
+mandatory ones of five server profiles, and four of a sixth, *Advanced
+Cryptographic Server*: those of signatures. The rest of that profile is not
+played, because the server does not do it yet: MACs (CS-AC-M-4 to 6), *Hash*
+(CS-AC-M-7) and encryption with RSA (CS-AC-M-OAEP). Those of KMIP 3.0 are of
+a draft.
 
 | KMIP | Cases | Pass | Fail, as expected |
 |---|---:|---:|---:|
-| 2.0 | 49 | 48 | 1 |
-| 2.1 | 49 | 49 | 0 |
-| 3.0 | 58 | 51 | 7 |
+| 2.0 | 56 | 55 | 1 |
+| 2.1 | 56 | 56 | 0 |
+| 3.0 | 65 | 58 | 7 |
 
 No other case fails: one that did would fail the run, and so would one of
 these that passed.
@@ -96,6 +100,14 @@ The reasons are those of the files in [`conformance/`](../conformance).
 | SKFF-M-11 | pass | pass | pass |
 | SKFF-M-12 | pass | pass | pass |
 
+**Asymmetric Key Lifecycle Server**
+
+| Case | 2.0 | 2.1 | 3.0 |
+|---|:---:|:---:|:---:|
+| AKLC-M-1 | pass | pass | pass |
+| AKLC-M-2 | pass | pass | pass |
+| AKLC-M-3 | pass | pass | pass |
+
 **Basic Cryptographic Server**
 
 | Case | 2.0 | 2.1 | 3.0 |
@@ -123,6 +135,15 @@ The reasons are those of the files in [`conformance/`](../conformance).
 | CS-BC-M-GCM-2 | pass | pass | pass |
 | CS-BC-M-GCM-3 | pass | pass | pass |
 
+**Advanced Cryptographic Server, the cases of signatures**
+
+| Case | 2.0 | 2.1 | 3.0 |
+|---|:---:|:---:|:---:|
+| CS-AC-M-1 | pass | pass | pass |
+| CS-AC-M-2 | pass | pass | pass |
+| CS-AC-M-3 | pass | pass | pass |
+| CS-AC-M-8 | pass | pass | pass |
+
 ## The battery of KMIPKit
 
 `verifications/rust` of KMIPKit tries everything KMIP defines, one check
@@ -133,10 +154,10 @@ server does not have, and says so.
 
 | Configuration | Checks | Pass | Pass, flexible only | Server refuses | Library error | Wrong result | Not in this version | Transport error |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2.0 TTLV/TLS | 629 | 222 | 0 | 325 | 1 | 16 | 65 | 0 |
-| 2.1 TTLV/TLS | 629 | 222 | 0 | 353 | 1 | 16 | 37 | 0 |
-| 3.0 TTLV/TLS | 629 | 213 | 0 | 384 | 1 | 22 | 9 | 0 |
-| **Total** | 1887 | 657 | 0 | 1062 | 3 | 54 | 111 | 0 |
+| 2.0 TTLV/TLS | 629 | 259 | 0 | 286 | 1 | 18 | 65 | 0 |
+| 2.1 TTLV/TLS | 629 | 259 | 0 | 314 | 1 | 18 | 37 | 0 |
+| 3.0 TTLV/TLS | 629 | 249 | 0 | 343 | 1 | 27 | 9 | 0 |
+| **Total** | 1887 | 767 | 0 | 943 | 3 | 63 | 111 | 0 |
 
 *Flexible only*: it passed with an option of the library for servers that
 depart from the standard. *Not in this version*: that version of KMIP does
@@ -151,8 +172,11 @@ says of each what it expected; run it to read it.
 |---|---|
 | AES-CBC (PKCS#5 padding) / AES-256, no Padding Method: the server pads (the standard gives no default) | 2.0, 2.1, 3.0 |
 | Batch Error Continuation Option: Undo / a failure after a Create | 2.0, 2.1, 3.0 |
+| Certify Counter / 0 for a key never used | 3.0 |
 | Deactivation Date / set by the server: Deactivation Date after Create (AES-256); Activate; Revoke; Destroy | 3.0 |
 | Decrypt Counter / 0 for a key never used | 3.0 |
+| EC Private Key: Transparent EC Private Key / the default format of Get | 2.0, 2.1, 3.0 |
+| EC Public Key: Transparent EC Public Key / the default format of Get | 2.0, 2.1, 3.0 |
 | Encrypt Counter / goes up with each Encrypt | 3.0 |
 | Extension Information / returned by Query Extension List | 2.0, 2.1, 3.0 |
 | Extension Information / returned by Query Extension Map | 2.0, 2.1, 3.0 |
@@ -165,6 +189,8 @@ says of each what it expected; run it to read it.
 | RSA Private Key: PKCS#1 / the default format of Get | 2.0, 2.1, 3.0 |
 | RSA Public Key: PKCS#1 / the default format of Get | 2.0, 2.1, 3.0 |
 | Revoke / Cessation of Operation | 3.0 |
+| Sign Counter / goes up with each Sign | 3.0 |
+| Signature Verify Counter / goes up with each Signature Verify | 3.0 |
 | State / set by the server: State after Create (AES-256); Activate; Revoke; Destroy | 3.0 |
 | Validation Information / returned by Query Validations | 2.0, 2.1, 3.0 |
 | Wrapped for a cloud (RSA-OAEP, then RFC 5649) / a private key, PKCS#8; unwrap with OpenSSL | 2.0, 2.1, 3.0 |

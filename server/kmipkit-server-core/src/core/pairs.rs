@@ -1,5 +1,5 @@
 //! *Create Key Pair* (KMIP 2.0 and 2.1, section 6.1.9; 3.0, section
-//! 6.1.10): one key of the backend and two objects, linked to each other
+//! 6.1.11): one key of the backend and two objects, linked to each other
 //! (decision 0033).
 //!
 //! The private key is in the backend and never comes here. The public one

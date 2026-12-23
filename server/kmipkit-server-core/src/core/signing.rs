@@ -1,6 +1,6 @@
-//! *Sign* and *Signature Verify* (KMIP 2.0 and 2.1, sections 6.1.55 and
-//! 6.1.56; 3.0, sections 6.1.63 and 6.1.64), with a key pair (decision
-//! 0033).
+//! *Sign* and *Signature Verify* (KMIP 2.0, sections 6.1.49 and 6.1.50;
+//! 2.1, sections 6.1.55 and 6.1.56; 3.0, sections 6.1.62 and 6.1.63), with a
+//! key pair (decision 0033).
 //!
 //! The backend signs with the private key it holds, and verifies with the
 //! public key the catalogue keeps. The core says whether the key may be
@@ -300,7 +300,7 @@ struct Work {
 
 enum Key {
     /// In the backend.
-    Private(KeyRef),
+    Kept(KeyRef),
     /// In the clear, a DER *SubjectPublicKeyInfo*.
     Public(Vec<u8>),
 }
@@ -314,15 +314,15 @@ enum Done {
 impl Core {
     /// *Sign*.
     pub(super) fn sign(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
-        self.signature(call, Use::Sign, Asked::sign(call))
+        self.prove(call, Use::Sign, Asked::sign(call))
     }
 
     /// *Signature Verify*.
     pub(super) fn signature_verify(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
-        self.signature(call, Use::Verify, Asked::verify(call))
+        self.prove(call, Use::Verify, Asked::verify(call))
     }
 
-    fn signature(
+    fn prove(
         &self,
         call: &Call<'_>,
         what: Use,
@@ -351,16 +351,16 @@ impl Core {
                             unsupported("this server does not verify with a key of this kind")
                         })?)
                     }
-                    _ => Key::Private(key_of(object)?),
+                    _ => Key::Kept(key_of(object)?),
                 };
-                self.signature_work(call, piece, &asked, proof, kept, key)
+                self.proof_work(call, piece, &asked, proof, kept, key)
             },
-            |work| self.signature_part(call, piece, &asked, work),
+            |work| self.proof_part(call, piece, &asked, work),
         )
     }
 
     /// What a request goes on with: new data, or the long data it names.
-    fn signature_work(
+    fn proof_work(
         &self,
         call: &Call<'_>,
         piece: Piece<'_>,
@@ -419,7 +419,7 @@ impl Core {
 
     /// The call to the backend, and the answer: as `run_part` of the module
     /// `crypt`.
-    fn signature_part(
+    fn proof_part(
         &self,
         call: &Call<'_>,
         piece: Piece<'_>,
@@ -448,7 +448,7 @@ impl Core {
         let asker = journal::Asked::of(call);
         let context = asker.context(deadline);
         let answer = match &key {
-            Key::Private(key) => {
+            Key::Kept(key) => {
                 let mut request = Sign::new(&parameters, input);
                 request.step = step;
                 let signed = self.gate.call(deadline, |backend| {

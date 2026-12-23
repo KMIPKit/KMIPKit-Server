@@ -18,8 +18,8 @@ The one exception is written below, under "The three kinds of plugin".
 The code is `kmipkit_server_core::core` (the journal) and
 `kmipkit_server_core::gate` (the calls to the plugin). The reasons are in
 [decision 0017](decisions/0017-the-journal-and-the-gate.md). Today the
-journal carries *Create* of a symmetric key, *Register* of what has a
-secret, *Destroy* and *Obliterate*, and the changes of state of a key
+journal carries *Create* of a symmetric key, *Create Key Pair*, *Register*
+of what has a secret, *Destroy* and *Obliterate*, and the changes of state of a key
 whose backend has states of its own: *Activate* and *Revoke*
 ([decision 0019](decisions/0019-a-change-of-state-and-the-backend.md)).
 A certificate and a public key have nothing in the backend: registering
@@ -31,7 +31,7 @@ each, with its audit line, and nothing can be cut in between.
 | Step | What | Where |
 |---|---|---|
 | 1 | **The intention.** The row of the journal and the audit line with no outcome, in one transaction | Catalogue |
-| 2 | **The call.** `create_key`, `import_key`, `destroy_key`, `set_state` or `set_attributes`, with the deadline of the request | Backend |
+| 2 | **The call.** `create_key`, `create_key_pair`, `import_key`, `destroy_key`, `set_state` or `set_attributes`, with the deadline of the request | Backend |
 | 3 | **The result.** What changes in the catalogue (the new object; or the state *Destroyed* and no reference; or, for an *Obliterate*, no object), the audit line with the outcome and the end of the row, in one transaction | Catalogue |
 
 - The identifier of a new object is made by the server before step 1: a
@@ -58,7 +58,7 @@ against a real PostgreSQL and the fake backend, each behind a wrapper that
 fails on purpose. Every test ends by checking that no row is open and that
 the keys of the backend are exactly those of the objects of the catalogue.
 
-### *Create* and *Register*
+### *Create*, *Create Key Pair* and *Register*
 
 A *Register* of an object with a secret is a creation whose call is
 `import_key`, in a row of kind `import`: every row of this table is its
@@ -67,13 +67,25 @@ own, and the task undoes it the same way
 `tests/register.rs`). The journal never repeats it either: the client has
 the key, and registers it again.
 
+**A *Create Key Pair* is a creation too**, whose call is `create_key_pair`,
+in a row of kind `create`. The row is of the private key: it is the one the
+backend has, and its label is that of the private object. Step 3 writes both
+objects, a line for each, and the end of the row, in one transaction. So the
+rows of this table hold for the pair as for one object: both objects and the
+key, or nothing (`a_pair_that_is_cut_in_the_catalogue_leaves_both_objects_or_neither`,
+which cuts each write in turn, and
+`a_pair_that_is_cut_in_the_backend_leaves_both_objects_or_neither`, in
+`tests/pairs.rs`). It has one row more: **the backend makes the pair and
+does not say its public key, or says another.** The request destroys the key
+at once, ends the row "undone", and the client is told *General Failure*.
+
 | Where it is cut | The client is told | What is left | Who repairs it | Test |
 |---|---|---|---|---|
 | Step 1 is not saved | *General Failure* | Nothing. The backend was not called | Nobody | `create_when_the_intention_is_not_saved_the_backend_is_not_called` |
 | The commit of step 1 is cut half way, and it was saved | Nothing: the creation goes on | — | The request: it finds its row | `create_when_the_commit_of_the_intention_is_cut_half_way` |
 | The same, and the catalogue cannot be asked | *General Failure* | An open row. The backend was not called | The task: it finds no key, and ends the row "failed" when the time to look is up | the same |
 | The backend says no (`Unavailable`, `Denied`, `NoSpace`...) | Its reason | Nothing: every error but one promises that nothing changed | The request ends the row "failed" at once | `create_when_the_backend_says_no_the_row_is_ended_at_once` |
-| Nobody knows what the backend did (`OutcomeUnknown`: the deadline passed, the plugin fell, the answer was lost) | *Protection Storage Unavailable* | Perhaps a key. An open row | The task: `find_key`, destroys every key with the label, "undone". If there is none it **keeps looking** for the time of the setting, and only then says "failed" | `create_when_nobody_knows_what_the_backend_did`, `create_that_arrives_after_the_plugin_gave_up_is_found_later_and_undone` |
+| Nobody knows what the backend did (`OutcomeUnknown`: the deadline passed, the plugin fell, the answer was lost) | *Protection Storage Unavailable* (of a pair, *Private Protection Storage Unavailable*) | Perhaps a key. An open row | The task: `find_key`, destroys every key with the label, "undone". If there is none it **keeps looking** for the time of the setting, and only then says "failed" | `create_when_nobody_knows_what_the_backend_did`, `create_that_arrives_after_the_plugin_gave_up_is_found_later_and_undone` |
 | The backend made the key and step 3 is not saved | *General Failure* | A key the catalogue does not know. An open row | The request destroys the key at once, with its reference in hand, and ends the row "undone" | `create_when_the_object_is_not_saved_the_key_is_destroyed_at_once` |
 | The same, and the key cannot be destroyed, or the server falls before it does | *General Failure*, or nothing | The same | The task, also the one of the server that starts: `find_key`, destroy, "undone" | `create_when_the_object_is_not_saved_and_the_key_cannot_be_destroyed_the_task_does_it` |
 | The same, and the end of the row cannot be written | *General Failure* | An open row, and no key | The task: it finds none, "failed" | `create_when_the_catalogue_goes_while_the_key_is_undone` |

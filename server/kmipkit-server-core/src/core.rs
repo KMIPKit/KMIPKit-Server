@@ -97,7 +97,7 @@ pub struct Settings {
     /// How many of them one client may have half way. 16.
     pub streams_per_client: usize,
     /// The largest RSA key a client may have made, in bits. 4096: finding
-    /// the primes of a larger one takes tens of seconds of a processor.
+    /// the primes of one of 8192 takes a processor many seconds.
     pub rsa_most_bits: u32,
     /// Whether a signature with SHA-1 is verified. It is never made. True:
     /// NIST SP 800-131A Rev. 2, section 9, allows it for "legacy use".

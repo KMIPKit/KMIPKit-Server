@@ -220,7 +220,7 @@ impl Drop for Folder {
 const OPERATIONS: &str = "[DiscoverVersions, Query, Interop, Log, Create, Register, Get, \
     GetAttributes, GetAttributeList, AddAttribute, ModifyAttribute, SetAttribute, \
     AdjustAttribute, DeleteAttribute, Check, Locate, Activate, Revoke, Destroy, Obliterate, \
-    Encrypt, Decrypt]";
+    Encrypt, Decrypt, CreateKeyPair, Sign, SignatureVerify]";
 
 /// The example of `docs/configuration.md`, as it is written there.
 fn example() -> String {
@@ -485,9 +485,9 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, the four of the plugin and the fourteen of the
+    // Its own four, the seven of the plugin and the fourteen of the
     // catalogue.
-    assert_eq!(answer.operations.len(), 22);
+    assert_eq!(answer.operations.len(), 25);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -955,25 +955,159 @@ fn what_is_encrypted_is_nowhere_but_in_the_answers() {
     }
     stop(server, said, &mut log);
 
-    // Every table of the catalogue, whole.
+    let kept = nowhere_in(&catalogue, &log, nowhere);
+    assert!(kept.contains("Decrypt") && kept.contains("failed: CryptographicFailure"));
+}
+
+/// Looks for each of these in every table of the catalogue and in the log,
+/// in every way they could be written. Gives the catalogue, as one text.
+fn nowhere_in(catalogue: &TestCatalogue, log: &str, secrets: Vec<Vec<u8>>) -> String {
     let mut sql = catalogue.client();
     let kept = "SELECT concat((SELECT string_agg(o::text, ' ') FROM objects o), \
                 (SELECT string_agg(a::text, ' ') FROM attributes a), \
                 (SELECT string_agg(a::text, ' ') FROM audit a), \
                 (SELECT string_agg(j::text, ' ') FROM journal j))";
     let kept: String = sql.query_one(kept, &[]).unwrap().get(0);
-    assert!(kept.contains("Decrypt") && kept.contains("failed: CryptographicFailure"));
-    for secret in nowhere {
+    for secret in secrets {
         assert!(secret.len() >= 8);
         let hex: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
         let list = format!("{secret:?}");
         let list = list.trim_matches(['[', ']']);
         let text = String::from_utf8_lossy(&secret);
-        for place in [&kept, &log.to_lowercase(), &log] {
+        for place in [&kept, &log.to_lowercase(), log] {
             assert!(!place.contains(&hex) && !place.contains(list));
             assert!(!place.contains(&*text), "{text}");
         }
     }
+    kept
+}
+
+/// Pairs made by the software plugin sign, whole and in several requests;
+/// OpenSSL verifies the signature with the public key that *Get* gives, and
+/// so does the server; and nothing of the data, its digest, the signature
+/// or the private key is in the catalogue or in the log at its most.
+#[test]
+fn what_is_signed_is_nowhere_but_in_the_answers() {
+    use kmipkit::protocol::Identifier;
+    use kmipkit::protocol::attributes::{CryptographicDomainParameters, CryptographicParameters};
+    use kmipkit::protocol::operations::{
+        CreateKeyPairRequest, SignRequest, SignatureVerifyRequest,
+    };
+    use kmipkit::spec::{HashingAlgorithm, PaddingMethod, RecommendedCurve, ValidityIndicator};
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::sign::Verifier;
+
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let (server, said, mut log, port) = folder.start(&folder.served(&catalogue));
+    let mut client = connect(&folder, port);
+    let clear = b"what nobody else may read, and is more than one block long, all of it".to_vec();
+    let digest = openssl::sha::sha256(&clear).to_vec();
+    let mut nowhere = vec![clear[..16].to_vec(), digest.clone()];
+
+    let hashed = CryptographicParameters::new().hashing_algorithm(HashingAlgorithm::Sha256);
+    let rsa = [
+        Attribute::CryptographicAlgorithm(CryptographicAlgorithm::Rsa.into()),
+        Attribute::CryptographicLength(2048),
+    ];
+    let ec = [
+        Attribute::CryptographicAlgorithm(CryptographicAlgorithm::Ec.into()),
+        Attribute::CryptographicDomainParameters(CryptographicDomainParameters::curve(
+            RecommendedCurve::P256,
+        )),
+    ];
+    let pkcs1 = hashed.clone().padding_method(PaddingMethod::Pkcs1V1_5);
+    for (kind, parameters, format) in [
+        (rsa, pkcs1, KeyFormatType::Pkcs1),
+        (ec, hashed, KeyFormatType::Pkcs8),
+    ] {
+        let mut common = kind.to_vec();
+        common.push(Attribute::CryptographicParameters(parameters));
+        let usage = |mask| Some(vec![Attribute::CryptographicUsageMask(mask)]);
+        let pair = client
+            .send(&CreateKeyPairRequest {
+                common_attributes: Some(common),
+                private_key_attributes: usage(CryptographicUsageMask::SIGN),
+                public_key_attributes: usage(CryptographicUsageMask::VERIFY),
+                ..CreateKeyPairRequest::default()
+            })
+            .unwrap();
+        let private = pair.private_key_unique_identifier;
+        let public = pair.public_key_unique_identifier;
+        for id in [&private, &public] {
+            client.activate(id.clone()).send().unwrap();
+        }
+        let sign = |data: &[u8]| SignRequest {
+            unique_identifier: Some(private.clone()),
+            data: Some(data.to_vec().into()),
+            ..SignRequest::default()
+        };
+        let whole = client.send(&sign(&clear)).unwrap().signature_data.unwrap();
+        let first = SignRequest {
+            init_indicator: Some(true),
+            ..sign(&clear[..20])
+        };
+        let begun = client.send(&first).unwrap().correlation_value;
+        let last = SignRequest {
+            correlation_value: begun,
+            final_indicator: Some(true),
+            ..sign(&clear[20..])
+        };
+        let pieces = client.send(&last).unwrap().signature_data.unwrap();
+        let of_digest = SignRequest {
+            data: None,
+            digested_data: Some(digest.clone()),
+            ..sign(b"")
+        };
+        let of_digest = client.send(&of_digest).unwrap().signature_data.unwrap();
+
+        // The key as another program reads it.
+        let given = |id: &Identifier, format, client: &mut Client| {
+            let object = client.get(id.clone()).key_format(format).send();
+            let object = object.unwrap().object;
+            let Some(KeyValue::Plain { key_material, .. }) =
+                object.key_block().unwrap().key_value.clone()
+            else {
+                panic!("not in the clear");
+            };
+            match key_material {
+                KeyMaterial::Bytes(der) => der.to_vec(),
+                other => panic!("not bytes: {other:?}"),
+            }
+        };
+        let spki = given(&public, KeyFormatType::X509, &mut client);
+        let key = PKey::public_key_from_der(&spki).unwrap();
+        for signature in [&whole, &pieces, &of_digest] {
+            let mut verifier = Verifier::new(MessageDigest::sha256(), &key).unwrap();
+            assert!(verifier.verify_oneshot(signature, &clear).unwrap());
+            let mut wrong = signature.clone();
+            *wrong.last_mut().unwrap() ^= 1;
+            for (signature, right) in [
+                (signature, ValidityIndicator::Valid),
+                (&wrong, ValidityIndicator::Invalid),
+            ] {
+                let verify = SignatureVerifyRequest {
+                    unique_identifier: Some(public.clone()),
+                    data: Some(clear.clone().into()),
+                    signature_data: Some(signature.clone()),
+                    ..SignatureVerifyRequest::default()
+                };
+                let answer = client.send(&verify).unwrap().validity_indicator;
+                assert_eq!(answer.unwrap().known(), Some(right));
+            }
+            // The end of it: DER begins alike in many.
+            nowhere.push(signature[signature.len() - 16..].to_vec());
+        }
+        let der = given(&private, format, &mut client);
+        let key = PKey::private_key_from_der(&der).unwrap();
+        nowhere.push(match key.rsa() {
+            Ok(rsa) => rsa.d().to_vec(),
+            Err(_) => key.ec_key().unwrap().private_key().to_vec(),
+        });
+    }
+    stop(server, said, &mut log);
+    let kept = nowhere_in(&catalogue, &log, nowhere);
+    assert!(kept.contains("Signature Verify"));
 }
 
 /// Whether a client decrypts what it encrypted with a key that it then
@@ -1345,6 +1479,22 @@ fn the_plugin_and_the_journal_are_settings_like_any_other() {
             let named = format!("streams.{setting}: must be a whole number");
             folder.refused(&with(wrong), &named);
         }
+    }
+    let largest = |value: &str| format!("{valid}key_pairs:\n  rsa_max_bits: {value}\n");
+    assert_eq!(folder.validate(&largest("2048")), None);
+    folder.refused(
+        &largest("16385"),
+        "key_pairs.rsa_max_bits: must be a whole number",
+    );
+    let sha1 = |value: &str| format!("{valid}signatures:\n  verify_sha1: {value}\n");
+    for right in ["true", "false"] {
+        assert_eq!(folder.validate(&sha1(right)), None);
+    }
+    for wrong in ["1", "yes", "\"true\"", "[true]"] {
+        folder.refused(
+            &sha1(wrong),
+            "signatures.verify_sha1: must be true or false",
+        );
     }
 }
 

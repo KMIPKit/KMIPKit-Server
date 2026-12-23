@@ -22,11 +22,12 @@ yourself.
 What works today, in KMIP 2.0, 2.1 and 3.0:
 
 - *Discover Versions*, *Query*, *Interop* and *Log*;
-- *Create* of a symmetric key, *Register*, *Get*, *Activate*, *Revoke* and
-  *Destroy*, and in KMIP 3.0 *Obliterate*;
+- *Create* of a symmetric key, *Create Key Pair*, *Register*, *Get*,
+  *Activate*, *Revoke* and *Destroy*, and in KMIP 3.0 *Obliterate*;
 - *Locate*, *Check*, and *Get Attributes*, *Get Attribute List*, *Add*,
   *Modify*, *Set*, *Adjust* and *Delete Attribute*;
-- *Encrypt* and *Decrypt* with a symmetric key ([`crypt.md`](crypt.md)).
+- *Encrypt* and *Decrypt* with a symmetric key ([`crypt.md`](crypt.md));
+- *Sign* and *Signature Verify* ([`signatures.md`](signatures.md)).
 
 Any other operation is answered *Operation Not Supported*.
 [`objects.md`](objects.md) has what an object is made of, its attributes and
@@ -120,6 +121,12 @@ streams:
   max_bytes: 16777216
   idle_timeout_seconds: 60
   max_per_client: 16
+
+key_pairs:
+  rsa_max_bits: 4096
+
+signatures:
+  verify_sha1: true
 
 log_level: info
 ```
@@ -225,9 +232,9 @@ the server performs the operation or not, and whether KMIP has it or not:
 the answer says nothing about the server. A client with no `operations`
 gets in and may do nothing.
 
-**To use a key a client needs `Encrypt` and `Decrypt`**, and to make one
-`Create` or `Register`, and `Activate`: each is given by its name, and none
-brings another.
+**To use a key a client needs `Encrypt` and `Decrypt`**, or `Sign` and
+`SignatureVerify`; to make one `Create`, `CreateKeyPair` or `Register`; and
+`Activate`: each is given by its name, and none brings another.
 
 **`process_with_keys` is for the extraordinary case**
 ([decision 0028](decisions/0028-a-key-that-is-not-active.md)). Leave it out,
@@ -238,7 +245,8 @@ or empty, unless a client must decrypt something with a key that was revoked:
   *Active*. In KMIP 3.0 that date deactivates the key, and it is needed.
 - `Compromised`: a key that somebody else may have, who can have read the
   data, or written it. Neither of the two brings the other.
-- No setting lets a key that is not *Active* encrypt.
+- No setting lets a key that is not *Active* encrypt or sign. What it opens
+  is *Decrypt* and *Signature Verify*, to a client that may ask for them.
 
 [`crypt.md`](crypt.md#a-key-that-is-no-longer-active) says what each risks,
 and how to find these uses in the audit trail. Take the permission out when
@@ -362,7 +370,7 @@ one from the other then, and the log warns of it.
 | The server starts and the plugin is not there | It does not start, and says why. Start the plugin first |
 | The plugin falls, hangs or answers what cannot be read | What needs it fails: *Protection Storage Unavailable* when a client creates or registers, *General Failure* in the rest. What only the catalogue answers goes on: *Locate*, *Get Attributes* |
 | A creation or a destruction was under way | The client is told that nobody knows. The journal finds out when the plugin is back, before anything new is sent to it ([`journal.md`](journal.md#a-plugin-in-another-process-that-falls)) |
-| An *Encrypt* or a *Decrypt* in several requests was half way | It is lost: *Invalid Correlation Value*, and the client begins again |
+| A use of a key in several requests was half way | It is lost: *Invalid Correlation Value*, and the client begins again |
 | The plugin comes back | The server connects by itself, some seconds later. It waits longer after each attempt that fails, up to 30 seconds |
 | It comes back with another name, or able to do other things than before | It is not used, and the log says it. Start the server again |
 | It refuses its settings when it comes back | It is not asked again until the server starts again: a wrong PIN tried many times locks a token |
@@ -414,9 +422,10 @@ The block is optional.
 
 ## `streams`: data in several requests
 
-An *Encrypt* or a *Decrypt* whose data comes in several requests
-([`crypt.md`](crypt.md)) is kept in memory between them. The block is
-optional.
+An *Encrypt*, a *Decrypt*, a *Sign* or a *Signature Verify* whose data
+comes in several requests ([`crypt.md`](crypt.md),
+[`signatures.md`](signatures.md)) is kept in memory between them. The block
+is optional.
 
 | Setting | Default | What it is |
 |---|---|---|
@@ -434,6 +443,22 @@ not that much to give. Data that comes in one request is held to
 **It is of one process.** What is half way is lost when the server stops,
 and is not shared between nodes, for the day there are several: the client
 is answered *Invalid Correlation Value* and begins again.
+
+## `key_pairs`: what *Create Key Pair* may ask
+
+The block is optional.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `rsa_max_bits` | 4096 | The largest RSA key a client may have made. More is *Server Limit Exceeded*. Finding the two primes takes a processor for longer the larger the key is, and a client may ask again and again: where this was written, 4096 bits took up to half a second and 8192 up to eleven ([decision 0033](decisions/0033-key-pairs-and-signatures.md)). The plugin has its own list besides ([`plugin-software.md`](plugin-software.md)). A key that is registered is not held to it. From 1 to 16384: less than 2048, and no RSA key is made |
+
+## `signatures`: what is verified
+
+The block is optional.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `verify_sha1` | `true` | Whether a signature made with SHA-1 is verified. **None is made, whatever this says.** NIST SP 800-131A Rev. 2, section 9, allows to verify them as "legacy use": the signature is old, and is known to be. Who can make two texts with one SHA-1 can have one signed and show the other, so with `false` the server answers *Unsupported Cryptographic Parameters* |
 
 ## `log_level`
 

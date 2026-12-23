@@ -1,6 +1,6 @@
 # 0025. The formats of a key
 
-**Status:** Accepted · 2026-12-23. It takes into use the class 2 that
+**Status:** Accepted; [0033](0033-key-pairs-and-signatures.md) adds the keys on three curves · 2026-12-23. It takes into use the class 2 that
 [decision 0016](0016-the-reference-and-the-master-key-of-the-software-plugin.md)
 kept for a private key, and ends "the server converts nothing" of
 [decision 0020](0020-an-object-in-two-parts-and-obliterate.md).
