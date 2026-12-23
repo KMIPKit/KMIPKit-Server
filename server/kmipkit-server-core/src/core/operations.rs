@@ -424,13 +424,26 @@ impl Core {
         id: &ObjectId,
         change: impl Fn(Option<&Stored>) -> Result<Option<Object>, Refusal>,
     ) -> Result<(), Refusal> {
+        self.alter_said(call, id, Some(outcome(None)), change)
+    }
+
+    /// [`alter`](Core::alter), with what the line of the change says:
+    /// `None` when the change is the first half of an operation that goes
+    /// on, whose own line comes later.
+    pub(super) fn alter_said(
+        &self,
+        call: &Call<'_>,
+        id: &ObjectId,
+        said: Option<String>,
+        change: impl Fn(Option<&Stored>) -> Result<Option<Object>, Refusal>,
+    ) -> Result<(), Refusal> {
         let deadline = Instant::now() + self.settings.call_timeout;
-        let line = |refused: Option<&Refusal>| AuditLine {
+        let line = |outcome: Option<String>| AuditLine {
             request: call.request,
             client: Some(call.client.to_owned()),
             operation: call.item.operation.to_string(),
             object: Some(id.clone()),
-            outcome: Some(outcome(refused)),
+            outcome,
         };
         loop {
             let done = self.transact(|tx| {
@@ -440,7 +453,7 @@ impl Core {
                     let refused = changed
                         .err()
                         .unwrap_or_else(|| catalogue_refusal("the object is not in the catalogue"));
-                    tx.audit(TENANT, &[line(Some(&refused))])?;
+                    tx.audit(TENANT, &[line(Some(outcome(Some(&refused))))])?;
                     return Ok(Err(refused));
                 };
                 if tx.journal_open_on(TENANT, id)?.is_some() {
@@ -450,7 +463,7 @@ impl Core {
                     Some(object) => tx.replace_object(TENANT, stored.version, object)?,
                     None => tx.delete_object(TENANT, stored.version, id)?,
                 }
-                tx.audit(TENANT, &[line(None)])?;
+                tx.audit(TENANT, &[line(said.clone())])?;
                 // What a batch that is undone puts back (decision 0024).
                 // An object that is removed is not: the door lets that
                 // be the last item only.

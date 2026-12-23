@@ -509,7 +509,13 @@ impl Responder {
                 }
                 Some(QueryFunction::QueryCapabilities) => {
                     response.capability_information = vec![CapabilityInformation {
-                        streaming_capability: Some(false),
+                        // *Encrypt* and *Decrypt* take their data in several
+                        // requests. A backend that takes no long data does
+                        // not say so in its capabilities, and refuses the
+                        // first part (`docs/contract-notes.md`).
+                        streaming_capability: Some(
+                            self.operations.list().contains(&Operation::Encrypt),
+                        ),
                         asynchronous_capability: Some(false),
                         attestation_capability: Some(false),
                         // Whether a change can be undone depends on

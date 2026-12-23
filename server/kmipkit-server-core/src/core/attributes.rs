@@ -219,7 +219,7 @@ const RULES: &[Rule] = &[
     server(Tag::State),
     server(Tag::UniqueIdentifier),
     // Section 4.59: "as long as Get Usage Allocation has not been
-    // performed", which this server does not perform yet.
+    // performed": `change::not_used_yet`.
     once(Tag::UsageLimits).free(),
 ];
 
