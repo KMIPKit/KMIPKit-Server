@@ -67,7 +67,7 @@ Each folder has one licence, and each package states it in its `Cargo.toml`.
 
 | Folder | What is in it | Licence |
 |---|---|---|
-| `server/` | The core: the server as a library, its catalogue on PostgreSQL, the executable | AGPL-3.0-only |
+| `server/` | The core: the server as a library, its catalogue on PostgreSQL, its side of a plugin in another process, the executable | AGPL-3.0-only |
 | `plugins/` | The plugins of this project: software now; PKCS#11, a bridge to another KMIP server and ESKM later | AGPL-3.0-only |
 | `contract/` | What the author of a plugin builds on: the contract (a Rust trait and its types), the checker a plugin must pass, a fake backend for tests, the contract as gRPC messages; later the plugin's side of the gRPC adapter and an example plugin | Apache-2.0 |
 | Everything else | The image and the lab (`deploy/`), the cases expected to fail (`conformance/`), the rules of the repository (`xtask/`), the documentation, the workflows | AGPL-3.0-only |

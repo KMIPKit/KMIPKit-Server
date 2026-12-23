@@ -25,9 +25,10 @@ into it.
   catalogue in the clear. The seal protects from someone who reads a copy
   of the catalogue, not from someone who changes the live one.
 - **The keys are in the memory of the server while it uses them.** The
-  plugin erases its copies when it drops them, and not before. The memory
-  is not locked: swap and a core dump can hold a key. Turn both off on a
-  machine that matters.
+  plugin erases its copies when it drops them, and not before. The server
+  has no core dumps, but its memory is not locked: swap can hold a key. Turn
+  it off on a machine that matters
+  ([`installation.md`](installation.md#a-server-that-is-not-a-lab)).
 - **If the master key is lost, every key is lost.** There is no other copy
   and no way back.
 - **3DES and ECB are here because the KMIP profiles ask for them**, and

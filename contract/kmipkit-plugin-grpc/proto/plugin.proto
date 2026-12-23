@@ -26,6 +26,8 @@
 // - A number that is of KMIP (an algorithm, a mask, a tag) is the number of
 //   the KMIP specification. One that the reader does not know is kept, where
 //   the contract keeps it.
+// - The server refuses an answer whose lists have more than 65536 entries in
+//   all (docs/decisions/0030).
 //
 // RULES OF NUMBERING
 //

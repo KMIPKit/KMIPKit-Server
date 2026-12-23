@@ -787,7 +787,9 @@ where the contract leaves a channel without an answer.
   fit in a message. No backend that is right has them.
 - **No kind of error says that a side does not understand the other.** In
   one process it cannot happen. It is told as `OutcomeUnknown` after a call
-  that changes something, and as `Internal` after one that does not.
+  that changes something, and as `Unavailable` after one that does not: the
+  journal takes `Internal` as the last word of the backend
+  ([decision 0030](decisions/0030-a-plugin-in-another-process.md), point 4).
 - **`max_message_bytes` may be 4 GiB, and a message has at most 2 GiB.** A
   backend that says more is told `NoSpace` for what does not fit.
 - **`Attribute` can hold what KMIP does not have**: an `Attribute::Other`
@@ -798,3 +800,33 @@ where the contract leaves a channel without an answer.
   compiler** in another package, so an adapter could lose it in silence.
   The version of the contract is what tells: a test of the messages fails
   when it changes.
+
+### The core's side, when it came to send them
+
+What `kmipkit-server-grpc` found
+([decision 0030](decisions/0030-a-plugin-in-another-process.md)). Nothing
+changed in the contract.
+
+- **An answer does not say of which call it is.** `find_key` gives the label
+  of each key, and the core looks at it. `describe_key`, `export_key` and
+  the rest have nothing to look at: the answer of the same call about
+  another key is believed. **For contract 0.2:** the identifier of the
+  object in every answer about a key.
+- **The contract does not say whether capabilities may change** when a
+  backend is opened again. The core reads them once, so a plugin that comes
+  back with others is not used until the server starts again.
+- **A reference of long data has no rule about a restart.** A `KeyRef` is
+  good for ever, and of a `StreamRef` the contract only says that the plugin
+  lets it expire. The core takes it as good for one connection.
+- **Nothing in the contract bounds what `health` may take** but its
+  deadline, and the core gives it that of any call. A plugin that hangs is
+  noticed that late.
+
+### Different from the design
+
+- **The path of the socket is looked at from the root**, and not only the
+  socket: who can change a folder above can put another socket there.
+- **A plugin that refuses its settings when it comes back is not tried
+  again.** The design had one rule for every failure, to wait longer each
+  time.
+- **An answer has a largest number of entries**, besides its size.

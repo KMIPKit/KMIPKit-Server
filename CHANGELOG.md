@@ -257,5 +257,14 @@ released yet.
 - **The contract of the plugins as gRPC messages**, for a plugin in a
   process of its own: the package `kmipkit-plugin-grpc` (Apache-2.0), with
   `proto/plugin.proto` and the conversion to the types of the contract and
-  back (decision 0029). Nothing listens nor connects yet: a plugin is still
-  compiled in. The contract does not change.
+  back (decision 0029). The contract does not change.
+- **A plugin in a process of its own: the server's side** (decision 0030).
+  New settings `plugin.process.socket` and `plugin.process.user_id`: a Unix
+  socket, whose path, owner and mode are checked, and whose other end must
+  be of that user. If the plugin falls, hangs or answers what cannot be read,
+  the server goes on, connects again by itself, and settles its journal
+  before it uses it. The library to write such a plugin is not there yet.
+- The server has no core dumps, on Linux, whatever its plugin.
+- What a request leaves to the journal is looked at in the next pass, and
+  not after `journal.interval_seconds`; and a backend that was down is not
+  used again until the pass got to the end of what was due.

@@ -930,6 +930,30 @@ fn a_backend_that_was_down_waits_for_the_whole_journal() {
     lab.settled();
 }
 
+/// The row of a request that is still at it is not the task's to see.
+#[test]
+fn a_backend_that_was_down_waits_for_the_requests_that_were_under_way() {
+    let lab = Lab::new();
+    lab.cuts
+        .next("create_key", Cut::Slow(Duration::from_millis(400)));
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| (lab.create(), Instant::now()));
+        while lab.phases().is_empty() {
+            std::thread::yield_now();
+        }
+        lab.cuts.next("health", Cut::RequestLost);
+        lab.core.pass();
+        assert!(!lab.core.gate().is_open());
+        lab.core.pass();
+        let opened = Instant::now();
+        assert!(lab.core.gate().is_open());
+        let (created, ended) = slow.join().unwrap();
+        created.unwrap();
+        assert!(opened >= ended - Duration::from_millis(20));
+    });
+    lab.settled();
+}
+
 #[test]
 fn what_the_door_answers_itself_has_its_line_too() {
     let lab = Lab::new();

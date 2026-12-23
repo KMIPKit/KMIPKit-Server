@@ -190,6 +190,24 @@ starts, with certificates and a master key of your own and the clients you
 enrol, is in [`configuration.md`](configuration.md). The image runs it too:
 its entry point is the program, and what it reads is given to it in volumes.
 
+**Its memory has keys.** The server turns its own core dumps off when it
+starts, on Linux. Swap is of the machine: turn it off, or keep the service
+out of it. With systemd, in the unit of the server, and in that of a plugin
+that runs in a process of its own:
+
+```ini
+[Service]
+MemorySwapMax=0
+LimitCORE=0
+```
+
+**A plugin in a process of its own** runs as another user. Start it before
+the server, which does not start without it. Its folder and its socket let
+in the user of the server through their group and nobody else.
+[`configuration.md`](configuration.md#a-plugin-in-another-process) has the
+settings, what is checked and what happens when it is down. There is none to
+install yet.
+
 ## What it does
 
 [`conformance.md`](conformance.md) has what it was tried with and what does
