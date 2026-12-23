@@ -606,9 +606,12 @@ The contract is closed, so none of this changed it.
   capabilities do say which classes a backend imports
   (`Support::keys(Call::ImportKey, ..)`), and *Query* has no place to
   say "Register, but not of keys".
-- **Nothing tells a backend that keeps *Fresh* or any attribute but
-  *State* that it changed.** `keeps` may name them, and no call carries
-  them: for contract 0.2, with the first plugin that keeps attributes.
+- **A backend that keeps *Fresh* is not told that a *Get* gave the
+  object**, nor of any other attribute the server changes by itself.
+  `set_attributes` is called for what a client changes
+  ([decision 0023](decisions/0023-an-attribute-the-backend-keeps.md)):
+  what the server changes waits for the first plugin that keeps such an
+  attribute.
 
 ### The attributes the server gives, when the core came to write them
 
@@ -623,6 +626,23 @@ contract is closed, so none of this changed it.
   not know", and a *Create* that asks for a generator is refused. **For
   contract 0.2:** `KeyFacts` says the generator, or `Capabilities` does
   for the whole backend.
+- **`AttributeChange` cannot say which of several values changes.** It
+  has the attributes to set and the tags to delete. For an attribute
+  with one value that is all there is to say. For *Name* or a *Link* it
+  is not: a change of one value would have to send them all, and the
+  contract does not say that `set` replaces every value of the tag. The
+  server does not take a change of such an attribute to a backend that
+  keeps it, and answers *Feature Not Supported*
+  ([decision 0023](decisions/0023-an-attribute-the-backend-keeps.md)).
+  **For contract 0.2:** `set` says it replaces all the values of each
+  tag it names, or the change names the value it replaces.
+- **`set_attributes` has no answer for "it is already so"**, as
+  `set_state` has none. The task never calls it: a row that is left open
+  is settled by `describe_key` alone, and the catalogue follows.
+- **The checker does not hold a plugin to `KeyFacts::kept` having what
+  `keeps` names**, and the settlement of a change depends on it. An
+  attribute the backend does not say is deleted from the catalogue only
+  when a client could have deleted it.
 - **`Capabilities::protection` is of the backend, not of a key.** The
   *Protection Storage Mask* of every key is that one. A backend with
   keys in more than one kind of storage cannot say which.

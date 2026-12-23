@@ -20,9 +20,9 @@ use kmipkit::s2c::Refusal;
 use kmipkit::spec::{Mask, ResultReason, Tag};
 use kmipkit::ttlv::Ttlv;
 
-use super::attributes::{self, Asked, At};
+use super::attributes::{self, Asked, At, Changed};
 use super::operations::{first, identifier, invalid, named, no_dates, refusal, too_large, visible};
-use super::{Core, catalogue_refusal};
+use super::{Core, catalogue_refusal, journal};
 use crate::door::Call;
 use crate::store::{Object, Stored};
 
@@ -115,25 +115,37 @@ impl Core {
             );
         let keeps = &self.gate.capabilities().keeps;
         let kept_there = tag.is_some_and(|tag| tag != Tag::State && keeps.contains(&tag));
-        let changed = |stored: Option<&Stored>| -> Result<Object, Refusal> {
+        let changed = |stored: Option<&Stored>| -> Result<(Object, Changed), Refusal> {
             let mut object = visible(call, stored)?.clone();
             if object.key.is_some() && dated {
                 return Err(no_dates());
             }
-            if object.key.is_some() && kept_there {
-                // shortcut: an attribute the backend keeps is changed
-                // there first, through the journal, which is the next
-                // piece of this work: until then it is not changed.
-                let why = "the backend keeps this attribute, and this server does not change it \
-                           there yet";
-                return Err(refusal(ResultReason::FeatureNotSupported, why));
-            }
             let (kept, now) = (attributes::read_all(&object)?, attributes::now());
             let state = attributes::state_at(object.state.known(), &kept, call.version, now);
-            attributes::apply(&mut object.attributes, &asked, &At { state, now })?;
-            Ok(object)
+            let left = attributes::apply(&mut object.attributes, &asked, &At { state, now })?;
+            Ok((object, left))
         };
-        self.alter(call, &id, |stored| changed(stored).map(Some))?;
+        // The backend hears of it first, through the journal, and may
+        // refuse (decision 0023).
+        let there = match tag {
+            Some(tag) if kept_there => match self.keyed(call, &id) {
+                Ok(keyed) => keyed.then_some(tag),
+                // The catalogue failed: nothing is done to the object.
+                Err(refused) => return self.answer(call, &id, Err(refused)),
+            },
+            _ => None,
+        };
+        match there {
+            Some(tag) => self.journal_attribute(&journal::Asked::of(call), &id, tag, changed)?,
+            None => self.alter(call, &id, |stored| {
+                let (object, _) = changed(stored)?;
+                // An object has its key from the start, or never.
+                let gone = || catalogue_refusal("the object changed meanwhile: ask again");
+                (!(kept_there && object.key.is_some()))
+                    .then_some(Some(object))
+                    .ok_or_else(gone)
+            })?,
+        }
         *call.placeholder = Some(id.0);
         Ok(payload)
     }

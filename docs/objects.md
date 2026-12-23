@@ -219,9 +219,12 @@ it once the object exists.
   Usage Mask* (*Illegal Object Type* if the object has no mask), *Usage
   Limit Exceeded* and *Permission Denied*. A check that fails has no
   payload. It does not look at the state.
-- **An attribute the backend keeps** (`keeps` of its capabilities) is
-  not changed yet: *Feature Not Supported*. With the software plugin
-  there is none.
+- **An attribute the backend keeps** (`keeps` of its capabilities), of
+  an object with a key in it, is changed in the backend first, through
+  the journal, and the backend may refuse
+  ([decision 0023](decisions/0023-an-attribute-the-backend-keeps.md),
+  [`journal.md`](journal.md)). One with several values is not: *Feature
+  Not Supported*. With the software plugin there is none.
 
 ### A name
 
@@ -382,7 +385,7 @@ the request names, the most recently created first
 
 ## What it does not do yet
 
-- No change of an attribute the backend keeps.
+- No change of an attribute the backend keeps that has several values.
 - *Delete Attribute* of a link of KMIP 3.0 by a reference to its kind:
   it is deleted by its value.
 - No lease: *Obtain Lease* is not there, and *Lease Time* is only read.

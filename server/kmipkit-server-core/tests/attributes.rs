@@ -555,3 +555,195 @@ fn of_two_requests_that_take_a_name_at_once_one_is_refused() {
     assert_eq!(lab.objects().len(), 6 * 3);
     lab.settled();
 }
+
+// --- An attribute the backend keeps (decision 0023) ---------------------------
+
+/// What the backend of [`Lab::keeping`] has as the description of a key.
+fn there(lab: &Lab, id: &str) -> Option<String> {
+    let descriptions = lab.descriptions.as_ref().unwrap().lock().unwrap();
+    descriptions.get(id).cloned()
+}
+
+/// What the catalogue has, read as it is kept: no operation between.
+fn here(lab: &Lab, id: &str) -> Option<String> {
+    let sql = format!(
+        "SELECT text_key FROM attributes WHERE name = 'Description' AND object_id = '{id}'"
+    );
+    let rows = lab.catalogue.client().query(&sql, &[]).unwrap();
+    rows.first().map(|row| row.get(0))
+}
+
+fn described(text: &str) -> Attribute {
+    Attribute::Description(text.to_owned())
+}
+
+fn open(phases: &[String]) -> usize {
+    phases.iter().filter(|phase| *phase == "open").count()
+}
+
+/// The writes of a change that goes to the backend, as those of a change
+/// of state (`tests/states.rs`): the intention and its commit, and then
+/// the object, the line, the end of the row and their commit.
+const INTENTION: std::ops::RangeInclusive<u64> = 1..=4;
+const RESULT: std::ops::RangeInclusive<u64> = 5..=8;
+
+#[test]
+fn an_attribute_the_backend_keeps_is_changed_there_first() {
+    let lab = Lab::keeping();
+    let id = lab.create().unwrap();
+    lab.change(&id, Change::Add(described("one"))).unwrap();
+    assert_eq!(
+        (there(&lab, &id), here(&lab, &id)),
+        (Some("one".into()), Some("one".into()))
+    );
+    assert_eq!(lab.rows().last().unwrap().1, "done");
+    lab.change(&id, Change::Modify(None, described("two")))
+        .unwrap();
+    lab.change(&id, Change::Set(described("three"))).unwrap();
+    assert_eq!(
+        (there(&lab, &id), here(&lab, &id)),
+        (Some("three".into()), Some("three".into()))
+    );
+
+    // The rules are those of any change, and are looked at before the
+    // backend is called.
+    let again = lab.change(&id, Change::Add(described("four")));
+    assert_eq!(again, Err(ResultReason::AttributeSingleValued));
+    // What the backend refuses is not changed: not the value, not the
+    // date of the last change.
+    let changed = values(&lab, Version::V2_1, &id, Tag::LastChangeDate);
+    let refused = lab.change(&id, Change::Set(described("no")));
+    assert_eq!(refused, Err(ResultReason::PermissionDenied));
+    assert_eq!(
+        (there(&lab, &id), here(&lab, &id)),
+        (Some("three".into()), Some("three".into()))
+    );
+    assert_eq!(
+        values(&lab, Version::V2_1, &id, Tag::LastChangeDate),
+        changed
+    );
+    assert_eq!(lab.rows().last().unwrap().1, "failed");
+    let lines = lab.audit();
+    let asked = lines
+        .iter()
+        .rfind(|line| line.1 == "Set Attribute")
+        .unwrap();
+    assert_eq!(asked.3, "failed: PermissionDenied");
+
+    let reference = AttributeReference::Standard(Tag::Description.into());
+    lab.change(&id, Change::Delete(None, Some(reference)))
+        .unwrap();
+    assert_eq!((there(&lab, &id), here(&lab, &id)), (None, None));
+
+    // An attribute it does not keep, and an object it has no key of, are
+    // of the catalogue alone: no row.
+    let rows = lab.rows().len();
+    lab.change(&id, Change::Add(Attribute::Comment("mine".to_owned())))
+        .unwrap();
+    let whole = lab
+        .register(Version::V2_1, &certificate(), Vec::new())
+        .unwrap();
+    lab.change(&whole, Change::Add(described("a certificate")))
+        .unwrap();
+    assert_eq!(here(&lab, &whole), Some("a certificate".into()));
+    assert_eq!(there(&lab, &whole), None);
+    assert_eq!(lab.rows().len(), rows);
+    lab.settled();
+}
+
+#[test]
+fn a_change_whose_intention_is_not_saved_does_not_reach_the_backend() {
+    let lab = Lab::keeping();
+    let id = lab.create().unwrap();
+    for write in INTENTION {
+        lab.store.fail_at(write);
+        let failed = lab.change(&id, Change::Add(described("one")));
+        assert_eq!(failed, Err(ResultReason::GeneralFailure), "write {write}");
+        lab.store.fail_at(0);
+        assert_eq!((there(&lab, &id), here(&lab, &id)), (None, None));
+        assert_eq!(open(&lab.phases()), 0);
+    }
+    lab.settled();
+}
+
+#[test]
+fn a_change_nobody_knows_whether_the_backend_made_is_read_from_the_backend() {
+    let lab = Lab::keeping();
+    let id = lab.create().unwrap();
+    // It did: the catalogue follows it.
+    lab.cuts.next("set_attributes", Cut::AnswerLost);
+    let failed = lab.change(&id, Change::Add(described("one")));
+    assert_eq!(failed, Err(ResultReason::GeneralFailure));
+    assert_eq!(
+        (there(&lab, &id), here(&lab, &id)),
+        (Some("one".into()), None)
+    );
+    assert_eq!(lab.phases().last().unwrap(), "open");
+    lab.pass();
+    assert_eq!(here(&lab, &id), Some("one".into()));
+    assert_eq!(lab.phases().last().unwrap(), "done");
+    let lines = lab.audit();
+    let of = |operation: &str| lines.iter().rfind(|line| line.1 == operation).unwrap();
+    assert_eq!(of("Add Attribute").3, "unknown: left to the journal");
+    assert_eq!(
+        of("journal: Attributes").3,
+        "success: finished by the journal"
+    );
+
+    // A deletion too.
+    lab.cuts.next("set_attributes", Cut::AnswerLost);
+    let reference = AttributeReference::Standard(Tag::Description.into());
+    let failed = lab.change(&id, Change::Delete(None, Some(reference)));
+    assert_eq!(failed, Err(ResultReason::GeneralFailure));
+    lab.pass();
+    assert_eq!((there(&lab, &id), here(&lab, &id)), (None, None));
+
+    // It did not. It may still arrive: the task looks again, for as long
+    // as the settings say, and then nothing is the answer.
+    lab.cuts.next("set_attributes", Cut::RequestLost);
+    let failed = lab.change(&id, Change::Add(described("two")));
+    assert_eq!(failed, Err(ResultReason::GeneralFailure));
+    lab.pass();
+    let (_, phase, note) = lab.rows().pop().unwrap();
+    assert_eq!(
+        (phase.as_str(), note.as_str()),
+        ("open", "the backend has not changed the attribute yet")
+    );
+    lab.later(1000);
+    lab.core.pass();
+    let (_, phase, note) = lab.rows().pop().unwrap();
+    assert_eq!(
+        (phase.as_str(), note.as_str()),
+        ("failed", "the backend did not change the attribute")
+    );
+    assert_eq!((there(&lab, &id), here(&lab, &id)), (None, None));
+    // The client asks again, and it is done.
+    lab.change(&id, Change::Add(described("two"))).unwrap();
+    lab.settled();
+}
+
+#[test]
+fn a_change_the_catalogue_does_not_save_is_finished_by_the_task() {
+    let lab = Lab::keeping();
+    for write in RESULT {
+        let id = lab.create().unwrap();
+        lab.store.fail_at(write);
+        let failed = lab.change(&id, Change::Add(described("one")));
+        assert_eq!(failed, Err(ResultReason::GeneralFailure), "write {write}");
+        lab.store.fail_at(0);
+        assert_eq!(
+            (there(&lab, &id), here(&lab, &id)),
+            (Some("one".into()), None)
+        );
+        lab.pass();
+        assert_eq!(here(&lab, &id), Some("one".into()), "write {write}");
+        assert_eq!(lab.phases().last().unwrap(), "done");
+    }
+    // Saved, and the answer of the commit lost: the request finds out.
+    let id = lab.create().unwrap();
+    lab.store.lose_the_answer_at(*RESULT.end());
+    lab.change(&id, Change::Add(described("one"))).unwrap();
+    assert_eq!(here(&lab, &id), Some("one".into()));
+    assert_eq!(open(&lab.phases()), 0);
+    lab.settled();
+}

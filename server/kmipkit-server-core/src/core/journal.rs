@@ -41,6 +41,7 @@ use crate::store::{
     StoreError, Stored, Transaction,
 };
 
+mod attributes_kept;
 mod state;
 
 /// How many rows the task takes in one pass. The rest are taken in the
@@ -503,8 +504,7 @@ impl Core {
                 JournalKind::Create | JournalKind::Import => self.settle_creation(&entry),
                 JournalKind::Destroy => self.settle_destruction(&entry),
                 JournalKind::State => self.settle_state(&entry),
-                // No operation opens one yet.
-                _ => self.later(&entry, "this server cannot settle this kind of operation"),
+                JournalKind::Attributes => self.settle_attributes(&entry),
             }
         }
     }

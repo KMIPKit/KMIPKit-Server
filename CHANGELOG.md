@@ -173,9 +173,16 @@ released yet.
   applies when it starts; where a catalogue already had two objects with
   one name, the older holds it. A client needs each operation among its
   `operations` (decision 0022, and "A change of an attribute" in
-  [`docs/objects.md`](docs/objects.md)). An attribute the backend keeps
-  is not changed yet. The cases BL-M-3, 5, 6, 8, 10 and 12, SKFF-M-9 to
+  [`docs/objects.md`](docs/objects.md)). The cases BL-M-3, 5, 6, 8, 10 and 12, SKFF-M-9 to
   12 and SKLC-M-3 of the three versions and BL-M-14 of KMIP 3.0 pass, in
   continuous integration, but SKFF-M-9 of KMIP 3.0: its answer of *Get
   Attribute List* is in another order than that of the three cases after
   it, and the player compares in order.
+- A change of an attribute the backend keeps itself (`keeps` of its
+  capabilities) goes to the backend first, with `set_attributes`,
+  through the journal: the backend may refuse, and what is cut half way
+  is settled by what the backend says of the key (decision 0023, and "A
+  change of an attribute the backend keeps" in
+  [`docs/journal.md`](docs/journal.md)). An attribute with several
+  values is not changed in such a backend. Nothing changes with the
+  software plugin, which keeps none.
