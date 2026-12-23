@@ -1,0 +1,24 @@
+[package]
+name = "kmipkit-plugin-software-process"
+description = "The software plugin of KMIPKit-Server in a process of its own."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+# A package apart, so that the server, which has the software plugin compiled
+# in, does not build this end of gRPC.
+[[bin]]
+name = "kmipkit-plugin-software"
+path = "src/main.rs"
+# Its page would have the name of the page of the library.
+doc = false
+
+[dependencies]
+kmipkit-plugin-process = { path = "../../contract/kmipkit-plugin-process" }
+kmipkit-plugin-software = { path = "../kmipkit-plugin-software" }
+
+[lints]
+workspace = true

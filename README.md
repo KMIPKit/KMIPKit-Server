@@ -71,9 +71,9 @@ Each folder has one licence, and each package states it in its `Cargo.toml`.
 | Folder | What is in it | Licence |
 |---|---|---|
 | `server/` | The core: the server as a library, its catalogue on PostgreSQL, its side of a plugin in another process, the executable | AGPL-3.0-only |
-| `plugins/` | The plugins of this project: software now; PKCS#11, a bridge to another KMIP server and ESKM later | AGPL-3.0-only |
-| `contract/` | What the author of a plugin builds on: the contract (a Rust trait and its types), the checker a plugin must pass, a fake backend for tests, the contract as gRPC messages; later the plugin's side of the gRPC adapter and an example plugin | Apache-2.0 |
-| Everything else | The image and the lab (`deploy/`), the cases expected to fail (`conformance/`), the rules of the repository (`xtask/`), the documentation, the workflows | AGPL-3.0-only |
+| `plugins/` | The plugins of this project: software now, compiled in or in a process of its own; PKCS#11, a bridge to another KMIP server and ESKM later | AGPL-3.0-only |
+| `contract/` | What the author of a plugin builds on: the contract (a Rust trait and its types), the checker a plugin must pass, a fake backend for tests, the contract as gRPC messages, the library that puts a plugin in a process of its own, an example plugin with its systemd unit | Apache-2.0 |
+| Everything else | The image, the lab and the systemd unit of the server (`deploy/`), the cases expected to fail (`conformance/`), the rules of the repository (`xtask/`), the documentation, the workflows | AGPL-3.0-only |
 
 The texts are [`LICENSE`](LICENSE) (the GNU Affero General Public License,
 version 3) and [`contract/LICENSE`](contract/LICENSE) (the Apache License,
@@ -119,7 +119,9 @@ every setting of its configuration file in
 [`docs/configuration.md`](docs/configuration.md).
 
 The contract a plugin is written against is the package `kmipkit-plugin`.
-[`docs/contract.md`](docs/contract.md) describes it for a vendor, and its
+[`docs/plugin-author.md`](docs/plugin-author.md) goes from an empty folder to
+a plugin that passes the checker.
+[`docs/contract.md`](docs/contract.md) describes the contract for a vendor, and its
 code has the exact text: `cargo doc --no-deps -p kmipkit-plugin --open`.
 It is at version 0.2, and a change to it takes a written decision
 ([0009](docs/decisions/0009-contract-0-1-is-closed.md) and

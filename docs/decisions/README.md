@@ -36,6 +36,7 @@ record supersedes the old one and both stay.
 | [0028](0028-a-key-that-is-not-active.md) | A key that is not Active | Accepted |
 | [0029](0029-the-messages-of-grpc.md) | The messages of gRPC | Accepted; the end of point 8 replaced by 0030 |
 | [0030](0030-a-plugin-in-another-process.md) | A plugin in another process: the core's side | Accepted |
+| [0031](0031-a-plugin-in-another-process-its-own-side.md) | A plugin in another process: its own side | Accepted |
 | [0032](0032-contract-0-2.md) | Contract 0.2: key pairs, signatures and MACs | Accepted |
 | [0033](0033-key-pairs-and-signatures.md) | Key pairs and signatures | Accepted |
 | [0034](0034-macs.md) | MACs | Accepted |

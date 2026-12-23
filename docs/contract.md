@@ -324,6 +324,9 @@ length. The plugin chooses the kind, with the call in mind.
   wrong PIN tried again locks a token.
 - A backend that cannot be reached now answers `Unavailable`.
 - An `open` that fails leaves nothing open.
+- `open` receives no deadline. The server waits `plugin.timeout_seconds` for
+  a plugin in a process of its own: one that waits for a network gives itself
+  a shorter limit, and answers `Unavailable`.
 - `open` returns the backend wrapped in `checked`.
 
 `Capabilities::loaded` lists the libraries of others that the plugin
@@ -426,11 +429,12 @@ own. The contract is the same either way.
 ## The contract as messages
 
 A plugin in a process of its own speaks with the server over a local
-socket, with gRPC. **The server's side is written**, and `plugin.process` in
-the configuration chooses it
-([`configuration.md`](configuration.md#a-plugin-in-another-process)). The
-library that makes a process of a plugin is not written yet. The messages
-are in the package `kmipkit-plugin-grpc`:
+socket, with gRPC. `plugin.process` in the configuration chooses it
+([`configuration.md`](configuration.md#a-plugin-in-another-process)).
+**In Rust, `kmipkit-plugin-process` makes a process of a plugin**, and does
+all that is below: [`plugin-author.md`](plugin-author.md) is the guide. The
+rest of this section is for a plugin in another language. The messages are
+in the package `kmipkit-plugin-grpc`:
 [`plugin.proto`](../contract/kmipkit-plugin-grpc/proto/plugin.proto).
 
 They say this contract and nothing more. Each call has a request and an
@@ -469,9 +473,16 @@ What the server expects of the process, whatever language it is written in:
 - What the plugin writes in an error goes to the log of the server, 500
   characters at most.
 
+What it should do for its own sake: ask the kernel who connects and serve
+the user of the server alone, serve one connection at a time, measure a
+request before it reads it, and end the calls under way when it is told to
+stop.
+
 A plugin in Rust writes the two traits, as always, and never sees a
-message. Decisions [0029](decisions/0029-the-messages-of-grpc.md) and
-[0030](decisions/0030-a-plugin-in-another-process.md) have the reasons.
+message. Decisions [0029](decisions/0029-the-messages-of-grpc.md),
+[0030](decisions/0030-a-plugin-in-another-process.md) and
+[0031](decisions/0031-a-plugin-in-another-process-its-own-side.md) have the
+reasons.
 
 ## The checker
 
@@ -488,7 +499,9 @@ let report = check(&YourPlugin, &Config::new(settings));
 assert!(report.passed(), "{report}");
 ```
 
-Run it in a test, against a backend for tests. It creates a few dozen
+Run it in a test, against a backend for tests, and through its process with
+`kmipkit-server check-plugin`
+([`plugin-author.md`](plugin-author.md#6-the-checker)). It creates a few dozen
 keys, uses them and destroys them. It never touches a key it did not
 create.
 
@@ -519,7 +532,8 @@ must not leave is really kept in, whether a MAC is compared in constant time,
 or how a backend behaves when it is down or when the connection is cut.
 
 `kmipkit-plugin-fake` is a backend in memory that passes the thirteen
-checks. It is also the example of every call.
+checks. It is also the example of every call. `kmipkit-plugin-example` is the
+one of a whole plugin, in a process of its own.
 
 ## What 0.2 leaves open
 
