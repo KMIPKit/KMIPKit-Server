@@ -526,6 +526,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmipkit-plugin-process"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kmipkit-plugin",
+ "kmipkit-plugin-fake",
+ "kmipkit-plugin-grpc",
+ "log",
+ "prost",
+ "protox",
+ "rustix",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "kmipkit-plugin-software"
 version = "0.1.0"
 dependencies = [
@@ -1387,6 +1405,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "windows-link 0.101.0",
 ]

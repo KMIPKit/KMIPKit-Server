@@ -4,6 +4,7 @@ members = [
     "contract/kmipkit-plugin-check",
     "contract/kmipkit-plugin-fake",
     "contract/kmipkit-plugin-grpc",
+    "contract/kmipkit-plugin-process",
     "server/kmipkit-server-core",
     "server/kmipkit-server-grpc",
     "server/kmipkit-server-postgres",

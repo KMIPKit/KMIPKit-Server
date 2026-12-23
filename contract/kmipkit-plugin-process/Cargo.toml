@@ -1,0 +1,36 @@
+[package]
+name = "kmipkit-plugin-process"
+description = "Makes a process of a plugin of KMIPKit-Server: it listens at a Unix socket and serves the contract."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+publish = false
+
+# docs/decisions/0031-a-plugin-in-another-process-its-own-side.md. `hyper`
+# speaks HTTP/2 over a stream this package accepts, which is of a Unix socket
+# and nothing else.
+[dependencies]
+kmipkit-plugin = { path = "../kmipkit-plugin" }
+kmipkit-plugin-grpc = { path = "../kmipkit-plugin-grpc" }
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["http2", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+log = "0.4"
+# 0.14 and no other: it counts the entries of a request with
+# `prost::encoding`, as kmipkit-plugin-grpc does (decision 0029).
+prost = "0.14.6"
+rustix = { version = "1.1", features = ["fs", "process"] }
+tokio = { version = "1.55", features = ["net", "rt-multi-thread", "signal", "sync", "time"] }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+kmipkit-plugin-fake = { path = "../kmipkit-plugin-fake" }
+# The other end, in the tests: the server's own is under another licence.
+hyper = { version = "1.13", features = ["client", "http2"] }
+# Reads the .proto, to see that every call and every list is served.
+protox = { version = "0.10", default-features = false }
+
+[lints]
+workspace = true
