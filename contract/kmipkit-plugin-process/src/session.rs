@@ -28,7 +28,7 @@ use crate::frame::{self, Answer, Status};
 use crate::line;
 
 /// The most calls at once, whatever the backend takes: each has a thread.
-pub(crate) const MOST_CALLS: usize = 512;
+pub(crate) const MOST_CALLS: u32 = 512;
 
 /// What a call does, as the server sees it (decision 0030).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -245,12 +245,15 @@ impl Session {
             }
             // Again, if the plugin did it: it changes nothing.
             let backend = checked(plugin.open(&config)?);
-            let capabilities = backend.capabilities();
-            let most = usize::try_from(capabilities.max_concurrent).unwrap_or(MOST_CALLS);
+            let mut capabilities = backend.capabilities();
+            // The server keeps to this number. More would wait outside, and
+            // a change that waits there until its deadline has no answer.
+            capabilities.max_concurrent = capabilities.max_concurrent.min(MOST_CALLS);
+            let most = capabilities.max_concurrent as usize;
             *open = Some(Open {
                 backend,
                 capabilities,
-                places: Arc::new(Semaphore::new(most.min(MOST_CALLS))),
+                places: Arc::new(Semaphore::new(most)),
             });
             Ok(())
         });
@@ -281,9 +284,11 @@ impl Session {
         let asked = self.inside(open, deadline, Kind::Reads, move |open| {
             open.backend.health(deadline)
         });
-        let health = asked
-            .await
-            .unwrap_or_else(|error| Health::Down(error.detail));
+        let health = asked.await.unwrap_or_else(|error| match error.kind {
+            // Nobody asked the backend: the server would stop using it.
+            ErrorKind::NoSpace => Health::Degraded(error.detail),
+            _ => Health::Down(error.detail),
+        });
         sent(proto::HealthReply::new(health))
     }
 
@@ -367,7 +372,8 @@ impl Session {
         work: impl FnOnce(&Open) -> T + Send + 'static,
     ) -> Result<T, BackendError> {
         let late = || unavailable("the deadline had passed: the plugin did nothing");
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return Err(late());
         }
         let places = match &*open {
@@ -375,10 +381,13 @@ impl Session {
             None => return Err(unavailable("the backend is not open")),
         };
         // More than the server sends at once can be here: it forgets a call
-        // that changes nothing at its deadline, and the backend may not.
-        let place = tokio::time::timeout_at(deadline.into(), places.acquire_owned()).await;
+        // that changes nothing at its deadline, and the backend may not. It
+        // is told while it still listens, with a tenth of the time left, as
+        // its own gate does: a change with no answer costs the connection.
+        let place = tokio::time::timeout(left - left / 10, places.acquire_owned()).await;
         let Ok(Ok(place)) = place else {
-            return Err(unavailable("no place among the calls in the backend"));
+            let why = "no place in time among the calls in the backend";
+            return Err(BackendError::new(ErrorKind::NoSpace, why));
         };
         let changing = match kind {
             Kind::Changes => Some(Arc::clone(&self.changes).read_owned().await),

@@ -3,7 +3,8 @@
 //!
 //! The library has no gRPC library. A call here is one message each way, and
 //! doing it by hand gives two things: a request is measured before it is kept
-//! and counted before it is read, and the buffers with keys are ours to erase.
+//! and counted before it is read, and the buffers it is put together in are
+//! ours to erase.
 
 use std::convert::Infallible;
 use std::future::{Ready, ready};
@@ -116,7 +117,8 @@ fn few_entries(message: &[u8]) -> Result<(), Status> {
     walk(message, false, &mut MOST_ENTRIES.clone()).ok_or(MALFORMED)
 }
 
-/// An answer in its frame, erased when it has been sent. Or why it cannot be:
+/// An answer in its frame, erased when it has been sent, but for what `h2`
+/// copied of it. Or why it cannot be:
 /// the server would refuse one that is larger than `largest`, or that has too
 /// many entries.
 pub(crate) fn encode<R: Reply>(

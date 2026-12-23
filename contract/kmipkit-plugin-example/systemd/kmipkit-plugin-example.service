@@ -42,7 +42,9 @@ MemorySwapMax=0
 MemoryZSwapMax=0
 
 # No network: the socket is a file. A plugin whose backend is in the network
-# takes these three out, and writes in IPAddressAllow= where it is.
+# takes out PrivateNetwork=, writes AF_INET and AF_INET6 after AF_UNIX, and adds
+# IPAddressAllow= with where it is. IPAddressDeny=any stays: without it every
+# address is allowed, whatever IPAddressAllow= says.
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any

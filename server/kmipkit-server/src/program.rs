@@ -107,8 +107,6 @@ impl Drop for Started {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        // Empty, unless the plugin was killed.
-        std::fs::remove_file(self.folder.join("plugin.sock")).ok();
-        std::fs::remove_dir(&self.folder).ok();
+        std::fs::remove_dir_all(&self.folder).ok();
     }
 }

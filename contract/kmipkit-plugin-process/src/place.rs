@@ -1,8 +1,10 @@
 //! Where the plugin listens, and who may connect.
 
-use std::fs::{DirBuilder, File, Metadata, Permissions, TryLockError, symlink_metadata};
+use std::fs::{
+    DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError, symlink_metadata,
+};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 
@@ -72,6 +74,9 @@ impl Place {
         // `new` has seen that there is one.
         let folder = self.socket.parent().unwrap_or(Path::new("/"));
         let wrong = |error: std::io::Error| format!("{}: {error}", folder.display());
+        // Before anything is made: where others can write, what is changed
+        // may not be what was made.
+        self.check_above(folder, me)?;
         match DirBuilder::new().mode(0o750).create(folder) {
             // The umask may have taken the group away. It is new and empty.
             Ok(()) => std::fs::set_permissions(folder, Permissions::from_mode(0o750)),
@@ -79,12 +84,19 @@ impl Place {
             Err(error) => Err(error),
         }
         .map_err(wrong)?;
-        self.check(folder, me)?;
+        check_own(folder, me)?;
 
         // One process in a folder. The kernel lets go of it when the process
-        // ends, however it ends.
-        let held = File::open(folder).map_err(wrong)?;
-        held.try_lock().map_err(|error| match error {
+        // ends, however it ends. Not the folder itself: whoever can open a
+        // file can lock it, and the group of the socket can open the folder.
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(folder.join(".lock"))
+            .map_err(wrong)?;
+        lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => format!(
                 "{}: another plugin runs there. Each has a folder of its own",
                 folder.display()
@@ -99,35 +111,19 @@ impl Place {
         let bound = UnixListener::bind(&self.socket);
         umask(before);
         let listener = bound.map_err(|error| format!("{}: {error}", self.socket.display()))?;
-        Ok(Listening {
-            listener,
-            folder: held,
-        })
+        Ok(Listening { listener, lock })
     }
 
     /// Whether only root, this user and that of the server can change what is
-    /// at the path. The folder is of this user, who alone writes in it, and
-    /// others do not enter. What is above it is of one of the three, and
-    /// nobody else writes there, but for a folder as `/tmp`, where nobody can
-    /// take away what is another's. No part is a symbolic link.
-    fn check(&self, own: &Path, me: u32) -> Result<(), String> {
-        for folder in own.ancestors() {
+    /// above the folder. Each is of one of the three, and nobody else writes
+    /// there, but for a folder as `/tmp`, where nobody can take away what is
+    /// another's. None is a symbolic link.
+    fn check_above(&self, own: &Path, me: u32) -> Result<(), String> {
+        for folder in own.ancestors().skip(1) {
             let what = look(folder)?;
             let wrong = |why: &str| Err(format!("{}: {why}", folder.display()));
             if !what.is_dir() {
                 return wrong("it is not a folder");
-            }
-            if folder == own {
-                if what.uid() != me {
-                    return wrong("it must belong to the user of the plugin");
-                }
-                if what.mode() & 0o027 != 0 {
-                    return wrong(
-                        "it must be private: only its owner writes in it, and others do not \
-                         enter (chmod 750, or 700)",
-                    );
-                }
-                continue;
             }
             if ![0, me, self.server].contains(&what.uid()) {
                 return wrong("it belongs to a user who is not root, the plugin's or the server's");
@@ -165,8 +161,28 @@ impl Place {
 #[derive(Debug)]
 pub(crate) struct Listening {
     pub(crate) listener: UnixListener,
-    /// Locked, so that no other plugin takes the folder.
-    pub(crate) folder: File,
+    /// So that no other plugin takes the folder.
+    pub(crate) lock: File,
+}
+
+/// Whether the folder of the socket is of this user, who alone writes in it,
+/// and others do not enter.
+fn check_own(folder: &Path, me: u32) -> Result<(), String> {
+    let what = look(folder)?;
+    let wrong = |why: &str| Err(format!("{}: {why}", folder.display()));
+    if !what.is_dir() {
+        return wrong("it is not a folder");
+    }
+    if what.uid() != me {
+        return wrong("it must belong to the user of the plugin");
+    }
+    if what.mode() & 0o027 != 0 {
+        return wrong(
+            "it must be private: only its owner writes in it, and others do not enter (chmod \
+             750, or 700)",
+        );
+    }
+    Ok(())
 }
 
 /// What is there, and not what it leads to.

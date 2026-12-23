@@ -32,22 +32,25 @@ use kmipkit_plugin::{
     ObjectId, Plugin, PluginInfo, RequestId, Storage, Support,
 };
 use kmipkit_plugin_grpc::{ROOM, largest_message, proto};
-use kmipkit_plugin_process::{Place, TURN, serve};
 use prost::Message;
 use rustix::process::{Pid, Signal, geteuid, kill_process};
 use tokio::runtime::Runtime;
+
+use crate::session::MOST_CALLS;
+use crate::{Place, TURN, serve};
 
 const MILLISECOND: Duration = Duration::from_millis(1);
 const SECOND: Duration = Duration::from_secs(1);
 
 // --- The plugin --------------------------------------------------------------
 
-/// Says in a file what it is asked to do, and does what the identifier of a
-/// key says.
+/// Says in a file what it is asked to do. Its settings are how many calls it
+/// takes at once, and that file.
 struct Slow;
 
 struct OpenSlow {
     events: PathBuf,
+    most: u32,
     inside: AtomicU32,
 }
 
@@ -57,6 +60,10 @@ const SECRET: &str = "the-secret-of-a-request";
 const MOST: u32 = 2;
 /// How many bytes of data.
 const DATA: u32 = 1024;
+/// How many random bytes take four seconds.
+const SLOW: u32 = 99;
+/// And how many never come.
+const HANGS: u32 = 98;
 
 fn spec() -> KeySpec {
     KeySpec::new(KeyClass::Opaque, None, 8)
@@ -69,7 +76,9 @@ impl OpenSlow {
             .append(true)
             .create(true)
             .open(&self.events);
-        writeln!(events.unwrap(), "{what}").unwrap();
+        // In one write: `writeln!` makes two, and two calls may be at it.
+        let line = format!("{what}\n");
+        events.unwrap().write_all(line.as_bytes()).unwrap();
     }
 }
 
@@ -78,8 +87,10 @@ impl Plugin for Slow {
         PluginInfo::new("slow", "tests", "1")
     }
     fn open(&self, config: &Config) -> Result<Box<dyn Backend>, BackendError> {
+        let (most, events) = config.settings.split_once(' ').unwrap();
         let backend = OpenSlow {
-            events: config.settings.as_str().into(),
+            events: events.into(),
+            most: most.parse().unwrap(),
             inside: AtomicU32::new(0),
         };
         backend.say("open");
@@ -98,7 +109,7 @@ impl Backend for OpenSlow {
         let mut capabilities = Capabilities::new(
             Storage::Resident,
             ProtectionStorageMask::SOFTWARE,
-            MOST,
+            self.most,
             DATA,
         );
         let calls = [Call::CreateKey, Call::Random, Call::ListKeys];
@@ -128,14 +139,20 @@ impl Backend for OpenSlow {
     }
     fn create_key(&self, _: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
         self.say("creating");
-        sleep(700 * MILLISECOND);
+        // One that is slow takes longer than there is to finish and to close.
+        let slow = req.id.0 == "slow";
+        sleep(if slow { 5 * SECOND } else { 700 * MILLISECOND });
         self.say(&format!("created {}", req.id.0));
         Ok(Created::new(KeyRef(vec![1]), KeyFacts::new(spec(), true)))
     }
     fn random(&self, _: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
         let inside = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
         self.say(&format!("{inside} inside"));
-        sleep(60 * MILLISECOND);
+        sleep(match bytes {
+            SLOW => 4 * SECOND,
+            HANGS => 60 * SECOND,
+            _ => 60 * MILLISECOND,
+        });
         self.inside.fetch_sub(1, Ordering::SeqCst);
         Ok(vec![7; bytes as usize].into())
     }
@@ -216,7 +233,12 @@ impl Lab {
         let log = std::fs::File::create(self.0.join("log")).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--ignored", "--exact", "--nocapture", "plugin_process"])
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "process::plugin_process",
+            ])
             .env(SOCKET, self.socket())
             .env(SERVER, server.to_string())
             .stdout(Stdio::null())
@@ -246,7 +268,15 @@ impl Lab {
 
     /// What it says when it does not start.
     fn does_not_start(&self, why: &str) {
-        let ended = self.command(me()).status().unwrap();
+        let mut process = Process(self.command(me()).spawn().unwrap());
+        let start = Instant::now();
+        let ended = loop {
+            if let Some(ended) = process.0.try_wait().unwrap() {
+                break ended;
+            }
+            assert!(start.elapsed() < 10 * SECOND, "it started: {why}");
+            sleep(5 * MILLISECOND);
+        };
         assert_eq!(ended.code(), Some(1));
         assert!(self.log().contains(why), "{why}: {}", self.log());
     }
@@ -328,11 +358,16 @@ impl Server {
 
     /// One that has greeted and has the backend open.
     fn open(lab: &Lab) -> Server {
+        Server::open_for(lab, MOST)
+    }
+
+    /// And the plugin says it takes so many calls at once.
+    fn open_for(lab: &Lab, most: u32) -> Server {
         let server = Server::connect(&lab.socket());
         server.greet();
         // It comes also when nothing is open.
         server.ask::<_, proto::CloseReply>("Close", proto::CloseRequest {});
-        let config = Config::new(lab.0.join("events").to_str().unwrap());
+        let config = Config::new(format!("{most} {}", lab.0.join("events").display()));
         let open: proto::OpenReply = server.ask("Open", proto::OpenRequest::new(&config).unwrap());
         open.read().unwrap().unwrap();
         server
@@ -394,7 +429,11 @@ fn create(name: &str, time: Duration) -> proto::CreateKeyRequest {
 }
 
 fn random(time: Duration) -> Vec<u8> {
-    let request = proto::RandomRequest::new(&within(time), 16).unwrap();
+    random_bytes(16, time)
+}
+
+fn random_bytes(bytes: u32, time: Duration) -> Vec<u8> {
+    let request = proto::RandomRequest::new(&within(time), bytes).unwrap();
     frame(&request.encode_to_vec())
 }
 
@@ -603,6 +642,44 @@ fn there_are_never_more_calls_in_the_plugin_than_it_takes() {
     );
 }
 
+/// The server gives up at the deadline, and loses the connection if the call
+/// was a change: it is told before.
+#[test]
+fn a_call_with_no_place_is_told_so_while_the_server_still_waits() {
+    let lab = Lab::new();
+    let _process = lab.start();
+    let server = Server::open(&lab);
+    for _ in 0..MOST {
+        let slow = whole(random_bytes(SLOW, 30 * SECOND));
+        server.runtime.spawn(server.send("Random", slow));
+    }
+    lab.until(&format!("{MOST} inside"));
+
+    let time = 2 * SECOND;
+    let start = Instant::now();
+    let body = whole(frame(&create("late", time).encode_to_vec()));
+    let made = server.runtime.spawn(server.send("CreateKey", body));
+    let request = proto::HealthRequest::new(Instant::now() + time);
+    let health: proto::HealthReply = server.ask("Health", request);
+    // Degraded, and not down: the server would use it no more.
+    let health = health.read().unwrap();
+    assert!(matches!(health, Health::Degraded(_)), "{health:?}");
+    let made = server.runtime.block_on(made).unwrap().unwrap().unwrap();
+    assert!(start.elapsed() < time, "{:?}", start.elapsed());
+    let made = proto::CreateKeyReply::decode(&made[..]).unwrap().read();
+    assert_eq!(made.unwrap().unwrap_err().kind, ErrorKind::NoSpace);
+    assert!(!lab.events().contains(&"creating".to_owned()));
+}
+
+#[test]
+fn a_plugin_is_said_to_take_no_more_calls_than_are_served() {
+    let lab = Lab::new();
+    let _process = lab.start();
+    let server = Server::open_for(&lab, MOST_CALLS + 1);
+    let said: proto::CapabilitiesReply = server.ask("Capabilities", proto::CapabilitiesRequest {});
+    assert_eq!(said.read().unwrap().max_concurrent, MOST_CALLS);
+}
+
 #[test]
 fn a_page_that_does_not_fit_is_made_shorter() {
     let lab = Lab::new();
@@ -663,6 +740,34 @@ fn told_to_stop_in_a_creation_it_ends_it_answers_and_closes() {
     assert!(!lab.socket().exists());
 }
 
+/// The times to finish and to close are shorter in these tests, and both have
+/// passed when the creation ends.
+#[test]
+fn a_creation_is_waited_for_however_long_it_takes() {
+    let lab = Lab::new();
+    let mut process = lab.start();
+    let server = Server::open(&lab);
+    let body = whole(frame(&create("slow", 30 * SECOND).encode_to_vec()));
+    server.runtime.spawn(server.send("CreateKey", body));
+    lab.until("creating");
+    process.tell_to_stop();
+    assert_eq!(process.0.wait().unwrap().code(), Some(0), "{}", lab.log());
+    assert_eq!(lab.events(), ["open", "creating", "created slow", "closed"]);
+}
+
+#[test]
+fn a_call_that_changes_nothing_and_hangs_is_left_and_it_is_an_error() {
+    let lab = Lab::new();
+    let mut process = lab.start();
+    let server = Server::open(&lab);
+    let hangs = whole(random_bytes(HANGS, 60 * SECOND));
+    server.runtime.spawn(server.send("Random", hangs));
+    lab.until("1 inside");
+    process.tell_to_stop();
+    assert_eq!(process.0.wait().unwrap().code(), Some(1), "{}", lab.log());
+    assert_eq!(lab.events(), ["open", "1 inside"]);
+}
+
 // --- The place ------------------------------------------------------------------------
 
 #[test]
@@ -675,9 +780,13 @@ fn the_folder_and_the_socket_are_private_and_what_a_dead_plugin_left_is_taken_aw
     assert_eq!(mode(&lab.socket()), 0o660);
     // Two in one folder.
     lab.does_not_start("another plugin runs there");
+    // What is locked, nobody else can open. The folder, its group can.
+    assert_eq!(mode(&folder.join(".lock")), 0o600);
     // Killed: its socket stays, and is not in the way of the next.
     drop(process);
     assert!(lab.socket().exists());
+    let of_the_group = std::fs::File::open(&folder).unwrap();
+    of_the_group.lock().unwrap();
     let process = lab.start();
     drop(Server::open(&lab));
     assert_eq!(process.stop(), Some(0));
@@ -707,5 +816,10 @@ fn the_folder_and_the_socket_are_private_and_what_a_dead_plugin_left_is_taken_aw
     std::fs::rename(&folder, lab.0.join("other")).unwrap();
     symlink(lab.0.join("other"), &folder).unwrap();
     lab.does_not_start("a symbolic link");
+    // Nothing is made where others can write.
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::set_permissions(&lab.0, Permissions::from_mode(0o777)).unwrap();
+    lab.does_not_start("others than its owner can write");
+    assert!(!folder.exists());
     assert_eq!(lab.events(), ["open", "closed"]);
 }

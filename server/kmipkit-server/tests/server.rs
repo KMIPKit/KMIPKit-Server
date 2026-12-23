@@ -1651,3 +1651,62 @@ fn a_lab_starts_the_program_of_a_plugin_and_ends_it() {
     let configuration = configuration.replace("plugin:\n", "plugin:\n  program: software\n");
     folder.refused(&configuration, "plugin.program: is not a setting");
 }
+
+/// Each side has its own table of the calls, because they are under two
+/// licences: which change something, and which answer with data. A change that
+/// the plugin takes for a read would be cut half way when it is told to stop.
+#[test]
+fn both_sides_of_the_socket_say_the_same_of_each_call() {
+    let server = include_str!("../../kmipkit-server-grpc/src/remote.rs");
+    let plugin = include_str!("../../../contract/kmipkit-plugin-process/src/session.rs");
+    // rpc!("CreateKey", true, false)
+    let mut of_the_server: Vec<_> = server
+        .split("= rpc!(")
+        .skip(1)
+        .map(|rest| {
+            let (call, _) = rest.split_once(')').unwrap();
+            let call: Vec<_> = call.split(',').map(str::trim).collect();
+            let kind = match (call[1], call[2]) {
+                ("true", "false") => "Changes",
+                ("false", "true") => "Gives",
+                ("false", "false") => "Reads",
+                other => panic!("{other:?}"),
+            };
+            (call[0].trim_matches('"'), kind)
+        })
+        // These have no kind in the plugin: they are not about keys.
+        .filter(|(name, _)| !["Open", "Close", "Capabilities", "Health"].contains(name))
+        .collect();
+    // call!(Changes CreateKeyRequest CreateKeyReply, ...)
+    let mut of_the_plugin: Vec<_> = plugin
+        .split("call!(")
+        .skip(1)
+        .map(|rest| {
+            let mut words = rest.split_whitespace();
+            let (kind, request) = (words.next().unwrap(), words.next().unwrap());
+            (request.strip_suffix("Request").unwrap(), kind)
+        })
+        .collect();
+    of_the_server.sort();
+    of_the_plugin.sort();
+    assert!(of_the_server.len() > 10);
+    assert_eq!(of_the_server, of_the_plugin);
+}
+
+#[test]
+fn a_server_whose_log_is_on_a_full_disk_goes_on() {
+    let folder = Folder::new();
+    program(&folder, "fake");
+    folder.write(
+        "plugin.yaml",
+        "plugin:\n  name: fake\n  program: fake\n",
+        0o644,
+    );
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    let mut check = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+    let check = check
+        .arg("check-plugin")
+        .arg(folder.path.join("plugin.yaml"));
+    let output = check.stderr(full.unwrap()).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+}

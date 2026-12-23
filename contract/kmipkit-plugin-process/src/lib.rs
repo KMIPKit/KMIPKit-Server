@@ -40,11 +40,13 @@
 //!
 //! # Secrets
 //!
-//! Keys and clear data cross this process. The buffer of each request and of
-//! each answer is erased, and so are the `Secret`s of the contract. The
-//! buffers in which `hyper` and the kernel receive are not. So there are **no
-//! core dumps**, and swap is turned off where the process is started: the unit
-//! of systemd has it.
+//! Keys and clear data cross this process. The buffer in which a request is
+//! put together is erased, and so are the one an answer is written in and the
+//! `Secret`s of the contract. **The buffers of the HTTP/2 library and of the
+//! kernel are not**, on the way in nor on the way out: a small answer, as an
+//! exported key, is copied whole there. So there are **no core dumps**, and
+//! swap is turned off where the process is started: the unit of systemd has
+//! it.
 //!
 //! The log has names of calls, sizes, times and kinds of error. **The text of
 //! a panic is never written**, only where it was: a plugin that panics may
@@ -58,6 +60,7 @@
 
 use std::ffi::OsString;
 use std::future::{Future, poll_fn};
+use std::io::Write;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::process::ExitCode;
@@ -79,6 +82,8 @@ use crate::session::{MOST_CALLS, Session};
 
 mod frame;
 mod place;
+#[cfg(test)]
+mod process;
 mod session;
 
 pub use place::Place;
@@ -87,10 +92,11 @@ pub use place::Place;
 pub const TURN: Duration = Duration::from_secs(5);
 
 /// How long the calls under way have to end when the process is told to stop.
-pub const FINISHING: Duration = Duration::from_secs(30);
+// Shorter in the tests of this package, as `CLOSING`.
+pub const FINISHING: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 /// How long closing the backend may take after that.
-const CLOSING: Duration = Duration::from_secs(10);
+const CLOSING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 const USAGE: &str = "--socket <whole path> --server-user <number of the user of the server> \
                      [--log-level off|error|warn|info|debug|trace]";
@@ -105,7 +111,7 @@ pub fn run(plugin: impl Plugin) -> ExitCode {
     let (place, level) = match options(arguments) {
         Ok(options) => options,
         Err(why) => {
-            eprintln!("{why}\nusage: {} {USAGE}", program.display());
+            say(format_args!("{why}\nusage: {} {USAGE}", program.display()));
             return ExitCode::from(2);
         }
     };
@@ -116,7 +122,7 @@ pub fn run(plugin: impl Plugin) -> ExitCode {
     match serve(plugin, &place) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
-            eprintln!("ERROR {why}");
+            say(format_args!("ERROR {why}"));
             ExitCode::FAILURE
         }
     }
@@ -178,7 +184,7 @@ pub fn serve(plugin: impl Plugin, place: &Place) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         // One more, to open and to close.
-        .max_blocking_threads(MOST_CALLS + 1)
+        .max_blocking_threads(MOST_CALLS as usize + 1)
         .thread_name("plugin")
         .enable_all()
         .build()
@@ -213,7 +219,7 @@ async fn attend(plugin: Arc<dyn Plugin>, info: PluginInfo, place: &Place) -> Res
             tell.send_replace(true);
         });
     }
-    let Listening { listener, folder } = place.listen()?;
+    let Listening { listener, lock } = place.listen()?;
     let socket = |error| format!("{}: {error}", place.socket().display());
     listener.set_nonblocking(true).map_err(socket)?;
     let listener = UnixListener::from_std(listener).map_err(socket)?;
@@ -260,7 +266,7 @@ async fn attend(plugin: Arc<dyn Plugin>, info: PluginInfo, place: &Place) -> Res
         _none = shared.changes.write().await;
         closed = timeout(CLOSING, shared.turn.acquire()).await;
     }
-    drop(folder);
+    drop(lock);
     match closed {
         Ok(_) => log::info!("stopped"),
         Err(_) => {
@@ -322,7 +328,7 @@ async fn connection(stream: UnixStream, process: i32, shared: Shared) {
     {
         let mut served = pin!(
             http2::Builder::new(TokioExecutor::new())
-                .max_concurrent_streams(MOST_CALLS as u32)
+                .max_concurrent_streams(MOST_CALLS)
                 .serve_connection(TokioIo::new(stream), service)
         );
         let mut stop = shared.stop;
@@ -382,6 +388,13 @@ fn ready() {
     }
 }
 
+/// Writes a line on the standard error, or loses it. `eprintln!` panics when
+/// it cannot write, on a disk that is full, and the hook of the panics writes
+/// too: the process would end in the middle of a call.
+fn say(line: std::fmt::Arguments<'_>) {
+    writeln!(std::io::stderr(), "{line}").ok();
+}
+
 /// A text for one line of the log.
 fn line(text: &str) -> String {
     let printed = |c: char| if c.is_control() { ' ' } else { c };
@@ -403,7 +416,7 @@ impl log::Log for Stderr {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            eprintln!("{:5} {}", record.level(), record.args());
+            say(format_args!("{:5} {}", record.level(), record.args()));
         }
     }
 

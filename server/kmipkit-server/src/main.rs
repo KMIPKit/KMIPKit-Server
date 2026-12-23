@@ -14,7 +14,7 @@
 //! `kmipkit-server check-plugin <file>` checks the plugin of a file against
 //! the contract, through its process: `docs/plugin-author.md`.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
@@ -235,7 +235,9 @@ impl log::Log for Stderr {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            eprintln!("{:5} {}", record.level(), record.args());
+            // A line that cannot be written is lost: `eprintln!` would panic,
+            // on a disk that is full, in the middle of a request.
+            writeln!(std::io::stderr(), "{:5} {}", record.level(), record.args()).ok();
         }
     }
 
