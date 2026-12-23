@@ -1060,20 +1060,37 @@ fn query_offers_what_the_backend_declares() {
         assert_eq!(rest, of_the_catalogue);
         of_the_backend.to_vec()
     };
-    let uses = [Operation::Encrypt, Operation::Decrypt];
+    let uses = [
+        Operation::Encrypt,
+        Operation::Decrypt,
+        Operation::Sign,
+        Operation::SignatureVerify,
+    ];
     let and_uses = |first: &[Operation]| [first, &uses].concat();
     assert_eq!(
         offered(&Lab::new()),
-        and_uses(&[Operation::Create, Operation::Destroy])
+        and_uses(&[
+            Operation::Create,
+            Operation::CreateKeyPair,
+            Operation::Destroy
+        ])
     );
     let cannot_create = Lab::declaring(|capabilities| {
         capabilities
             .supports
-            .retain(|support| support.call != Call::CreateKey);
+            .retain(|support| !matches!(support.call, Call::CreateKey | Call::CreateKeyPair));
     });
     assert_eq!(offered(&cannot_create), and_uses(&[Operation::Destroy]));
     let later = Lab::declaring(|capabilities| {
         capabilities.destroy = kmipkit_plugin::DestroyKind::Scheduled;
     });
-    assert_eq!(offered(&later), and_uses(&[Operation::Create]));
+    let made = [Operation::Create, Operation::CreateKeyPair];
+    assert_eq!(offered(&later), and_uses(&made));
+    // Each use is of one call: who signs may not verify.
+    let only_signs = Lab::declaring(|capabilities| {
+        capabilities
+            .supports
+            .retain(|support| support.call == Call::Sign);
+    });
+    assert_eq!(offered(&only_signs), [Operation::Destroy, Operation::Sign]);
 }

@@ -31,6 +31,8 @@ mod journal;
 mod locate;
 mod material;
 mod operations;
+mod pairs;
+mod signing;
 mod states;
 mod trail;
 mod undo;
@@ -86,14 +88,20 @@ pub struct Settings {
     /// The *Lease Time* of every object: the longest lease the server
     /// gives, in seconds. 3600.
     pub lease_time: u32,
-    /// The most data one *Encrypt* or *Decrypt* in several requests takes,
-    /// in all of them. 16 MiB.
+    /// The most data one use of a key in several requests takes, in all of
+    /// them. 16 MiB.
     pub stream_max_bytes: usize,
     /// How long such data waits for its next request before the server
     /// forgets it. 60 seconds.
     pub stream_idle: Duration,
     /// How many of them one client may have half way. 16.
     pub streams_per_client: usize,
+    /// The largest RSA key a client may have made, in bits. 4096: finding
+    /// the primes of one of 8192 takes a processor many seconds.
+    pub rsa_most_bits: u32,
+    /// Whether a signature with SHA-1 is verified. It is never made. True:
+    /// NIST SP 800-131A Rev. 2, section 9, allows it for "legacy use".
+    pub verify_sha1: bool,
 }
 
 impl Default for Settings {
@@ -108,6 +116,8 @@ impl Default for Settings {
             stream_max_bytes: 16 << 20,
             stream_idle: Duration::from_secs(60),
             streams_per_client: 16,
+            rsa_most_bits: 4096,
+            verify_sha1: true,
         }
     }
 }
@@ -140,6 +150,9 @@ impl Core {
         if capabilities.declares(Declared::CreateKey) {
             operations.push(Operation::Create);
         }
+        if capabilities.declares(Declared::CreateKeyPair) {
+            operations.push(Operation::CreateKeyPair);
+        }
         // A backend that erases a key some days later is accepted "only if
         // the configuration allows it" (the contract), and no setting
         // allows it yet: its keys are not destroyed through KMIP.
@@ -152,6 +165,12 @@ impl Core {
         }
         if capabilities.declares(Declared::Crypt) {
             operations.extend([Operation::Encrypt, Operation::Decrypt]);
+        }
+        if capabilities.declares(Declared::Sign) {
+            operations.push(Operation::Sign);
+        }
+        if capabilities.declares(Declared::Verify) {
+            operations.push(Operation::SignatureVerify);
         }
         // What only the catalogue answers is offered whatever the backend.
         operations.extend([
@@ -411,6 +430,7 @@ impl Operations for Core {
     fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
         match call.item.operation.known() {
             Some(Operation::Create) => self.create(call),
+            Some(Operation::CreateKeyPair) => self.create_key_pair(call),
             Some(Operation::Destroy) => self.destroy(call),
             Some(Operation::Register) => self.register(call),
             Some(Operation::Get) => self.get(call),
@@ -428,6 +448,8 @@ impl Operations for Core {
             Some(Operation::Revoke) => self.revoke(call),
             Some(Operation::Encrypt) => self.encrypt(call),
             Some(Operation::Decrypt) => self.decrypt(call),
+            Some(Operation::Sign) => self.sign(call),
+            Some(Operation::SignatureVerify) => self.signature_verify(call),
             // The door asks for nothing that is not in the list.
             _ => {
                 let why = format!("this server does not perform {}", call.item.operation);

@@ -43,23 +43,24 @@ guide, with Docker and without it.
 
 | | Today |
 |---|---|
-| Operations | *Create* of a symmetric key, *Register*, *Get*, *Locate*, *Check*, *Activate*, *Revoke*, *Destroy*, *Obliterate* (3.0), those that read and change attributes, *Encrypt*, *Decrypt*, *Query*, *Discover Versions*, *Interop* and *Log* |
-| Objects | Symmetric keys (AES, 3DES, ChaCha20), secret data, opaque objects, certificates, public keys, and RSA and DSA private keys |
+| Operations | *Create* of a symmetric key, *Create Key Pair*, *Register*, *Get*, *Locate*, *Check*, *Activate*, *Revoke*, *Destroy*, *Obliterate* (3.0), those that read and change attributes, *Encrypt*, *Decrypt*, *Sign*, *Signature Verify*, *Query*, *Discover Versions*, *Interop* and *Log* |
+| Objects | Symmetric keys (AES, 3DES, ChaCha20), secret data, opaque objects, certificates, public keys, and RSA, DSA and EC private keys |
 | Ciphers, with the software plugin | AES in ECB, CBC and GCM; 3DES in ECB and CBC; ChaCha20 and ChaCha20-Poly1305 |
+| Signatures, with the software plugin | RSA with *PKCS1 v1.5* and *PSS*; ECDSA on P-256, P-384 and P-521; with SHA-2 |
 | Clients | Each is a certificate, enrolled, with the operations it may ask for. What is not written is denied |
 | Audit trail | A line for each operation. What cannot be written there is not done |
 | Transport | TTLV over TLS 1.2 or later |
 
-**What it does not do**, among others: it makes no key pair, does not sign,
-does not wrap keys and does not make a key again (*Re-key*); it has no
+**What it does not do**, among others: it makes no MAC,
+does not encrypt with RSA, does not wrap keys and does not make a key again (*Re-key*); it has no
 users nor passwords, no JSON, XML nor HTTPS; it runs as one node,
 with no other to take its place; and it has one plugin, which keeps the keys in
 the server and is not an HSM. It claims no KMIP profile yet.
 
 **What it was tried with** is in
 [`docs/conformance.md`](docs/conformance.md), which a program writes on
-every change: the mandatory OASIS test cases of four server profiles, with
-the reason of each that fails, and the battery of KMIPKit.
+every change: the mandatory OASIS test cases of five server profiles and
+those of signatures of a sixth, with the reason of each that fails, and the battery of KMIPKit.
 
 ## Licences
 

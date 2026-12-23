@@ -390,6 +390,22 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         streams.end()?;
     }
 
+    if let Some(mut pairs) = file.section("key_pairs")? {
+        // The largest the core reads (`RSA_BITS` of `core::material::keys`): a
+        // larger pair would be made, and undone.
+        if let Some(bits) = pairs.number("rsa_max_bits", 8192)? {
+            core.rsa_most_bits = bits as u32;
+        }
+        pairs.end()?;
+    }
+
+    if let Some(mut signatures) = file.section("signatures")? {
+        if let Some(verified) = signatures.flag("verify_sha1")? {
+            core.verify_sha1 = verified;
+        }
+        signatures.end()?;
+    }
+
     let log_level = match file.text("log_level")? {
         None => log::LevelFilter::Info,
         Some(level) => level
@@ -598,6 +614,15 @@ impl Section {
         let allowed = number.filter(|number| (1..=most).contains(number));
         let wrong = || self.wrong(key, &format!("must be a whole number from 1 to {most}"));
         allowed.map(Some).ok_or_else(wrong)
+    }
+
+    fn flag(&mut self, key: &str) -> Result<Option<bool>, String> {
+        match self.take(key) {
+            None => Ok(None),
+            Some(Node::Text(text, true)) if text == "true" => Ok(Some(true)),
+            Some(Node::Text(text, true)) if text == "false" => Ok(Some(false)),
+            Some(_) => Err(self.wrong(key, "must be true or false")),
+        }
     }
 
     fn section(&mut self, key: &str) -> Result<Option<Section>, String> {

@@ -302,3 +302,63 @@ fn a_key_compression_type_is_given_to_the_key_that_came_in_it() {
     assert_eq!(get(&id, uncompressed), not_given);
     lab.settled();
 }
+
+/// ECDSA names what a key on a curve does, and a client may name the key by
+/// it. The server reads the key, and says EC.
+#[test]
+fn a_key_on_a_curve_may_be_registered_by_the_name_of_ecdsa() {
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::nid::Nid;
+    const EC: CryptographicAlgorithm = CryptographicAlgorithm::Ec;
+    const ECDSA: CryptographicAlgorithm = CryptographicAlgorithm::Ecdsa;
+    let made = |nid| {
+        let group = EcGroup::from_curve_name(nid).unwrap();
+        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    };
+    let lab = Lab::new();
+    let p256 = made(Nid::X9_62_PRIME256V1);
+    let public = |key: &PKey<Private>, named: Option<CryptographicAlgorithm>| {
+        let x509 = bytes(key.public_key_to_der().unwrap());
+        let mut block = block(KeyFormatType::X509, x509);
+        block.cryptographic_algorithm = named.map(Into::into);
+        ManagedObject::PublicKey(block)
+    };
+    let private = |named: Option<CryptographicAlgorithm>| {
+        let pkcs8 = bytes(p256.private_key_to_pkcs8().unwrap());
+        let mut block = block(KeyFormatType::Pkcs8, pkcs8);
+        block.cryptographic_algorithm = named.map(Into::into);
+        ManagedObject::PrivateKey(block)
+    };
+    // In the Key Block, in the attributes, and in both.
+    for (in_block, in_attributes) in [
+        (Some(ECDSA), None),
+        (None, Some(ECDSA)),
+        (Some(ECDSA), Some(ECDSA)),
+        (Some(EC), Some(ECDSA)),
+        (Some(ECDSA), Some(EC)),
+    ] {
+        for object in [public(&p256, in_block), private(in_block)] {
+            let mut attributes = of(EC, 256);
+            attributes.retain(|said| !matches!(said, Attribute::CryptographicAlgorithm(_)));
+            let named = in_attributes.map(|named| Attribute::CryptographicAlgorithm(named.into()));
+            attributes.extend(named);
+            let id = lab.register(V21, &object, attributes).unwrap();
+            let said = lab.attributes(V21, &id);
+            let algorithms: Vec<_> = said
+                .iter()
+                .filter(|said| matches!(said, Attribute::CryptographicAlgorithm(_)))
+                .collect();
+            assert_eq!(algorithms, [&Attribute::CryptographicAlgorithm(EC.into())]);
+        }
+    }
+    // A key that is not read keeps the name it came with.
+    let other = public(&made(Nid::SECP256K1), Some(ECDSA));
+    let id = lab.register(V21, &other, of(ECDSA, 256)).unwrap();
+    let said = lab.attributes(V21, &id);
+    assert!(said.contains(&Attribute::CryptographicAlgorithm(ECDSA.into())));
+    // And no other name is taken for it.
+    let refused = lab.register(V21, &public(&p256, Some(RSA)), of(EC, 256));
+    assert_eq!(refused, Err(ResultReason::InvalidField));
+    let refused = lab.register(V21, &public(&p256, None), of(RSA, 256));
+    assert_eq!(refused, Err(ResultReason::InvalidAttributeValue));
+}

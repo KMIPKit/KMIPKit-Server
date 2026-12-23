@@ -45,7 +45,9 @@ users to RSA alone.
 2. **SHA-1 is verified and never made.** NIST SP 800-131A Rev. 2, section 9,
    disallows it to sign and leaves it to verify as "legacy use"; section 3
    says the same of RSA below 2048 bits. To verify is a setting,
-   `signatures.verify_sha1`, with that value by default. To sign is not:
+   `signatures.verify_sha1`, with that value by default. When it is `false`
+   no backend is left to try SHA-1 for a mask of PSS that nobody said: the
+   server says that of the data. To sign is not a setting:
    there is nothing in KMIP that asks for it, and the default of KMIP for
    the mask of PSS is overruled for the same reason (point 5).
 3. **A pair is one key of the backend and two objects.** The row of the
@@ -72,7 +74,10 @@ users to RSA alone.
    longer than the hash. It takes the hash of the data and its length. To
    verify it guesses nothing: what is not said is left for the backend to
    find in the signature. CS-AC-M-2 has a signature made with other values
-   than those defaults, does not say them, and expects *Valid*.
+   than those defaults, does not say them, and expects *Valid*. A salt that
+   does not fit in the key is refused by the core before any data is taken.
+   So is a digest that has not the length of its hash, before the backend is
+   called.
 6. **The rules of a use are one.** *Sign* is held to the rule of what
    protects and *Signature Verify* to that of what processes
    ([decision 0028](0028-a-key-that-is-not-active.md)): the state, the
@@ -92,6 +97,11 @@ users to RSA alone.
    compressed point is taken, and given whole. The format *EC Private Key*
    and other curves are not registered as private keys; a public key of
    another curve is kept as it came, as before.
+10. **`ECDSA` names the key `EC` where there is a key to look at**: in
+    *Register* and in the parameters of a signature. *Create Key Pair* refuses
+    it: the object would say another algorithm than the one asked. The OASIS
+    cases call the key `EC`, and `ECDSA` what is done with it
+    (TC-ECDSA-SIGN-DIGESTEDDATA-1).
 
 ## Reasons
 

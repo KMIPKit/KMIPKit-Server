@@ -163,6 +163,9 @@ const RULES: &[Rule] = &[
     once(Tag::ContactInformation).free(),
     // "Initially set by: Server", with what a key is asked with.
     once(Tag::CryptographicAlgorithm).asked(),
+    // "Initially set by: Client", and it may never change: it says the
+    // curve the key is made on, so nobody adds it to a key that is there.
+    once(Tag::CryptographicDomainParameters).asked(),
     once(Tag::CryptographicLength).asked(),
     many(Tag::CryptographicParameters).free(),
     once(Tag::CryptographicUsageMask),
@@ -278,6 +281,26 @@ pub(super) fn given(attributes: &[Given]) -> Result<Vec<Given>, Refusal> {
         checked.push(attribute);
     }
     Ok(checked)
+}
+
+/// The attributes a *Create Key Pair* gives one of its two keys: those of
+/// its own, which "take precedence over the Common Attributes", and the
+/// common ones; "for multi-instance attributes, the union of the values"
+/// (KMIP 2.1, section 6.1.9).
+pub(super) fn merged(common: &[Given], own: &[Given]) -> Vec<Given> {
+    let mut merged = own.to_vec();
+    for attribute in common {
+        let (_, tag) = as_kept(attribute);
+        let one = tag.and_then(rule).is_some_and(|rule| !rule.many);
+        let said = |own: &Given| match one {
+            true => own.tag() == attribute.tag(),
+            false => own == attribute,
+        };
+        if !own.iter().any(said) {
+            merged.push(attribute.clone());
+        }
+    }
+    merged
 }
 
 /// One attribute a client gives, in the form it is kept in, and its rule

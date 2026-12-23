@@ -87,6 +87,7 @@ again, and destroy the old key.
 
 - The permission is for all the keys of the client in that state, until the
   file is changed and the server started again.
+- It is for *Signature Verify* too ([`signatures.md`](signatures.md)).
 - The client needs `Decrypt` in its `operations` too. The mask, the *Process
   Start Date* and the tag are checked as always.
 - **It does not guard the key.** A client that may ask *Get* is given a key
@@ -162,7 +163,8 @@ buffers of TLS are OpenSSL's.
 
 ## What it does not do yet
 
-- No public or private key: no RSA.
+- No public or private key: no RSA. They sign and verify
+  ([`signatures.md`](signatures.md)).
 - In KMIP 3.0, a key whose *Usage Limits* are reached is still *Active*.
 - *Get Usage Allocation* is not performed.
 - Data in several requests is known to the process that began it alone.

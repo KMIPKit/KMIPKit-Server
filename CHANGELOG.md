@@ -297,4 +297,17 @@ released yet.
   compiled again and changes nothing. The checker has two checks more, 12
   and 13, and holds a backend that keeps the usage mask to show it. `Debug`
   of `Crypt` and `Crypted` no longer shows the IV and the tag. The server
-  asks no plugin for the new calls yet.
+  does not ask for `mac` and `verify_mac` yet.
+- ***Create Key Pair*, *Sign* and *Signature Verify*** in KMIP 2.0, 2.1 and
+  3.0 (decision 0033, [`docs/signatures.md`](docs/signatures.md)). The
+  software plugin makes pairs of RSA (2048, 3072 and 4096 bits) and of EC
+  (P-256, P-384 and P-521), and signs with SHA-2. SHA-1 signs nothing, and
+  is verified unless `signatures.verify_sha1` is `false`. A client needs
+  `CreateKeyPair`, `Sign` and `SignatureVerify` among its `operations`. New
+  settings: `key_pairs.rsa_max_bits` and `signatures.verify_sha1`.
+- *Register* and *Get* of private and public keys on P-256, P-384 and P-521,
+  in their transparent formats, *PKCS#8* and *X.509*. **A public key on one
+  of those curves whose point is not on it is now refused**; before, it was
+  kept without being read. A client may name such a key by `ECDSA` when it
+  registers it: the object says `EC`. *Cryptographic Domain Parameters* is
+  an attribute a client gives when it makes or registers a key, and not later.

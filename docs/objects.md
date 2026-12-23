@@ -5,8 +5,9 @@ what state an object is in. The reasons are in decisions
 [0018](decisions/0018-attributes-in-one-form-and-a-state-that-is-counted.md),
 [0019](decisions/0019-a-change-of-state-and-the-backend.md),
 [0020](decisions/0020-an-object-in-two-parts-and-obliterate.md),
-[0022](decisions/0022-the-attributes-one-at-a-time.md) and
-[0025](decisions/0025-the-formats-of-a-key.md).
+[0022](decisions/0022-the-attributes-one-at-a-time.md),
+[0025](decisions/0025-the-formats-of-a-key.md) and
+[0033](decisions/0033-key-pairs-and-signatures.md).
 Where the attributes are kept is in [`catalogue.md`](catalogue.md).
 
 Section numbers are those of the KMIP 2.1 specification unless another
@@ -18,6 +19,7 @@ attributes; where they differ, this page says so.
 | Operation | What it does | Versions |
 |---|---|---|
 | *Create* | A new symmetric key in the backend, with the attributes the client gives | 2.0, 2.1, 3.0 |
+| *Create Key Pair* | A new private key in the backend, and its public key: two objects, linked. See [`signatures.md`](signatures.md) | 2.0, 2.1, 3.0 |
 | *Register* | An object made elsewhere: a symmetric key, a private key, a public key, a secret datum, an opaque object, a certificate | 2.0, 2.1, 3.0 |
 | *Get* | The object, with its secret if it has one and it may leave, in the format it came in or in another the request asks for | 2.0, 2.1, 3.0 |
 | *Get Attributes* | The attributes a client names, or all of them when it names none | 2.0, 2.1, 3.0 |
@@ -65,7 +67,7 @@ An object is kept in two parts
 | A symmetric key | *Raw*, *Transparent Symmetric Key* | The key in the backend |
 | A secret datum | *Raw*, *Opaque* | Its bytes in the backend; its *Secret Data Type* in the catalogue |
 | An opaque object | — | Its bytes in the backend; its *Opaque Data Type* in the catalogue |
-| A private key | Of RSA: *PKCS#1*, *PKCS#8*, *Transparent RSA Private Key*. Of DSA: *Transparent DSA Private Key*, *PKCS#8* | The key in the backend, as its PKCS#8 |
+| A private key | Of RSA: *PKCS#1*, *PKCS#8*, *Transparent RSA Private Key*. Of DSA: *Transparent DSA Private Key*, *PKCS#8*. Of EC, on P-256, P-384 and P-521: *Transparent EC Private Key*, *PKCS#8* | The key in the backend, as its PKCS#8 |
 | A public key | *PKCS#1*, *X.509*, and the four *Transparent* public formats (RSA, DSA, DH, EC) | The catalogue |
 | A certificate | X.509 | The catalogue |
 | Any other object | — | Not yet: *Feature Not Supported* |
@@ -113,8 +115,8 @@ An object is kept in two parts
 
 ### The formats of a key
 
-The server reads an RSA and a DSA key, private or public, and gives it
-in any format of its algorithm
+The server reads an RSA key, a DSA key and a key on the curves P-256, P-384
+and P-521, private or public, and gives it in any format of its algorithm
 ([decision 0025](decisions/0025-the-formats-of-a-key.md)). OpenSSL reads
 it and writes it: the server parses no key by hand. The first format of
 each row is the default one of KMIP for that key (section 4.26, table
@@ -126,8 +128,10 @@ each row is the default one of KMIP for that key (section 4.26, table
 | DSA private | *Transparent DSA Private Key*, *PKCS#8* | The same | The same of a *PKCS#8*. The public number is computed, and is not in the transparent format |
 | RSA public | *PKCS#1*, *X.509*, *Transparent RSA Public Key* | As it came, in the catalogue | Nothing in the format it came in. In another it is as OpenSSL writes it |
 | DSA public | *Transparent DSA Public Key*, *X.509* | The same | The same |
+| EC private | *Transparent EC Private Key*, *PKCS#8* | Its PKCS#8, in the backend | As of RSA. The public point is computed, and is not in the transparent format |
+| EC public | *Transparent EC Public Key*, *X.509* | As it came, in the catalogue | As of RSA. A compressed point is given whole in another format than the one it came in |
 | Symmetric | *Raw*, *Transparent Symmetric Key* | Its bytes, in the backend | Nothing: both are the same bytes |
-| Any other public key (EC, DH, an *X.509* of another algorithm) | The format it came in, and no other | As it came, in the catalogue | Nothing |
+| Any other public key (EC on another curve, DH, an *X.509* of another algorithm) | The format it came in, and no other | As it came, in the catalogue | Nothing |
 
 - **"The same key" is the same numbers.** A key registered in one format
   and read in another is the key OpenSSL writes from those numbers, and
@@ -143,13 +147,18 @@ each row is the default one of KMIP for that key (section 4.26, table
   negative, an RSA key that does not pass the check of OpenSSL
   (`RSA_check_key`) or has more than two primes, a DSA key whose
   parameters make no group (`p` and `q` prime, `q` a divisor of `p - 1`,
-  `g` of order `q`) or whose numbers are not of it, a public key that is
-  in fact a private one.
+  `g` of order `q`) or whose numbers are not of it, a point that is not on
+  its curve, a private number that is not from 1 to the order of the curve
+  less one, a public key that is in fact a private one.
 - **What the request says of the key is what the key is.** A *Key Block*
   with another algorithm or another length than its key has is *Invalid
   Field*; an attribute of the request with another, *Invalid Attribute
-  Value*. The length of an RSA key is that of its modulus, and of a DSA
-  key that of its prime `p`.
+  Value*. The length of an RSA key is that of its modulus, of a DSA key
+  that of its prime `p`, and of a key on a curve that of the curve.
+- **`ECDSA` is taken for `EC`** in a key on P-256, P-384 or P-521, and the
+  object says `EC`. The *Key Block* of a public key given in the format it
+  came in still says what it said. A key on another curve is not read, and
+  keeps the name it came with.
 - **A size the server takes**: an RSA key of 512 to 8192 bits and a DSA
   key of 512 to 3072. A key in DER has at most 6 KiB, and a number 1032
   bytes. A larger one is *Invalid Field*, before it is read: checking a
@@ -160,8 +169,8 @@ each row is the default one of KMIP for that key (section 4.26, table
   Supported*. The three values of the Chinese remainder theorem may be
   missing: they are computed.
 - **What this server does not register** is answered *Feature Not
-  Supported*: a private key of another algorithm (EC, DH, the algorithms
-  of KMIP 3.0), a format of another kind of key, *PKCS#12*. *Register*
+  Supported*: a private key of another algorithm or curve (DH, Ed25519,
+  secp256k1, the algorithms of KMIP 3.0), a format of another kind of key, *PKCS#12*. *Register*
   has no *Key Format Type Not Supported* among its errors (section
   6.1.43.1): that one is of a *Get*.
 - **The two halves of a pair are not matched.** A *Link* from a private
@@ -316,8 +325,8 @@ SHA-256 of the material, in the format the attribute names (section
 
 | The object | Who | Which |
 |---|---|---|
-| Registered | The server: the material passes through it | Of a key the server converts (symmetric, RSA, DSA), the one of its default format and the one of the format it came in if that is another (section 4.26). Of a secret datum and of any other public key, the one of the format it came in. Of an opaque object and of a certificate, the one of its bytes, with no format |
-| Made by the backend, which gives its digest | The plugin | What it gives: the software plugin, the one of *Raw* |
+| Registered | The server: the material passes through it | Of a key the server converts (symmetric, RSA, DSA, EC), the one of its default format and the one of the format it came in if that is another (section 4.26). Of a secret datum and of any other public key, the one of the format it came in. Of an opaque object and of a certificate, the one of its bytes, with no format |
+| Made by the backend, which gives its digest | The plugin; of the public key of a pair, the server | What it gives: the software plugin, the one of the default format of the key |
 | Made by the backend, which gives none | Nobody | The object has no *Digest*: "if the server has access to the Digest Value or the Key Material" |
 
 - A material that is a structure is hashed as that structure in TTLV:
@@ -462,16 +471,16 @@ the request names, the most recently created first
 - *Delete Attribute* of a link of KMIP 3.0 by a reference to its kind:
   it is deleted by its value.
 - No lease: *Obtain Lease* is not there, and *Lease Time* is only read.
-- No key pair is made. No key on a curve is converted, and no private
-  key but of RSA and of DSA is registered.
+- No key on another curve than P-256, P-384 and P-521 is converted, nor
+  registered if it is private. No private key but of RSA, of DSA and of EC
+  is registered.
 - The public half of a registered private key is not an object: a client
   registers it too, if it wants it.
 - No key is wrapped, to register it or to give it. So an object whose
-  *Sensitive* is true cannot be read by any client: it can be used, when
-  the operations that use a key arrive.
+  *Sensitive* is true cannot be read by any client: it can be used.
 - A certificate is not checked: its dates, its chain and its signature
-  are not looked at. Nor is a public key that is not of RSA or of DSA
-  matched with its algorithm and its length, nor a private key with the
+  are not looked at. Nor is a public key that is not of RSA, of DSA or
+  of those curves matched with its algorithm and its length, nor a private key with the
   public key a *Link* names.
 - A search by a part of a structure, such as a *Link* without its type,
   and a search by *Usage Limits*.

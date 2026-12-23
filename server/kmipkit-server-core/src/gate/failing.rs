@@ -7,7 +7,7 @@ use kmipkit::Secret;
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, Capabilities, Context, CreateKey, Created, Crypt,
     Crypted, Cursor, Destroyed, ErrorKind, Found, Health, ImportKey, KeyFacts, KeyPage, KeyRef,
-    Material, ObjectId, StateChange,
+    Mac, Maced, Material, ObjectId, Sign, Signed, StateChange, Verified, Verify, VerifyMac,
 };
 
 /// How a call to the backend is cut.
@@ -31,6 +31,9 @@ pub enum Cut {
     Late(Duration),
     /// The plugin panics.
     Panic,
+    /// The backend makes the pair and does not say its public key: a
+    /// plugin that is wrong. For `create_key_pair`; any other call is made.
+    NoPublicKey,
 }
 
 /// A [`Backend`] around another one, which cuts the calls it is told to.
@@ -92,7 +95,7 @@ impl FailingBackend {
         work: impl FnOnce() -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
         match cut {
-            None => work(),
+            None | Some(Cut::NoPublicKey) => work(),
             Some(Cut::Refused(kind)) => Err(BackendError::new(kind, "refused on purpose")),
             Some(Cut::RequestLost | Cut::Late(_)) => Err(unknown()),
             Some(Cut::AnswerLost) => {
@@ -197,6 +200,50 @@ impl Backend for FailingBackend {
         req: &Crypt<'_>,
     ) -> Result<Crypted, BackendError> {
         self.cut("crypt", || self.inner.crypt(ctx, id, key, req))
+    }
+
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        let cut = self.cuts.take("create_key_pair");
+        let silent = matches!(cut, Some(Cut::NoPublicKey));
+        let mut created = Self::apply(cut, || self.inner.create_key_pair(ctx, req))?;
+        if silent {
+            created.facts.public_key = None;
+        }
+        Ok(created)
+    }
+
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        self.cut("sign", || self.inner.sign(ctx, id, key, req))
+    }
+
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        self.cut("verify", || self.inner.verify(ctx, req))
+    }
+
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        self.cut("mac", || self.inner.mac(ctx, id, key, req))
+    }
+
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        self.cut("verify_mac", || self.inner.verify_mac(ctx, id, key, req))
     }
 
     fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
