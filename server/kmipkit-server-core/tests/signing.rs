@@ -14,6 +14,7 @@ use kmipkit::protocol::operations::{
 use kmipkit::spec::{HashingAlgorithm, RecommendedCurve, UsageLimitsUnit, ValidityIndicator};
 
 mod lab;
+use kmipkit_plugin_fake::Fault;
 use lab::*;
 
 const V: Version = Version::V2_1;
@@ -125,7 +126,11 @@ impl Lab {
 
     /// Whether a signature is right.
     fn is_valid(&self, request: &SignatureVerifyRequest) -> bool {
-        let answer = self.verify(request).unwrap();
+        self.is_valid_as("lab", request)
+    }
+
+    fn is_valid_as(&self, client: &str, request: &SignatureVerifyRequest) -> bool {
+        let answer = self.verify_as(client, V, request).unwrap();
         assert_eq!(answer.correlation_value, None);
         answer.validity_indicator.unwrap() == ValidityIndicator::Valid
     }
@@ -133,6 +138,13 @@ impl Lab {
     /// An active pair on P-256 of a client, with these attributes too in
     /// both keys.
     fn pair_as(&self, client: &str, more: Vec<Attribute>) -> Pair {
+        // Each key has the bit of the other too, so that what refuses is
+        // the type of the object.
+        let usage = CryptographicUsageMask::SIGN | CryptographicUsageMask::VERIFY;
+        self.pair_for(client, usage, more)
+    }
+
+    fn pair_for(&self, client: &str, usage: CryptographicUsageMask, more: Vec<Attribute>) -> Pair {
         let curve = CryptographicDomainParameters::curve(RecommendedCurve::P256);
         let mut common = vec![
             Attribute::CryptographicAlgorithm(CryptographicAlgorithm::Ec.into()),
@@ -140,9 +152,6 @@ impl Lab {
             Attribute::ActivationDate(now() - 100),
         ];
         common.extend(more);
-        // Each key has the bit of the other too, so that what refuses is
-        // the type of the object.
-        let usage = CryptographicUsageMask::SIGN | CryptographicUsageMask::VERIFY;
         let usage = Some(vec![Attribute::CryptographicUsageMask(usage)]);
         let request = CreateKeyPairRequest {
             common_attributes: Some(common),
@@ -256,6 +265,35 @@ fn the_parameters_are_those_of_the_request_or_else_those_of_the_key() {
     assert_eq!(refused, ResultReason::UnsupportedCryptographicParameters);
 }
 
+/// The core looks at the length of a digest itself: this backend signs any.
+#[test]
+fn a_digest_of_another_length_than_its_hash_does_not_reach_the_backend() {
+    let mut capabilities = FakePlugin::full_capabilities();
+    capabilities.keeps.clear();
+    let plugin = FakePlugin::new()
+        .with_capabilities(capabilities)
+        .with_fault(Fault::SignsAnyDigest);
+    let lab = Lab::with(plugin, Settings::default());
+    let pair = lab.pair();
+    for bytes in [0, 20, 33] {
+        let short = SignRequest {
+            data: None,
+            digested_data: Some(vec![1; bytes]),
+            ..sign(&pair.private, b"")
+        };
+        let refused = lab.sign(&short).unwrap_err();
+        assert_eq!(refused, ResultReason::BadCryptographicParameters);
+        let short = SignatureVerifyRequest {
+            data: None,
+            digested_data: Some(vec![1; bytes]),
+            ..verify(&pair.public, b"", b"any")
+        };
+        let refused = lab.verify(&short).unwrap_err();
+        assert_eq!(refused, ResultReason::BadCryptographicParameters);
+    }
+    lab.settled();
+}
+
 /// The type of the object, its state, its dates, its mask, and whose it is.
 #[test]
 fn a_key_signs_and_verifies_when_the_rules_of_every_use_allow_it() {
@@ -283,6 +321,14 @@ fn a_key_signs_and_verifies_when_the_rules_of_every_use_allow_it() {
     let refused = lab.sign_as("other", V, &sign(&pair.private, DATA));
     assert_eq!(refused.unwrap_err(), signed("nothing").unwrap_err());
 
+    // The mask: each key with the bit of the other alone.
+    let masks = R::IncompatibleCryptographicUsageMask;
+    let verifies = lab.pair_for("lab", CryptographicUsageMask::VERIFY, vec![]);
+    assert_eq!(signed(&verifies.private), Err(masks));
+    let signs = lab.pair_for("lab", CryptographicUsageMask::SIGN, vec![]);
+    let of_its_own = signed(&signs.private).unwrap().unwrap();
+    assert_eq!(verified(&signs.public, &of_its_own), Err(masks));
+
     // The dates: the last of protecting has passed, and the first of
     // processing has not come.
     let dated = lab.pair();
@@ -306,7 +352,7 @@ fn a_key_signs_and_verifies_when_the_rules_of_every_use_allow_it() {
         let refused = lab.sign_as(&trusted, V, &sign(&pair.private, DATA));
         assert_eq!(refused.unwrap_err(), R::WrongKeyLifecycleState);
         let request = verify(&pair.public, DATA, &signature);
-        assert!(lab.verify_as(&trusted, V, &request).is_ok());
+        assert!(lab.is_valid_as(&trusted, &request));
 
         let pair = lab.pair();
         let signature = signed(&pair.private).unwrap().unwrap();

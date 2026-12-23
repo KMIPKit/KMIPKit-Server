@@ -218,6 +218,17 @@ fn filled(
     }
 }
 
+/// The algorithm of a key by the name a client gives it. ECDSA is what a key
+/// on a curve does when it signs, and the key is of EC.
+pub(super) fn of_a_key(
+    named: Enumerated<CryptographicAlgorithm>,
+) -> Enumerated<CryptographicAlgorithm> {
+    match named == CryptographicAlgorithm::Ecdsa {
+        true => CryptographicAlgorithm::Ec.into(),
+        false => named,
+    }
+}
+
 /// What a key block says of its key is what the key is, or the request is
 /// refused: the *Cryptographic Algorithm* and the *Cryptographic Length*
 /// are of the key (KMIP 2.1, section 3.1: "of the key contained in the
@@ -226,7 +237,7 @@ fn filled(
 fn agrees(block: &KeyBlock, algorithm: CryptographicAlgorithm, bits: i32) -> Result<(), Refusal> {
     let algorithm = block
         .cryptographic_algorithm
-        .is_none_or(|said| said == algorithm);
+        .is_none_or(|said| of_a_key(said) == algorithm);
     let length = block.cryptographic_length.is_none_or(|said| said == bits);
     match algorithm && length {
         true => Ok(()),

@@ -155,6 +155,10 @@ each row is the default one of KMIP for that key (section 4.26, table
   Field*; an attribute of the request with another, *Invalid Attribute
   Value*. The length of an RSA key is that of its modulus, of a DSA key
   that of its prime `p`, and of a key on a curve that of the curve.
+- **`ECDSA` is taken for `EC`** in a key on P-256, P-384 or P-521, and the
+  object says `EC`. The *Key Block* of a public key given in the format it
+  came in still says what it said. A key on another curve is not read, and
+  keeps the name it came with.
 - **A size the server takes**: an RSA key of 512 to 8192 bits and a DSA
   key of 512 to 3072. A key in DER has at most 6 KiB, and a number 1032
   bytes. A larger one is *Invalid Field*, before it is read: checking a

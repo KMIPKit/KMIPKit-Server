@@ -458,7 +458,7 @@ The block is optional.
 
 | Setting | Default | What it is |
 |---|---|---|
-| `rsa_max_bits` | 4096 | The largest RSA key a client may have made. More is *Server Limit Exceeded*. Finding the two primes takes a processor for longer the larger the key is, and a client may ask again and again: where this was written, 4096 bits took up to half a second and 8192 up to eleven ([decision 0033](decisions/0033-key-pairs-and-signatures.md)). The plugin has its own list besides ([`plugin-software.md`](plugin-software.md)). A key that is registered is not held to it. From 1 to 16384: less than 2048, and no RSA key is made |
+| `rsa_max_bits` | 4096 | The largest RSA key a client may have made. More is *Server Limit Exceeded*. Finding the two primes takes a processor for longer the larger the key is, and a client may ask again and again: where this was written, 4096 bits took up to half a second and 8192 up to eleven ([decision 0033](decisions/0033-key-pairs-and-signatures.md)). The plugin has its own list besides ([`plugin-software.md`](plugin-software.md)). A key that is registered is not held to it. From 1 to 8192, the largest RSA key the server reads: less than 2048, and no RSA key is made |
 
 ## `signatures`: what is verified
 
@@ -466,7 +466,7 @@ The block is optional.
 
 | Setting | Default | What it is |
 |---|---|---|
-| `verify_sha1` | `true` | Whether a signature made with SHA-1 is verified. **None is made, whatever this says.** NIST SP 800-131A Rev. 2, section 9, allows to verify them as "legacy use": the signature is old, and is known to be. Who can make two texts with one SHA-1 can have one signed and show the other, so with `false` the server answers *Unsupported Cryptographic Parameters* |
+| `verify_sha1` | `true` | Whether a signature made with SHA-1 is verified. **None is made, whatever this says.** NIST SP 800-131A Rev. 2, section 9, allows to verify them as "legacy use": the signature is old, and is known to be. Who can make two texts with one SHA-1 can have one signed and show the other, so with `false` the server answers *Unsupported Cryptographic Parameters*. It is so of the hash of the data and of that of the mask of PSS. **If a request does not say the hash of the mask**, it is taken to be that of the data, and a signature whose mask is made with SHA-1 is *Invalid* |
 
 ## `log_level`
 

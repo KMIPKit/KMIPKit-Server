@@ -391,7 +391,9 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
     }
 
     if let Some(mut pairs) = file.section("key_pairs")? {
-        if let Some(bits) = pairs.number("rsa_max_bits", 16_384)? {
+        // The largest the core reads (`RSA_BITS` of `core::material::keys`): a
+        // larger pair would be made, and undone.
+        if let Some(bits) = pairs.number("rsa_max_bits", 8192)? {
             core.rsa_most_bits = bits as u32;
         }
         pairs.end()?;
