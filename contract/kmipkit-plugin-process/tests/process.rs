@@ -520,7 +520,7 @@ fn what_is_too_large_or_is_not_a_request_does_not_reach_the_plugin() {
             "{wrong:?}"
         );
     }
-    assert_eq!(server.raw("Sign", frame(&[])), Err("12".to_owned()));
+    assert_eq!(server.raw("NoSuchCall", frame(&[])), Err("12".to_owned()));
     assert_eq!(lab.events(), ["open"]);
     // The connection is good.
     server.create("right").unwrap();

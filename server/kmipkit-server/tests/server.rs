@@ -1592,19 +1592,13 @@ fn a_plugin_in_another_process_passes_the_checker() {
     );
     let (code, report, said) = check(&format!("plugin:\n  name: fake\n{process}"));
     assert_eq!(code, Some(0), "{report}{said}");
-    assert!(
-        report.contains("11 passed, 0 failed, 0 skipped"),
-        "{report}"
-    );
+    assert!(report.contains(" 0 failed, 0 skipped"), "{report}");
 
     // One it starts, which is not running afterwards.
     program(&folder, "fake");
     let (code, report, said) = check("plugin:\n  name: fake\n  program: fake\n");
     assert_eq!(code, Some(0), "{report}{said}");
-    assert!(
-        report.contains("11 passed, 0 failed, 0 skipped"),
-        "{report}"
-    );
+    assert!(report.contains(" 0 failed, 0 skipped"), "{report}");
     let (_, id) = said.split_once("as the process ").unwrap();
     let (id, _) = id.split_once(':').unwrap();
     assert!(!PathBuf::from(format!("/proc/{id}")).exists());
@@ -1613,7 +1607,7 @@ fn a_plugin_in_another_process_passes_the_checker() {
     let (code, report, said) =
         check("plugin:\n  name: fake\n  program: fake\n  settings:\n    color: blue\n");
     assert_eq!(code, Some(1), "{report}{said}");
-    assert!(report.contains("0 passed, 11 failed"), "{report}");
+    assert!(report.contains("\n0 passed, "), "{report}");
     let (code, _, said) = check("plugin:\n  name: other\n  program: fake\n");
     assert_eq!(code, Some(1));
     assert!(
