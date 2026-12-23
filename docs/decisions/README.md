@@ -28,3 +28,4 @@ record supersedes the old one and both stay.
 | [0020](0020-an-object-in-two-parts-and-obliterate.md) | An object in two parts, and Obliterate | Accepted |
 | [0021](0021-locate-a-search-in-the-catalogue.md) | Locate: a search in the catalogue | Accepted |
 | [0022](0022-the-attributes-one-at-a-time.md) | The attributes, one at a time | Accepted |
+| [0023](0023-an-attribute-the-backend-keeps.md) | An attribute the backend keeps | Accepted |

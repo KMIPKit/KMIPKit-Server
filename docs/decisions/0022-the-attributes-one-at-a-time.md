@@ -164,10 +164,9 @@ The test cases SKFF-M-9 to SKFF-M-12, SKLC-M-3, BL-M-3, 5, 6, 8, 10 and
 - A name costs one more row and one more index entry per object, and a
   change of any attribute of an object rewrites its names with the rest
   of its rows.
-- An attribute a backend keeps itself (`Capabilities::keeps`) is not
-  changed yet, and the request is answered *Feature Not Supported*: the
-  backend has to hear of it first, through the journal, and that is the
-  piece that follows this one.
+- An attribute a backend keeps itself (`Capabilities::keeps`) is changed
+  there first, through the journal:
+  [decision 0023](0023-an-attribute-the-backend-keeps.md).
 - What it does not do: a link of KMIP 3.0 is deleted by its value and
   not by a reference to its kind; *Check* does not look at the state of
   the object, which the operations that use a key will; no lease is

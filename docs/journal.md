@@ -31,7 +31,7 @@ each, with its audit line, and nothing can be cut in between.
 | Step | What | Where |
 |---|---|---|
 | 1 | **The intention.** The row of the journal and the audit line with no outcome, in one transaction | Catalogue |
-| 2 | **The call.** `create_key`, `import_key` or `destroy_key`, with the deadline of the request | Backend |
+| 2 | **The call.** `create_key`, `import_key`, `destroy_key`, `set_state` or `set_attributes`, with the deadline of the request | Backend |
 | 3 | **The result.** What changes in the catalogue (the new object; or the state *Destroyed* and no reference; or, for an *Obliterate*, no object), the audit line with the outcome and the end of the row, in one transaction | Catalogue |
 
 - The identifier of a new object is made by the server before step 1: a
@@ -279,10 +279,44 @@ the configuration file ([`configuration.md`](configuration.md)).
 | How often the task runs | `journal.interval_seconds` | 5 seconds | A row that was left to it is settled soon |
 | How long the task keeps looking for the key of a creation whose outcome nobody knows | `journal.look_for_seconds` | 300 seconds | A real server was seen to create a key six seconds after the plugin gave up ([`contract-notes.md`](contract-notes.md)). Shorter, and a key that arrives late is an orphan |
 
+### A change of an attribute the backend keeps
+
+The journal carries a change of one attribute (*Add Attribute*, *Modify
+Attribute*, *Set Attribute*, *Adjust Attribute*, *Delete Attribute*)
+only when the backend keeps that attribute (`keeps` has it) and the
+object has a key in it
+([decision 0023](decisions/0023-an-attribute-the-backend-keeps.md)).
+Otherwise the change is one transaction of the catalogue. The rules of
+the attribute are looked at in step 1, and what they refuse never
+reaches the backend.
+
+The backend first, with `set_attributes` as the call: **the catalogue
+follows the backend.** The tests are in
+`server/kmipkit-server-core/tests/attributes.rs`.
+
+| Where it is cut | The client is told | What is left | Who repairs it | Test |
+|---|---|---|---|---|
+| Step 1 is not saved | *General Failure* | Nothing changed. The backend was not called | Nobody | `a_change_whose_intention_is_not_saved_does_not_reach_the_backend` |
+| The backend says no | Its reason | Nothing changed: not the value, not the *Last Change Date* | The request ends the row "failed" | `an_attribute_the_backend_keeps_is_changed_there_first` |
+| Nobody knows what the backend did, and it did it | *General Failure* | The backend has the new value, or none after a deletion, and the catalogue the old one. An open row | The task asks the backend (`describe_key`) and writes in the catalogue what it has of each attribute it keeps: "done" | `a_change_nobody_knows_whether_the_backend_made_is_read_from_the_backend` |
+| The same, and it did not | *General Failure* | Nothing changed. An open row | The task looks again for `look_for_seconds`, and then ends the row "failed". The client asks again | The same test |
+| The backend changed and step 3 is not saved | *General Failure* | The backend has the new value and the catalogue the old one. An open row | The task, as above | `a_change_the_catalogue_does_not_save_is_finished_by_the_task` |
+| The commit of step 3 is cut half way, and it was saved | Success | The new value in both | Nobody: the request finds it | The same test |
+
+- The row does not say which attribute was asked, nor its value: the
+  task writes every attribute the backend keeps that has one value and
+  differs.
+- An attribute the backend no longer says is deleted from the catalogue
+  only if a client may delete it.
+
 ## What it does not do yet
 
-- *Create Key Pair* and the changes of attributes: the journal has
-  their kinds, and they arrive with their operations.
+- *Create Key Pair*: the journal has its kind, and it arrives with its
+  operation.
+- An attribute the backend keeps that has several values is not changed:
+  the contract cannot say which value.
+- Nothing compares the attributes a backend keeps with the catalogue
+  unless a row is open on the object.
 - A change of state by a date is not taken to a backend that keeps
   *State*: such a backend gets no date
   ([`objects.md`](objects.md)).

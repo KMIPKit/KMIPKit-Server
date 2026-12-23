@@ -32,7 +32,7 @@ use crate::store::{Attribute, Condition, Match, Object, ObjectId, SearchKey};
 
 mod change;
 
-pub(super) use change::{Asked, At, apply};
+pub(super) use change::{Asked, At, Changed, apply};
 
 /// The version every attribute is kept in: one form, whatever the version
 /// of the request that brought it.
@@ -240,6 +240,13 @@ fn rule(tag: Tag) -> Option<&'static Rule> {
         return Some(&PART);
     }
     RULES.iter().find(|rule| rule.tag == tag)
+}
+
+/// Whether the attribute has one value at most, by its rule, and then
+/// whether a client may delete it.
+pub(super) fn single(tag: Tag) -> Option<bool> {
+    let rule = rule(tag).filter(|rule| tag != Tag::State && !rule.many)?;
+    Some(rule.delete)
 }
 
 /// The attributes a client gives for a new object, checked against the

@@ -34,6 +34,9 @@ pub use kmipkit_plugin::{
     RequestId, StateChange, Storage,
 };
 pub use kmipkit_plugin_fake::FakePlugin;
+
+mod keeper;
+pub use keeper::{Descriptions, Keeper};
 pub use kmipkit_server_core::core::{Core, Settings};
 pub use kmipkit_server_core::door::testing::Desk;
 pub use kmipkit_server_core::door::{Operations, WrittenPermissions};
@@ -48,6 +51,8 @@ pub use kmipkit_server_postgres::testing::TestCatalogue;
 pub struct Lab {
     pub catalogue: TestCatalogue,
     pub plugin: FakePlugin,
+    /// What a backend that keeps *Description* has, if this one does.
+    pub descriptions: Option<Descriptions>,
     pub settings: Settings,
     pub store: Arc<FailingStore>,
     pub cuts: Cuts,
@@ -73,11 +78,23 @@ impl Lab {
     }
 
     pub fn with(plugin: FakePlugin, settings: Settings) -> Lab {
+        Lab::built(plugin, settings, None)
+    }
+
+    /// A backend that keeps the *Description* of its keys itself.
+    pub fn keeping() -> Lab {
+        let descriptions = Some(Descriptions::default());
+        Lab::built(FakePlugin::new(), Settings::default(), descriptions)
+    }
+
+    fn built(plugin: FakePlugin, settings: Settings, descriptions: Option<Descriptions>) -> Lab {
         let catalogue = TestCatalogue::new();
-        let (store, cuts, core, desk) = started(&catalogue, &plugin, &settings);
+        let (store, cuts, core, desk) =
+            started(&catalogue, &plugin, &settings, descriptions.as_ref());
         Lab {
             catalogue,
             plugin,
+            descriptions,
             settings,
             store,
             cuts,
@@ -90,7 +107,9 @@ impl Lab {
     /// and the same backend. Nothing of the first is left but what they
     /// hold.
     pub fn restart(&mut self) {
-        let (store, cuts, core, desk) = started(&self.catalogue, &self.plugin, &self.settings);
+        let kept = self.descriptions.as_ref();
+        let (store, cuts, core, desk) =
+            started(&self.catalogue, &self.plugin, &self.settings, kept);
         (self.store, self.cuts, self.core, self.desk) = (store, cuts, core, desk);
     }
 
@@ -504,9 +523,17 @@ pub fn started(
     catalogue: &TestCatalogue,
     plugin: &FakePlugin,
     settings: &Settings,
+    descriptions: Option<&Descriptions>,
 ) -> (Arc<FailingStore>, Cuts, Arc<Core>, Desk) {
     let store = Arc::new(FailingStore::new(Box::new(catalogue.open("fake").unwrap())));
-    let backend = plugin.open(&Config::new("{}")).unwrap();
+    let mut backend = plugin.open(&Config::new("{}")).unwrap();
+    if let Some(descriptions) = descriptions {
+        let descriptions = Arc::clone(descriptions);
+        backend = Box::new(Keeper {
+            inner: backend,
+            descriptions,
+        });
+    }
     let (backend, cuts) = FailingBackend::new(backend);
     let shared: Box<dyn Store> = Box::new(Arc::clone(&store));
     let core = Arc::new(Core::new(

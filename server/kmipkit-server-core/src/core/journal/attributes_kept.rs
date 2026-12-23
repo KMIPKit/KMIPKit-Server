@@ -1,0 +1,182 @@
+//! A change of an attribute the backend keeps itself (the contract,
+//! `set_attributes` and `Capabilities::keeps`): step by step, and what
+//! settles it when a step is cut. `docs/journal.md` has each cut.
+//!
+//! The backend first, as a change of state that is no compromise
+//! (`journal/state.rs`): the intention, the backend, the catalogue. "The
+//! server calls it before it changes its catalogue": if the backend
+//! refuses, the request fails and the catalogue does not change. A row
+//! that is left open is settled by what the backend says of the key:
+//! **the catalogue follows the backend.**
+
+use kmipkit::s2c::Refusal;
+use kmipkit::spec::{Enumeration, ResultReason, Tag};
+use kmipkit_plugin::AttributeChange;
+
+use super::{
+    Asked, Core, JournalEnd, JournalEntry, JournalKind, Object, ObjectId, Saved, StoreError,
+    Stored, TENANT, Transaction, attributes, catalogue_refusal, open_row, outcome, own_context,
+    own_line, own_request, passing, told,
+};
+use crate::core::attributes::Changed;
+
+impl Core {
+    /// Changes one attribute, `tag`, of an object whose key is in a
+    /// backend that keeps that attribute.
+    ///
+    /// `wanted` looks at what the catalogue has under `id` and answers the
+    /// object as the change leaves it and what the change left of the
+    /// attribute, or why the client is refused. It is asked inside the
+    /// transaction that opens the row, and again in the one that saves
+    /// the object: no other operation has the object in between.
+    pub(in crate::core) fn journal_attribute(
+        &self,
+        asked: &Asked<'_>,
+        id: &ObjectId,
+        tag: Tag,
+        wanted: impl Fn(Option<&Stored>) -> Result<(Object, Changed), Refusal>,
+    ) -> Result<(), Refusal> {
+        let deadline = self.deadline();
+
+        // 1. The intention.
+        let first = |_: &mut dyn Transaction, stored: Option<Stored>| {
+            Ok(wanted(stored.as_ref()).and_then(|(object, changed)| {
+                let gone = || catalogue_refusal("the object changed meanwhile: ask again");
+                let key = object.key.ok_or_else(gone)?;
+                if changed.many {
+                    // The contract names a value to set and a tag to
+                    // delete: not which of several values
+                    // (`docs/contract-notes.md`).
+                    let why = "the backend keeps this attribute, and the server cannot tell it \
+                               which of several values changes";
+                    return Err(Refusal::new(ResultReason::FeatureNotSupported, why));
+                }
+                let change = match changed.value {
+                    Some(value) => AttributeChange::new(vec![value], Vec::new()),
+                    None => AttributeChange::new(Vec::new(), vec![tag]),
+                };
+                Ok(((key, change), None))
+            }))
+        };
+        let (_working, row, (key, change)) =
+            self.journal_begin(asked, id, JournalKind::Attributes, first)?;
+
+        // 2. The backend.
+        let context = asked.context(deadline);
+        let heard = self.gate.call(deadline, |backend| {
+            backend.set_attributes(&context, id, &key, &change)
+        });
+        if let Err(error) = heard {
+            return Err(self.backend_failed(asked, id, row, &error, false));
+        }
+
+        // 3. The catalogue says so, with the result and the end of the row.
+        let line = asked.line(id, Some(outcome(None)));
+        let saved = self.save(
+            |tx| {
+                let stored = tx.object(TENANT, id)?.ok_or(StoreError::NotFound)?;
+                let (object, _) = wanted(Some(&stored))
+                    .map_err(|refused| StoreError::Invalid(refused.message))?;
+                tx.replace_object(TENANT, stored.version, &object)?;
+                tx.audit(TENANT, std::slice::from_ref(&line))?;
+                tx.journal_close(TENANT, row, JournalEnd::Done, None)
+            },
+            |tx, ()| self.hold(tx, row),
+            |tx, ()| Ok(open_row(tx, id)? != Some(row)),
+        );
+        match saved {
+            Saved::Yes(()) => Ok(()),
+            Saved::No(error) | Saved::Unknown(error) => {
+                // The backend has changed and the catalogue has not. The
+                // row is open: the task reads the attribute from the
+                // backend, and the catalogue ends up saying it.
+                log::error!(
+                    "request {}: the change of an attribute of {} was not saved: {error}",
+                    asked.correlation,
+                    id.0
+                );
+                let again = self.settings.journal_interval;
+                let why = format!("the catalogue did not save the change: {error}");
+                let _ = self.transact(|tx| tx.journal_retry(TENANT, row, &why, again));
+                Err(catalogue_refusal(
+                    "the catalogue failed after the backend changed the attribute: the server \
+                     finishes it",
+                ))
+            }
+        }
+    }
+
+    /// A change of an attribute that is still open: the catalogue ends
+    /// up saying what the backend says of the attributes it keeps.
+    pub(super) fn settle_attributes(&self, entry: &JournalEntry) {
+        let id = &entry.object;
+        let stored = match self.transact(|tx| tx.object(&entry.tenant, id)) {
+            Ok(stored) => stored,
+            Err(error) => return log::warn!("the journal: {}: {error}", id.0),
+        };
+        let Some((stored, key)) = stored.and_then(|stored| {
+            let key = stored.object.key.clone()?;
+            Some((stored, key))
+        }) else {
+            let note = "the catalogue has no key for the object";
+            return self.end(entry, JournalEnd::Done, note);
+        };
+        let (request, deadline) = (own_request(), self.deadline());
+        let context = own_context(request, deadline);
+        let facts = self
+            .gate
+            .call_always(deadline, |backend| backend.describe_key(&context, id, &key));
+        let theirs = match facts {
+            Ok(facts) => facts.kept,
+            Err(error) if passing(error.kind) => return self.later(entry, &told(&error)),
+            Err(error) => return self.end(entry, JournalEnd::Failed, &told(&error)),
+        };
+
+        // Each attribute the backend keeps that has one value, as the
+        // backend has it. The row does not say which one was asked, nor
+        // what for: the journal keeps no value.
+        let mut object = stored.object;
+        let before = object.attributes.clone();
+        for tag in self.gate.capabilities().keeps.iter().copied() {
+            let Some(deletable) = attributes::single(tag) else {
+                continue;
+            };
+            let name = tag.name();
+            match theirs.iter().find(|kept| kept.tag() == tag) {
+                Some(kept) => {
+                    if let Err(refused) = attributes::set(&mut object.attributes, kept) {
+                        let note = format!("what the backend says of {name}: {}", refused.message);
+                        return self.end(entry, JournalEnd::Failed, &note);
+                    }
+                }
+                // Only what a client may delete was deleted by one.
+                None if deletable => object.attributes.retain(|row| row.name != name),
+                None => {}
+            }
+        }
+        if object.attributes == before {
+            // What the backend had before, or a change whose answer was
+            // lost and may still arrive: it is looked at again, for as
+            // long as the settings say, before nothing is the answer.
+            return if entry.open_for >= self.owned() + self.settings.journal_look_for {
+                let note = "the backend did not change the attribute";
+                self.end(entry, JournalEnd::Failed, note)
+            } else {
+                self.later(entry, "the backend has not changed the attribute yet")
+            };
+        }
+        let now = kmipkit::protocol::attributes::Attribute::LastChangeDate(attributes::now());
+        if attributes::set(&mut object.attributes, &now).is_err() {
+            return self.end(entry, JournalEnd::Failed, "the date of the change");
+        }
+        let line = own_line(request, entry, "success: finished by the journal");
+        let noted = self.transact(|tx| {
+            tx.replace_object(&entry.tenant, stored.version, &object)?;
+            tx.audit(&entry.tenant, std::slice::from_ref(&line))?;
+            tx.journal_close(&entry.tenant, entry.id, JournalEnd::Done, None)
+        });
+        if let Err(error) = noted {
+            log::warn!("the journal: {}: {error}", id.0);
+        }
+    }
+}
