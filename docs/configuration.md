@@ -229,7 +229,7 @@ Not opened yet. [`catalogue.md`](catalogue.md) describes the catalogue.
 | `schema` | `kmipkit` | The schema of the catalogue, made if it is not there. One catalogue per schema |
 | `ca_file` | none | The authorities that may have signed the certificate of PostgreSQL, in PEM. Added to those of the system. Giving it asks for TLS with a local server too |
 | `connect_timeout_seconds` | 10 | How long connecting may take |
-| `idle_connections` | 4 | How many connections stay open when nobody uses them |
+| `idle_connections` | 4 | How many connections stay open when nobody uses them. With more requests at once than this, the server opens a connection for each of the rest and is slower ([`performance.md`](performance.md)) |
 
 The connection is over TLS unless PostgreSQL is local, and no setting
 turns that off ([`catalogue.md`](catalogue.md), "Settings").

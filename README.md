@@ -97,4 +97,5 @@ PostgreSQL. [`docs/objects.md`](docs/objects.md) has what an object is
 made of, the attributes the server keeps of it, how each version of KMIP
 is told them, and the states of an object. [`docs/crypt.md`](docs/crypt.md)
 has how a client encrypts and decrypts with a key, and what it is answered
-when it may not.
+when it may not. [`docs/performance.md`](docs/performance.md) has what was
+measured.
