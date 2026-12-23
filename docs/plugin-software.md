@@ -42,6 +42,21 @@ into it.
 What an attacker gets in each case is in
 [decision 0016](decisions/0016-the-reference-and-the-master-key-of-the-software-plugin.md).
 
+## In a process of its own
+
+It is compiled into the server, and it can also run apart, as another user:
+the program `kmipkit-plugin-software`, of the package
+`kmipkit-plugin-software-process`. Then the master key is of that user and
+is not in the memory of the server. The keys a client asks for still cross
+it. All that is above holds: this is not an HSM either.
+
+It is installed as any other
+([`installation.md`](installation.md#with-systemd)): copy the unit of the
+example plugin, and change its name. It needs no `StateDirectory=`. The
+paths of the master keys in its settings are whole, and the files belong to
+its user. **The catalogue is the same either way**: the name of the plugin
+is `software` in both.
+
 ## How it keeps a key
 
 The plugin stores nothing. A key is **inside its reference**: its bytes,
