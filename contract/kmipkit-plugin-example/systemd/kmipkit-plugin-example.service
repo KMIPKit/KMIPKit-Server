@@ -1,0 +1,84 @@
+# A plugin of KMIPKit-Server, started by the system as a user of its own
+# (docs/installation.md, "With systemd"). For another plugin, copy this file
+# and change its name everywhere.
+#
+# It needs the user `kmipkit-plugin-example`, the group `kmipkit-plugin`,
+# and the number of the user of the server in /etc/kmipkit-plugin.env:
+#
+#     SERVER_USER=991
+
+[Unit]
+Description=The example plugin of KMIPKit-Server (NOT FOR PRODUCTION)
+Documentation=https://github.com/KMIPKit/KMIPKit-Server/blob/main/docs/plugin-author.md
+
+[Service]
+# It says when it listens. The server is started after that.
+Type=notify
+EnvironmentFile=/etc/kmipkit-plugin.env
+ExecStart=/usr/local/bin/kmipkit-plugin-example --socket %t/kmipkit-plugin-example/plugin.sock --server-user ${SERVER_USER}
+
+# Not the user of the server. The group is what lets the server reach the
+# socket. There is no `.socket` unit: the server would find that root listens.
+User=kmipkit-plugin-example
+Group=kmipkit-plugin
+RuntimeDirectory=kmipkit-plugin-example
+RuntimeDirectoryMode=0750
+# The folder of its keys, which is its setting `folder`.
+StateDirectory=kmipkit-plugin-example
+StateDirectoryMode=0700
+UMask=0077
+
+# The backend is opened when the server says so, and not when this starts:
+# to start again does not try a PIN again.
+Restart=on-failure
+RestartSec=5
+# It gives the calls under way 30 seconds, and 10 to its backend, and waits
+# for one that changes something. This is when that one is cut.
+TimeoutStopSec=90
+
+# Its memory has keys: none of it on a disk.
+LimitCORE=0
+MemorySwapMax=0
+MemoryZSwapMax=0
+
+# No network: the socket is a file. A plugin whose backend is in the network
+# takes these three out, and writes in IPAddressAllow= where it is.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+# Never `PrivateUsers=yes`: each side would see the other as the user 65534,
+# and refuse it.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# An HSM in this machine needs its device: `PrivateDevices=no`, with
+# `DevicePolicy=closed` and `DeviceAllow=` for it alone.
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+KeyringMode=private
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+# The name the unit of the server knows. A server has one plugin: the system
+# does not enable two with this name.
+Alias=kmipkit-plugin.service

@@ -3,7 +3,8 @@
 #
 #     docker build --file deploy/Dockerfile --tag kmipkit-server .
 #
-# It holds the program, its licence and what the program needs of Debian.
+# It holds the server, the software plugin as a program of its own, their
+# licence and what they need of Debian.
 # It has no shell, no package manager and no secret: what the server needs
 # (certificates, a master key, a password) is given to the container, or
 # made in it by `kmipkit-server lab`. NOT FOR PRODUCTION: see README.md.
@@ -17,7 +18,7 @@
 FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
 WORKDIR /source
 COPY . .
-RUN cargo build --release --locked --package kmipkit-server
+RUN cargo build --release --locked --package kmipkit-server --package kmipkit-plugin-software-process
 
 # Debian 13 with the C library, OpenSSL and no program to run. Its user is
 # `nonroot`, 65532.
@@ -28,6 +29,8 @@ LABEL org.opencontainers.image.title="KMIPKit-Server" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY LICENSE /licenses/LICENSE
 COPY --from=build /source/target/release/kmipkit-server /usr/local/bin/kmipkit-server
+# The software plugin in a process of its own, for a lab file that asks for it.
+COPY --from=build /source/target/release/kmipkit-plugin-software /usr/local/bin/kmipkit-plugin-software
 # By number, so that whatever runs the image can see that it is not root.
 USER 65532:65532
 EXPOSE 5696

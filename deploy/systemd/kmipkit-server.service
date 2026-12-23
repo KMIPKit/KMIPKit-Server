@@ -1,0 +1,69 @@
+# KMIPKit-Server with its plugin in a process of its own
+# (docs/installation.md, "With systemd"). NOT FOR PRODUCTION: see README.md.
+#
+# It needs the user `kmipkit-server` and the group `kmipkit-plugin`.
+
+[Unit]
+Description=KMIPKit-Server (NOT FOR PRODUCTION)
+Documentation=https://github.com/KMIPKit/KMIPKit-Server/blob/main/docs/installation.md
+# The plugin, whichever it is, takes this name (its `Alias=`). It is wanted
+# and not required: the server lives through a plugin that falls, and what it
+# can answer alone it goes on answering. A name that is not there is no
+# error: the PostgreSQL may be in another machine.
+Wants=kmipkit-plugin.service network-online.target
+After=kmipkit-plugin.service network-online.target postgresql.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/kmipkit-server run /etc/kmipkit-server/server.yaml
+User=kmipkit-server
+Group=kmipkit-server
+# What lets it reach the socket of the plugin.
+SupplementaryGroups=kmipkit-plugin
+UMask=0077
+
+# Only if it was killed, and not if it ended with an error: it ends so when
+# the plugin refuses its settings, and a PIN that is wrong and is tried again
+# and again locks a token.
+Restart=on-abnormal
+RestartSec=5
+TimeoutStopSec=90
+
+# Its memory has keys: none of it on a disk.
+LimitCORE=0
+MemorySwapMax=0
+MemoryZSwapMax=0
+
+# Its clients and its PostgreSQL are in the network.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Never `PrivateUsers=yes`: each side would see the other as the user 65534,
+# and refuse it.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+KeyringMode=private
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
