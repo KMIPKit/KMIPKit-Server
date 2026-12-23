@@ -54,19 +54,18 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
       # The OASIS test cases, played against the program with the software
-      # plugin: those of the Baseline Server that need no private key,
-      # SKFF-M and SKLC-M, of KMIP 2.0, 2.1 and 3.0 (the test
-      # `the_oasis_cases_of_a_symmetric_key_pass` has the list, and says
-      # which case is left out and why). The player and the cases are of KMIPKit and are not copied
-      # here (decision 0017): they are taken at this commit, after every
-      # step that looks at the whole folder.
+      # plugin: those of the Baseline Server, SKFF-M and SKLC-M, of KMIP
+      # 2.0, 2.1 and 3.0 (the test `the_oasis_cases_pass` has the list, and
+      # says which case is left out and why). The player and the cases are
+      # of KMIPKit and are not copied here (decision 0017): they are taken
+      # at this commit, after every step that looks at the whole folder.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: garaguv/KMIPKit
           ref: 85ffa4a002427e46c67b95148f6dd0f6a6d44e35
           path: kmipkit
           persist-credentials: false
-      - name: The OASIS cases of a symmetric key
+      - name: The OASIS cases
         run: |
           cargo build --manifest-path kmipkit/Cargo.toml -p kmipkit-oasis-player --locked
           export KMIPKIT_OASIS_PLAYER="$GITHUB_WORKSPACE/kmipkit/target/debug/kmipkit-oasis-player"

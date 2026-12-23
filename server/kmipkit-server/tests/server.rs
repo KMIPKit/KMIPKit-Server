@@ -546,9 +546,8 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
 
 /// The OASIS cases the server passes, of the profiles of KMIP 2.0, 2.1 and
 /// 3.0, played by `kmipkit-oasis-player` against the server with the
-/// software plugin: the Baseline Server but what registers a private key
-/// (BL-M-7, 9, 11 and 13); the twelve formats of a symmetric key, SKFF-M;
-/// and its life, SKLC-M.
+/// software plugin: the Baseline Server, BL-M; the twelve formats of a
+/// symmetric key, SKFF-M; and its life, SKLC-M.
 ///
 /// A name that ends in `{}` is played in each version, and another in its
 /// own. **SKFF-M-9-30 is not here**: it expects the answer of *Get
@@ -560,16 +559,20 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
 /// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
 /// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
 /// of the continuous integration sets both (`CONTRIBUTING.md`).
-const CASES: [&str; 26] = [
+const CASES: [&str; 30] = [
     "BL-M-1-{}",
     "BL-M-2-{}",
     "BL-M-3-{}",
     "BL-M-4-{}",
     "BL-M-5-{}",
     "BL-M-6-{}",
+    "BL-M-7-{}",
     "BL-M-8-{}",
+    "BL-M-9-{}",
     "BL-M-10-{}",
+    "BL-M-11-{}",
     "BL-M-12-{}",
+    "BL-M-13-{}",
     "BL-M-14-30",
     "SKFF-M-1-{}",
     "SKFF-M-2-{}",
@@ -655,7 +658,7 @@ fn played(only: &[String]) -> (Vec<String>, TestCatalogue, String) {
 
 #[test]
 #[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
-fn the_oasis_cases_of_a_symmetric_key_pass() {
+fn the_oasis_cases_pass() {
     let (reports, catalogue, log) = played(&CASES.map(str::to_owned));
     for (report, version) in reports.iter().zip(["20", "21", "30"]) {
         println!("{report}");

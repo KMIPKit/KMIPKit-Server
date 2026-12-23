@@ -5,7 +5,7 @@
 //!
 //! - **What is secret goes to the plugin**, in the one format of its
 //!   class: the bytes of a symmetric key, of a secret datum, of an opaque
-//!   object.
+//!   object; the PKCS#8 of a private key.
 //! - **The rest stays in the catalogue**: the object as KMIP 2.1 writes
 //!   it, without its secret. It is what [`Object::public`] holds, and here
 //!   it is called the *shell*. A certificate and a public key have
@@ -15,9 +15,18 @@
 //! registered is what it gets, item by item: its *Key Format Type*, its
 //! *Secret Data Type*, its *Opaque Data Type*.
 //!
-//! The server converts nothing yet. A key is given in the format it came
-//! in; a symmetric key also as *Raw* or as *Transparent Symmetric Key*,
-//! which are the same bytes.
+//! A key is given in the format it came in, "or any other format
+//! conversion" the server has (KMIP 2.1, section 6.1.19):
+//!
+//! - a symmetric key as *Raw* or as *Transparent Symmetric Key*, which are
+//!   the same bytes;
+//! - an RSA and a DSA key, private or public, in any of the formats of
+//!   its algorithm: the module [`keys`] has the table, and OpenSSL does
+//!   the conversion.
+//!
+//! A private key is kept as the PKCS#8 OpenSSL writes of it, whatever it
+//! came in, so what comes back is the same key and not always the same
+//! bytes: [`brought`] says what is lost.
 
 use kmipkit::protocol::Enumerated;
 use kmipkit::protocol::attributes::Attribute as Given;
@@ -25,8 +34,8 @@ use kmipkit::protocol::attributes::Digest;
 use kmipkit::protocol::objects::{KeyBlock, KeyMaterial, KeyValue, ManagedObject};
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{
-    CertificateType, DigitalSignatureAlgorithm, HashingAlgorithm, KeyFormatType, ObjectType,
-    ResultReason, Tag,
+    CertificateType, CryptographicAlgorithm, DigitalSignatureAlgorithm, HashingAlgorithm,
+    KeyCompressionType, KeyFormatType, ObjectType, ResultReason, Tag,
 };
 use kmipkit::ttlv::{self, Ttlv, Value};
 use kmipkit::{Secret, Version};
@@ -37,6 +46,8 @@ use openssl::x509::{X509, X509NameRef};
 use super::attributes::KEPT_AS;
 use super::catalogue_refusal;
 use super::operations::refusal;
+
+mod keys;
 
 /// What a *Register* brings, taken apart.
 pub(super) struct Brought {
@@ -143,10 +154,7 @@ fn plain(block: &KeyBlock) -> Result<&KeyMaterial, Refusal> {
 }
 
 fn format_not_taken(block: &KeyBlock, what: &str) -> Refusal {
-    let format = block.key_format_type;
-    not_yet(format!(
-        "this server does not register {what} in the format {format}"
-    ))
+    keys::not_taken(block.key_format_type, what)
 }
 
 /// The secret bytes of a key block, for the plugin.
@@ -175,17 +183,87 @@ fn said_by(block: &KeyBlock) -> Vec<Given> {
     said
 }
 
-/// The same key block, without its key.
+/// The same key block, without its key: nothing of the key is copied.
 fn emptied(block: &KeyBlock) -> KeyBlock {
     KeyBlock {
+        key_format_type: block.key_format_type,
+        key_compression_type: block.key_compression_type,
         key_value: None,
-        ..block.clone()
+        cryptographic_algorithm: block.cryptographic_algorithm,
+        cryptographic_length: block.cryptographic_length,
+        key_wrapping_data: block.key_wrapping_data.clone(),
     }
+}
+
+/// The same key block, with its key in this format.
+fn filled(
+    block: &KeyBlock,
+    format: Enumerated<KeyFormatType>,
+    key_material: KeyMaterial,
+) -> KeyBlock {
+    KeyBlock {
+        key_format_type: format,
+        key_value: Some(KeyValue::Plain {
+            key_material,
+            attributes: Vec::new(),
+        }),
+        ..emptied(block)
+    }
+}
+
+/// What a key block says of its key is what the key is, or the request is
+/// refused: the *Cryptographic Algorithm* and the *Cryptographic Length*
+/// are of the key (KMIP 2.1, section 3.1: "of the key contained in the
+/// Key Value field"), and the attributes of those names are set by the
+/// server (sections 4.13 and 4.15), which reads them in the key.
+fn agrees(block: &KeyBlock, algorithm: CryptographicAlgorithm, bits: i32) -> Result<(), Refusal> {
+    let algorithm = block
+        .cryptographic_algorithm
+        .is_none_or(|said| said == algorithm);
+    let length = block.cryptographic_length.is_none_or(|said| said == bits);
+    match algorithm && length {
+        true => Ok(()),
+        false => {
+            let why = "the Key Block says another algorithm or another length than its key has";
+            Err(refusal(ResultReason::InvalidField, why))
+        }
+    }
+}
+
+/// The digests of a key the server reads (KMIP 2.1, sections 4.21 and
+/// 4.26): the one of "the default KMIP Key Format Type for that type of
+/// key and the algorithm", and the one of the format it came in if that
+/// is another. `of` is the key in a format, as *Get* gives it.
+fn digests(
+    of: impl Fn(Enumerated<KeyFormatType>) -> Result<ManagedObject, Refusal>,
+    came: Enumerated<KeyFormatType>,
+    default: Enumerated<KeyFormatType>,
+) -> Result<Vec<Given>, Refusal> {
+    let one = |format| Ok::<_, Refusal>(digest(&hashed(&of(format)?)?, Some(format)));
+    let mut said = vec![one(default)?];
+    if came != default {
+        said.push(one(came)?);
+    }
+    Ok(said)
 }
 
 /// Takes apart the object of a *Register*: what is secret, for the
 /// plugin; the rest, for the catalogue; and the attributes the object
 /// itself gives.
+///
+/// A private key is read by OpenSSL and checked ([`keys::private_key`]),
+/// and what the plugin is given is the PKCS#8 OpenSSL writes of it. What
+/// that does not keep:
+///
+/// - the attributes of a *PKCS#8*, and the public key of its second
+///   version (RFC 5958);
+/// - the bytes of an encoding that is not DER, and whatever follows the
+///   key in its Byte String;
+/// - which numbers a *Transparent RSA Private Key* came with: it comes
+///   back with its eight.
+///
+/// So its *Digest* is of the key as *Get* gives it, in each format, and
+/// not of the bytes that came.
 pub(super) fn brought(object: &ManagedObject) -> Result<Brought, Refusal> {
     let mut said;
     let (secret, shell, format) = match object {
@@ -236,10 +314,35 @@ pub(super) fn brought(object: &ManagedObject) -> Result<Brought, Refusal> {
             (Some(secret), ManagedObject::OpaqueObject(shell), None)
         }
         ManagedObject::PublicKey(block) => {
-            public(block)?;
+            // The catalogue keeps it in the clear, so what cannot be seen
+            // to be public is not taken: PKCS#1 is also the format of a
+            // private key.
             let format = block.key_format_type;
-            said = said_by(block);
-            said.push(digest(&hashed(object)?, Some(format)));
+            let key = keys::public_key(format, plain(block)?)?;
+            // What the key is, whether its Key Block says it or not.
+            let mut says = emptied(block);
+            let mut default = format;
+            if let Some(key) = &key {
+                let failed = || catalogue_refusal("the server failed");
+                let algorithm = keys::algorithm_of(key).ok_or_else(failed)?;
+                agrees(block, algorithm, keys::bits_of(key))?;
+                says.cryptographic_algorithm = Some(algorithm.into());
+                says.cryptographic_length = Some(keys::bits_of(key));
+                let formats = keys::formats(algorithm, false);
+                default = (*formats.first().ok_or_else(failed)?).into();
+            }
+            said = said_by(&says);
+            // As it came, in its own format; as OpenSSL writes it, in
+            // another.
+            let in_format = |asked: Enumerated<KeyFormatType>| match &key {
+                _ if asked == format => Ok(object.clone()),
+                Some(key) => {
+                    let material = keys::public_material(key, asked)?;
+                    Ok(ManagedObject::PublicKey(filled(block, asked, material)))
+                }
+                None => Err(keys::not_given(asked)),
+            };
+            said.extend(digests(in_format, format, default)?);
             (None, object.clone(), Some(format))
         }
         ManagedObject::Certificate(certificate) => {
@@ -251,8 +354,26 @@ pub(super) fn brought(object: &ManagedObject) -> Result<Brought, Refusal> {
             said.push(digest(&certificate.certificate_value, None));
             (None, object.clone(), None)
         }
-        ManagedObject::PrivateKey(_) => {
-            return Err(not_yet("this server does not register private keys yet"));
+        ManagedObject::PrivateKey(block) => {
+            let format = block.key_format_type;
+            let key = keys::private_key(format, plain(block)?)?;
+            let failed = || catalogue_refusal("the server failed");
+            let algorithm = keys::algorithm_of(&key).ok_or_else(failed)?;
+            agrees(block, algorithm, keys::bits_of(&key))?;
+            // The shell says what the key is, whether its Key Block did
+            // or the attributes of the request.
+            let mut shell = emptied(block);
+            shell.cryptographic_algorithm = Some(algorithm.into());
+            shell.cryptographic_length = Some(keys::bits_of(&key));
+            said = said_by(&shell);
+            let in_format = |asked: Enumerated<KeyFormatType>| {
+                let material = keys::private_material(&key, asked)?;
+                Ok(ManagedObject::PrivateKey(filled(&shell, asked, material)))
+            };
+            let default = keys::formats(algorithm, true).first().ok_or_else(failed)?;
+            said.extend(digests(in_format, format, (*default).into())?);
+            let secret = Material::clear(KeyClass::Private, keys::pkcs8(&key)?);
+            (Some(secret), ManagedObject::PrivateKey(shell), Some(format))
         }
         _ => return Err(not_yet("this server does not register this type of object")),
     };
@@ -263,32 +384,6 @@ pub(super) fn brought(object: &ManagedObject) -> Result<Brought, Refusal> {
         format,
         said,
     })
-}
-
-/// Whether a key block holds a public key and nothing else. The catalogue
-/// keeps it in the clear, so what cannot be seen to be public is not
-/// taken: PKCS#1 is also the format of a private key.
-fn public(block: &KeyBlock) -> Result<(), Refusal> {
-    let is_public = match (block.key_format_type.known(), plain(block)?) {
-        (Some(KeyFormatType::Pkcs1), KeyMaterial::Bytes(der)) => {
-            openssl::rsa::Rsa::public_key_from_der_pkcs1(der).is_ok()
-        }
-        (Some(KeyFormatType::X509), KeyMaterial::Bytes(der)) => {
-            openssl::pkey::PKey::public_key_from_der(der).is_ok()
-        }
-        (
-            _,
-            KeyMaterial::TransparentRsaPublicKey { .. }
-            | KeyMaterial::TransparentDsaPublicKey { .. }
-            | KeyMaterial::TransparentDhPublicKey { .. }
-            | KeyMaterial::TransparentEcPublicKey { .. },
-        ) => true,
-        _ => false,
-    };
-    match is_public {
-        true => Ok(()),
-        false => Err(format_not_taken(block, "a public key")),
-    }
 }
 
 /// The parts of a name the certificate attributes have (KMIP 2.1,
@@ -426,18 +521,41 @@ pub(super) fn shell_of_a_new_key(
     shell_of(&ManagedObject::SymmetricKey(block)).ok()
 }
 
-/// The object a *Get* answers: the shell of the catalogue, with the
-/// secret the plugin gave poured back in, in the format the client asks
-/// for or else the one the object has.
+/// A *Get* that may be answered: the object of the catalogue, and the
+/// format it is to be given in.
+pub(super) struct Asked {
+    object: ManagedObject,
+    format: Option<Enumerated<KeyFormatType>>,
+}
+
+/// Reads what a *Get* asks of an object, before the backend is asked for
+/// anything: the format the client asks for, or else the one the object
+/// has, and the *Key Compression Type*.
 ///
-/// `secret` is `None` for an object the catalogue keeps whole.
-pub(super) fn whole(
+/// What is not secret is converted here: a public key is whole in the
+/// catalogue.
+pub(super) fn asked(
     shell: &[u8],
-    secret: Option<Material>,
-    asked: Option<Enumerated<KeyFormatType>>,
-) -> Result<ManagedObject, Refusal> {
+    format: Option<Enumerated<KeyFormatType>>,
+    compression: Option<Enumerated<KeyCompressionType>>,
+) -> Result<Asked, Refusal> {
     let failed = || catalogue_refusal("the catalogue does not have the form of this object");
     let mut object = opened(shell).ok_or_else(failed)?;
+    if let Some(asked) = compression {
+        // KMIP 2.1, section 6.1.19: it "determines the compression method
+        // for elliptic curve public keys", and the three versions say the
+        // same. This server converts no key on a curve: one is given in
+        // the compression its Key Block says it came in (section 3.1),
+        // and in no other.
+        let has = match &object {
+            ManagedObject::PublicKey(block) => block.key_compression_type,
+            _ => None,
+        };
+        if has != Some(asked) {
+            let why = "this server does not give this object in that Key Compression Type";
+            return Err(refusal(ResultReason::KeyCompressionTypeNotSupported, why));
+        }
+    }
     let has = match &object {
         ManagedObject::OpaqueObject(_) => None,
         ManagedObject::Certificate(_) => None,
@@ -451,56 +569,95 @@ pub(super) fn whole(
             Some(KeyFormatType::Raw | KeyFormatType::TransparentSymmetricKey)
         )
     };
-    let format = match (asked, has) {
+    let format = match (format, has) {
         (None, has) => has,
         (Some(asked), Some(has)) if asked == has => Some(has),
-        (Some(asked), Some(has))
-            if matches!(object, ManagedObject::SymmetricKey(_))
-                && same_bytes(asked)
-                && same_bytes(has) =>
-        {
-            Some(asked)
-        }
-        (Some(asked), _) => {
-            let why = format!("this server does not give this object in the format {asked}");
-            return Err(refusal(ResultReason::KeyFormatTypeNotSupported, why));
-        }
-    };
-    let class = match &object {
-        ManagedObject::SymmetricKey(_) => Some(KeyClass::Symmetric),
-        ManagedObject::SecretData(_) => Some(KeyClass::SecretData),
-        ManagedObject::OpaqueObject(_) => Some(KeyClass::Opaque),
-        _ => None,
-    };
-    let bytes = match (secret, class) {
-        (Some(secret), Some(class)) if secret.class == class => secret.bytes,
-        (None, None) => return Ok(object),
-        // The backend gave a key of another class, or the catalogue has a
-        // reference for an object that has no secret.
-        _ => return Err(failed()),
-    };
-    let poured = |format: Option<Enumerated<KeyFormatType>>| {
-        let key_material = match format.and_then(|format| format.known()) {
-            Some(KeyFormatType::TransparentSymmetricKey) => {
-                KeyMaterial::TransparentSymmetricKey { key: bytes.clone() }
+        (Some(asked), Some(has)) => {
+            let converted = match &mut object {
+                ManagedObject::SymmetricKey(_) => same_bytes(asked) && same_bytes(has),
+                // By the algorithm the shell has, which is the one of
+                // the key (`brought`): the key itself is not here yet.
+                ManagedObject::PrivateKey(block) => {
+                    let algorithm = block.cryptographic_algorithm.and_then(Enumerated::known);
+                    let formats = algorithm.map_or(&[][..], |it| keys::formats(it, true));
+                    asked.known().is_some_and(|asked| formats.contains(&asked))
+                }
+                ManagedObject::PublicKey(block) => {
+                    // A key the catalogue cannot read any more is one it
+                    // cannot give in another format.
+                    let key = plain(block).and_then(|material| keys::public_key(has, material));
+                    let key = key.ok().flatten().ok_or_else(|| keys::not_given(asked))?;
+                    *block = filled(block, asked, keys::public_material(&key, asked)?);
+                    true
+                }
+                _ => false,
+            };
+            match converted {
+                true => Some(asked),
+                false => return Err(keys::not_given(asked)),
             }
-            _ => KeyMaterial::Bytes(bytes.clone()),
-        };
-        Some(KeyValue::Plain {
-            key_material,
-            attributes: Vec::new(),
-        })
-    };
-    match &mut object {
-        ManagedObject::SymmetricKey(block) => {
-            block.key_format_type = format.unwrap_or(block.key_format_type);
-            block.key_value = poured(format);
         }
-        ManagedObject::SecretData(datum) => datum.key_block.key_value = poured(format),
-        ManagedObject::OpaqueObject(opaque) => opaque.opaque_data_value = bytes,
-        _ => return Err(failed()),
+        (Some(asked), None) => return Err(keys::not_given(asked)),
+    };
+    Ok(Asked { object, format })
+}
+
+impl Asked {
+    /// The object a *Get* answers: the shell of the catalogue, with the
+    /// secret the plugin gave poured back in, in the format decided.
+    ///
+    /// `secret` is `None` for an object the catalogue keeps whole.
+    pub(super) fn whole(self, secret: Option<Material>) -> Result<ManagedObject, Refusal> {
+        let failed = || catalogue_refusal("the catalogue does not have the form of this object");
+        let Asked { mut object, format } = self;
+        let class = match &object {
+            ManagedObject::SymmetricKey(_) => Some(KeyClass::Symmetric),
+            ManagedObject::PrivateKey(_) => Some(KeyClass::Private),
+            ManagedObject::SecretData(_) => Some(KeyClass::SecretData),
+            ManagedObject::OpaqueObject(_) => Some(KeyClass::Opaque),
+            _ => None,
+        };
+        let bytes = match (secret, class) {
+            (Some(secret), Some(class)) if secret.class == class => secret.bytes,
+            (None, None) => return Ok(object),
+            // The backend gave a key of another class, or the catalogue
+            // has a reference for an object that has no secret.
+            _ => return Err(failed()),
+        };
+        let poured = |format: Option<Enumerated<KeyFormatType>>| {
+            let key_material = match format.and_then(|format| format.known()) {
+                Some(KeyFormatType::TransparentSymmetricKey) => {
+                    KeyMaterial::TransparentSymmetricKey { key: bytes.clone() }
+                }
+                _ => KeyMaterial::Bytes(bytes.clone()),
+            };
+            Some(KeyValue::Plain {
+                key_material,
+                attributes: Vec::new(),
+            })
+        };
+        match &mut object {
+            ManagedObject::SymmetricKey(block) => {
+                block.key_format_type = format.unwrap_or(block.key_format_type);
+                block.key_value = poured(format);
+            }
+            ManagedObject::PrivateKey(block) => {
+                // The PKCS#8 of the contract, read by OpenSSL and written
+                // in the format decided.
+                let key = keys::of_the_backend(&bytes)?;
+                let said = block.cryptographic_algorithm.and_then(Enumerated::known);
+                if keys::algorithm_of(&key) != said {
+                    return Err(failed());
+                }
+                let format = format.unwrap_or(block.key_format_type);
+                *block = filled(block, format, keys::private_material(&key, format)?);
+            }
+            ManagedObject::SecretData(datum) => datum.key_block.key_value = poured(format),
+            ManagedObject::OpaqueObject(opaque) => opaque.opaque_data_value = bytes,
+            _ => return Err(failed()),
+        }
+        Ok(object)
     }
-    Ok(object)
 }
 
 #[cfg(test)]
@@ -562,8 +719,8 @@ mod tests {
             assert!(!contains(&brought.shell, &KEY), "{object:?}");
             assert_eq!(*brought.secret.as_ref().unwrap().bytes, KEY.to_vec());
             // And it comes back as it came.
-            let back = whole(&brought.shell, brought.secret, None).unwrap();
-            assert_eq!(back, object);
+            let back = asked(&brought.shell, None, None).unwrap();
+            assert_eq!(back.whole(brought.secret).unwrap(), object);
         }
     }
 
@@ -571,7 +728,7 @@ mod tests {
     fn a_symmetric_key_is_given_as_raw_or_transparent_and_nothing_else() {
         let brought = brought(&key(KeyFormatType::Raw)).unwrap();
         let give = |format: KeyFormatType| {
-            whole(&brought.shell, brought.secret.clone(), Some(format.into()))
+            asked(&brought.shell, Some(format.into()), None)?.whole(brought.secret.clone())
         };
         let transparent = KeyFormatType::TransparentSymmetricKey;
         assert_eq!(give(transparent).unwrap(), key(transparent));
@@ -619,16 +776,20 @@ mod tests {
         let x509 = rsa.public_key_to_der().unwrap();
         register(KeyFormatType::X509, x509).unwrap();
 
-        // A private key that says it is a public one, and bytes that say
-        // nothing.
+        // A private key that says it is a public one is not a key in
+        // that format; bytes that say nothing are of no format taken.
         let private = rsa.private_key_to_der().unwrap();
-        for (format, der) in [
-            (KeyFormatType::Pkcs1, private.clone()),
-            (KeyFormatType::X509, private),
-            (KeyFormatType::Raw, pkcs1),
+        for (format, der, reason) in [
+            (
+                KeyFormatType::Pkcs1,
+                private.clone(),
+                ResultReason::InvalidField,
+            ),
+            (KeyFormatType::X509, private, ResultReason::InvalidField),
+            (KeyFormatType::Raw, pkcs1, ResultReason::FeatureNotSupported),
         ] {
             let refused = register(format, der).err().unwrap();
-            assert_eq!(refused.reason, ResultReason::FeatureNotSupported);
+            assert_eq!(refused.reason, reason);
         }
     }
 
@@ -690,10 +851,14 @@ mod tests {
             key_value: Some(KeyValue::Wrapped(KEY.to_vec().into())),
             ..KeyBlock::raw(KEY.to_vec(), CryptographicAlgorithm::Aes, 128)
         };
-        let private = KeyBlock::new(KeyFormatType::Pkcs8, KEY.to_vec());
+        // A private key on a curve, and one in a format of another
+        // kind of key.
+        let on_a_curve = KeyBlock::new(KeyFormatType::ECPrivateKey, KEY.to_vec());
+        let raw = KeyBlock::new(KeyFormatType::Raw, KEY.to_vec());
         for object in [
             ManagedObject::SymmetricKey(wrapped),
-            ManagedObject::PrivateKey(private),
+            ManagedObject::PrivateKey(on_a_curve),
+            ManagedObject::PrivateKey(raw),
         ] {
             let refused = brought_err(&object);
             assert_eq!(refused.reason, ResultReason::FeatureNotSupported);

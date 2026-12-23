@@ -13,8 +13,8 @@ use kmipkit::protocol::operations::{
 use kmipkit::protocol::{Enumerated, Error as Unreadable, Identifier};
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{
-    CryptographicAlgorithm, CryptographicUsageMask, Enumeration, KeyFormatType, KeyWrapType,
-    ObjectType, ProtectionStorageMask, ResultReason, State, Tag, UniqueIdentifier,
+    CryptographicAlgorithm, CryptographicUsageMask, Enumeration, KeyCompressionType, KeyFormatType,
+    KeyWrapType, ObjectType, ProtectionStorageMask, ResultReason, State, Tag, UniqueIdentifier,
 };
 use kmipkit::ttlv::{Ttlv, Value};
 use kmipkit_plugin::{CreateKey, Created, ImportKey, KeyClass, KeyRef, KeySpec, ObjectId};
@@ -703,6 +703,7 @@ impl Core {
         let what = match brought.object_type {
             ObjectType::SymmetricKey => Some("a symmetric key"),
             ObjectType::PublicKey => Some("a public key"),
+            ObjectType::PrivateKey => Some("a private key"),
             _ => None,
         };
         if let Some(what) = what {
@@ -728,7 +729,9 @@ impl Core {
             Some(_) if wanted.dated && self.keeps_state() => return Err(no_dates()),
             Some(secret) => {
                 let (algorithm, size) = match secret.class {
-                    KeyClass::Symmetric => (algorithm, bits(length.unwrap_or(0))?),
+                    KeyClass::Symmetric | KeyClass::Private => {
+                        (algorithm, bits(length.unwrap_or(0))?)
+                    }
                     // A secret datum and an opaque object: any number of
                     // whole bytes, and no algorithm.
                     _ => {
@@ -798,12 +801,8 @@ impl Core {
                     let why = "this server gives no wrapped key yet";
                     return Err(refusal(ResultReason::KeyWrapTypeNotSupported, why));
                 }
-                if request.key_compression_type.is_some() {
-                    let why = "this server does not compress a public key";
-                    return Err(refusal(ResultReason::KeyCompressionTypeNotSupported, why));
-                }
                 let id = named(call, request.unique_identifier)?;
-                Ok((id, request.key_format_type))
+                Ok((id, (request.key_format_type, request.key_compression_type)))
             });
         let (id, format) = match read {
             Ok(read) => read,
@@ -834,12 +833,17 @@ impl Core {
         Ok(payload)
     }
 
-    /// What a *Get* answers, and whether the object was fresh.
+    /// What a *Get* answers, and whether the object was fresh. `format`
+    /// is the *Key Format Type* and the *Key Compression Type* the request
+    /// asks for.
     fn served(
         &self,
         call: &Call<'_>,
         object: &Object,
-        format: Option<Enumerated<KeyFormatType>>,
+        format: (
+            Option<Enumerated<KeyFormatType>>,
+            Option<Enumerated<KeyCompressionType>>,
+        ),
     ) -> Result<(Vec<Ttlv>, bool), Refusal> {
         let state = attributes::state_of(object, call.version, attributes::now())?;
         if matches!(state, Some(State::Destroyed | State::DestroyedCompromised)) {
@@ -862,6 +866,9 @@ impl Core {
         }
         let no_form = || catalogue_refusal("the catalogue does not have the form of this object");
         let shell = object.public.as_deref().ok_or_else(no_form)?;
+        // Before the backend is asked for a key: one that would not be
+        // given in the format asked for does not leave it.
+        let asked = material::asked(shell, format.0, format.1)?;
         let secret = match &object.key {
             None => None,
             Some(key) => {
@@ -884,7 +891,7 @@ impl Core {
         let response = GetResponse {
             object_type: object.object_type,
             unique_identifier: Identifier::Id(object.id.0.clone()),
-            object: material::whole(shell, secret, format)?,
+            object: asked.whole(secret)?,
             raw_ttlv: Raw::default(),
             raw_json: Raw::default(),
             raw_xml: Raw::default(),
