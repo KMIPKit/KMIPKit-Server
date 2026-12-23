@@ -172,6 +172,12 @@ impl Core {
         if capabilities.declares(Declared::Verify) {
             operations.push(Operation::SignatureVerify);
         }
+        if capabilities.declares(Declared::Mac) {
+            operations.push(Operation::Mac);
+        }
+        if capabilities.declares(Declared::VerifyMac) {
+            operations.push(Operation::MacVerify);
+        }
         // What only the catalogue answers is offered whatever the backend.
         operations.extend([
             Operation::Register,
@@ -450,6 +456,8 @@ impl Operations for Core {
             Some(Operation::Decrypt) => self.decrypt(call),
             Some(Operation::Sign) => self.sign(call),
             Some(Operation::SignatureVerify) => self.signature_verify(call),
+            Some(Operation::Mac) => self.mac(call),
+            Some(Operation::MacVerify) => self.mac_verify(call),
             // The door asks for nothing that is not in the list.
             _ => {
                 let why = format!("this server does not perform {}", call.item.operation);

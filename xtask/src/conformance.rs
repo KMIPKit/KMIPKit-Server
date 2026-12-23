@@ -33,8 +33,16 @@ const PROFILES: [(&[&str], &str); 6] = [
     (&["AKLC-M-"], "Asymmetric Key Lifecycle Server"),
     (&["CS-BC-M-"], "Basic Cryptographic Server"),
     (
-        &["CS-AC-M-1-", "CS-AC-M-2-", "CS-AC-M-3-", "CS-AC-M-8-"],
-        "Advanced Cryptographic Server, the cases of signatures",
+        &[
+            "CS-AC-M-1-",
+            "CS-AC-M-2-",
+            "CS-AC-M-3-",
+            "CS-AC-M-4-",
+            "CS-AC-M-5-",
+            "CS-AC-M-6-",
+            "CS-AC-M-8-",
+        ],
+        "Advanced Cryptographic Server, the cases of signatures and MACs",
     ),
 ];
 
@@ -215,9 +223,9 @@ yet. *Query* announces no profile.
 ## The OASIS test cases
 
 OASIS publishes test cases with each version of KMIP. These are the
-mandatory ones of five server profiles, and four of a sixth, *Advanced
-Cryptographic Server*: those of signatures. The rest of that profile is not
-played, because the server does not do it yet: MACs (CS-AC-M-4 to 6), *Hash*
+mandatory ones of five server profiles, and seven of a sixth, *Advanced
+Cryptographic Server*: those of signatures and MACs. The rest of that
+profile is not played, because the server does not do it yet: *Hash*
 (CS-AC-M-7) and encryption with RSA (CS-AC-M-OAEP). Those of KMIP 3.0 are of
 a draft.
 

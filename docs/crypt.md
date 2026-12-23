@@ -87,7 +87,8 @@ again, and destroy the old key.
 
 - The permission is for all the keys of the client in that state, until the
   file is changed and the server started again.
-- It is for *Signature Verify* too ([`signatures.md`](signatures.md)).
+- It is for *Signature Verify* and *MAC Verify* too
+  ([`signatures.md`](signatures.md)).
 - The client needs `Decrypt` in its `operations` too. The mask, the *Process
   Start Date* and the tag are checked as always.
 - **It does not guard the key.** A client that may ask *Get* is given a key

@@ -1,8 +1,10 @@
-# Key pairs and signatures
+# Key pairs, signatures and MACs
 
 What the server does when a client asks *Create Key Pair*, *Sign* or
-*Signature Verify*. The reasons are in
-[decision 0033](decisions/0033-key-pairs-and-signatures.md).
+*Signature Verify*, and [at the end](#macs) *MAC* or *MAC Verify*. The
+reasons are in decisions
+[0033](decisions/0033-key-pairs-and-signatures.md) and
+[0034](decisions/0034-macs.md).
 
 The backend makes the pair and signs, with the private key it keeps. The
 key does not leave it to be used. What each plugin has is in its own page:
@@ -118,17 +120,52 @@ same limits. The signature is in the answer to the last request. The
 signature to verify comes in any one of the requests, and the *Validity
 Indicator* is in the answer to the last.
 
+## MACs
+
+*MAC* and *MAC Verify* use one symmetric key, which stays in the backend.
+Whoever may verify with it can also make a MAC, if its mask and the
+`operations` of the client let them: **a MAC proves nothing to a third
+party**, and a signature does.
+
+**For a new key, *Create* one of `HMAC-SHA256` and 256 bits**, with *MAC
+Generate* and *MAC Verify* in its mask. It says by itself which MAC it is
+for, and does nothing else. A key of AES makes a MAC too, if the parameters
+name one, because the test cases of KMIP do it. Do not encrypt with that
+same key.
+
+- **Which key.** The table of "Which key" holds, with a *Symmetric Key*,
+  and with *MAC Generate* and *MAC Verify* in the mask. *MAC* protects, as
+  *Sign*; *MAC Verify* processes, as *Signature Verify*.
+- **Which MAC.** The one the *Cryptographic Algorithm* of the parameters
+  names, those of the request or else of the key. If they name none, the one
+  the key is of. The other fields change nothing, but for a *Hashing
+  Algorithm* that is not that of the MAC, which is refused.
+- **Data in several requests** goes as for a signature, and the *MAC Data*
+  to verify comes in any one of them.
+
+| What is wrong | The answer, in every version |
+|---|---|
+| No MAC is named, or the server or the backend does not make it: HMAC with SHA-1 or MD5, a CMAC | *Bad Cryptographic Parameters* |
+| The key is of another MAC than the parameters name | *Bad Cryptographic Parameters* |
+| ***MAC*, with a key of less than 112 bits** | *Bad Cryptographic Parameters* |
+| No *Data*; no *MAC Data* to verify | *Invalid Message* |
+
+KMIP does not have *Unsupported Cryptographic Parameters* among the errors
+of these two operations, so all of it is *Bad*. **A MAC that is not right is
+not an error**: *Success*, and *Invalid*. One that is cut short is not
+right.
+
 ## What is left of it
 
-Nothing of the data, its digest or the signature, in the catalogue or in the
-log. The audit trail has one line for each request, and two for a *Sign*
-that takes *Usage Limits*. **The line of a *Signature Verify* that answered
-*Invalid* says `success`**: it says how the operation went, and not what it
-found. A *Create Key Pair* has a line for each of its two objects.
+Nothing of the data, its digest, the signature or the MAC, in the catalogue
+or in the log. The audit trail has one line for each request, and two for a
+*Sign* or a *MAC* that takes *Usage Limits*. **The line of a *Signature
+Verify* or a *MAC Verify* that answered *Invalid* says `success`**: it says
+how the operation went, and not what it found. A *Create Key Pair* has a line for each of its two objects.
 
 ## What it does not do yet
 
 - No Ed25519, no DSA, no curve of others (secp256k1), and none of the
   algorithms after quantum computers that KMIP 3.0 names.
-- No MAC, and no encryption with RSA.
+- No CMAC, no *Hash*, and no encryption with RSA.
 - *Signature Verify* does not answer the data recovered from a signature.

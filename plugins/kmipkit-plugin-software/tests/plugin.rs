@@ -656,7 +656,7 @@ fn keys_of_every_kind_are_created() {
         symmetric(TripleDes, 112),
         symmetric(TripleDes, 192),
         symmetric(ChaCha20, 128),
-        symmetric(CryptographicAlgorithm::HmacSha256, 256),
+        symmetric(CryptographicAlgorithm::HmacSha1, 256),
         symmetric(CryptographicAlgorithm::Rsa, 2048),
         KeySpec::new(KeyClass::Symmetric, None, 256),
         KeySpec::new(KeyClass::SecretData, None, 256),
@@ -752,7 +752,7 @@ fn what_is_imported_is_what_is_exported() {
     assert_eq!(kind(answer), ErrorKind::NoSpace);
 
     // A symmetric key the plugin does not have.
-    let hmac = symmetric(CryptographicAlgorithm::HmacSha256, 256);
+    let hmac = symmetric(CryptographicAlgorithm::HmacSha1, 256);
     let answer = import(hmac, KeyClass::Symmetric, &[1; 32]);
     assert_eq!(kind(answer), ErrorKind::UnsupportedParameters);
 }

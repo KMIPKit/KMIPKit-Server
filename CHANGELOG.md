@@ -279,8 +279,7 @@ released yet.
   plugin of 0.2 does not work with a server of 0.1. A plugin in Rust is
   compiled again and changes nothing. The checker has two checks more, 12
   and 13, and holds a backend that keeps the usage mask to show it. `Debug`
-  of `Crypt` and `Crypted` no longer shows the IV and the tag. The server
-  does not ask for `mac` and `verify_mac` yet.
+  of `Crypt` and `Crypted` no longer shows the IV and the tag.
 - ***Create Key Pair*, *Sign* and *Signature Verify*** in KMIP 2.0, 2.1 and
   3.0 (decision 0033, [`docs/signatures.md`](docs/signatures.md)). The
   software plugin makes pairs of RSA (2048, 3072 and 4096 bits) and of EC
@@ -293,3 +292,8 @@ released yet.
   of those curves whose point is not on it is now refused**; before, it was
   kept without being read. *Cryptographic Domain Parameters* is an attribute
   a client gives when it makes or registers a key, and not later.
+- ***MAC* and *MAC Verify*** in KMIP 2.0, 2.1 and 3.0 (decision 0034,
+  [`docs/signatures.md`](docs/signatures.md#macs)). The software plugin has
+  HMAC with SHA-224, SHA-256, SHA-384 and SHA-512, and makes and takes keys
+  for them, from 112 to 4096 bits. A client needs `MAC` and `MACVerify`
+  among its `operations`.

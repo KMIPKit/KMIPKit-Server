@@ -220,7 +220,7 @@ impl Drop for Folder {
 const OPERATIONS: &str = "[DiscoverVersions, Query, Interop, Log, Create, Register, Get, \
     GetAttributes, GetAttributeList, AddAttribute, ModifyAttribute, SetAttribute, \
     AdjustAttribute, DeleteAttribute, Check, Locate, Activate, Revoke, Destroy, Obliterate, \
-    Encrypt, Decrypt, CreateKeyPair, Sign, SignatureVerify]";
+    Encrypt, Decrypt, CreateKeyPair, Sign, SignatureVerify, MAC, MACVerify]";
 
 /// The example of `docs/configuration.md`, as it is written there.
 fn example() -> String {
@@ -485,9 +485,9 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, the seven of the plugin and the fourteen of the
+    // Its own four, the nine of the plugin and the fourteen of the
     // catalogue.
-    assert_eq!(answer.operations.len(), 25);
+    assert_eq!(answer.operations.len(), 27);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -991,12 +991,12 @@ fn what_is_signed_is_nowhere_but_in_the_answers() {
     use kmipkit::protocol::Identifier;
     use kmipkit::protocol::attributes::{CryptographicDomainParameters, CryptographicParameters};
     use kmipkit::protocol::operations::{
-        CreateKeyPairRequest, SignRequest, SignatureVerifyRequest,
+        CreateKeyPairRequest, MacRequest, MacVerifyRequest, SignRequest, SignatureVerifyRequest,
     };
     use kmipkit::spec::{HashingAlgorithm, PaddingMethod, RecommendedCurve, ValidityIndicator};
     use openssl::hash::MessageDigest;
     use openssl::pkey::PKey;
-    use openssl::sign::Verifier;
+    use openssl::sign::{Signer, Verifier};
 
     let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
     let (server, said, mut log, port) = folder.start(&folder.served(&catalogue));
@@ -1105,9 +1105,52 @@ fn what_is_signed_is_nowhere_but_in_the_answers() {
             Err(_) => key.ec_key().unwrap().private_key().to_vec(),
         });
     }
+
+    // A MAC, with a key that is made for it and says which.
+    let usage = CryptographicUsageMask::MAC_GENERATE | CryptographicUsageMask::MAC_VERIFY;
+    let key = client.create_symmetric_key(CryptographicAlgorithm::HmacSha256, 256);
+    let key = key.cryptographic_usage_mask(usage).send().unwrap();
+    let id = key.unique_identifier;
+    client.activate(id.clone()).send().unwrap();
+    let asked = MacRequest {
+        unique_identifier: Some(id.clone()),
+        data: Some(clear.clone().into()),
+        ..MacRequest::default()
+    };
+    let mac = client.send(&asked).unwrap().mac_data.unwrap();
+    let object = client.get(id.clone()).send().unwrap().object;
+    let Some(KeyValue::Plain {
+        key_material: KeyMaterial::Bytes(secret),
+        ..
+    }) = &object.key_block().unwrap().key_value
+    else {
+        panic!("not bytes in the clear");
+    };
+    let apart = PKey::hmac(secret).unwrap();
+    let mut apart = Signer::new(MessageDigest::sha256(), &apart).unwrap();
+    assert_eq!(mac, apart.sign_oneshot_to_vec(&clear).unwrap());
+    let mut wrong = mac.clone();
+    wrong[0] ^= 1;
+    for (given, right) in [
+        (&mac, ValidityIndicator::Valid),
+        (&wrong, ValidityIndicator::Invalid),
+    ] {
+        let verify = MacVerifyRequest {
+            unique_identifier: Some(id.clone()),
+            data: Some(clear.clone().into()),
+            mac_data: Some(given.clone()),
+            ..MacVerifyRequest::default()
+        };
+        let answer = client.send(&verify).unwrap().validity_indicator;
+        assert_eq!(answer.unwrap().known(), Some(right));
+    }
+    nowhere.extend([secret.to_vec(), mac, wrong]);
+
     stop(server, said, &mut log);
     let kept = nowhere_in(&catalogue, &log, nowhere);
-    assert!(kept.contains("Signature Verify"));
+    for operation in ["Signature Verify", "MAC Verify"] {
+        assert!(kept.contains(operation), "{operation}");
+    }
 }
 
 /// Whether a client decrypts what it encrypted with a key that it then

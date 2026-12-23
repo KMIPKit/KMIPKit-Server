@@ -18,7 +18,7 @@ attributes; where they differ, this page says so.
 
 | Operation | What it does | Versions |
 |---|---|---|
-| *Create* | A new symmetric key in the backend, with the attributes the client gives | 2.0, 2.1, 3.0 |
+| *Create* | A new symmetric key in the backend, of a cipher or of a MAC, with the attributes the client gives | 2.0, 2.1, 3.0 |
 | *Create Key Pair* | A new private key in the backend, and its public key: two objects, linked. See [`signatures.md`](signatures.md) | 2.0, 2.1, 3.0 |
 | *Register* | An object made elsewhere: a symmetric key, a private key, a public key, a secret datum, an opaque object, a certificate | 2.0, 2.1, 3.0 |
 | *Get* | The object, with its secret if it has one and it may leave, in the format it came in or in another the request asks for | 2.0, 2.1, 3.0 |
