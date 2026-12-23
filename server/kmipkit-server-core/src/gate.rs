@@ -12,8 +12,10 @@
 //! - while the backend says it is down, requests are answered here too;
 //! - the rules of [`checked`], whatever the plugin did in its `open`.
 //!
-//! Nothing here can cut a call short: the plugin is in the process of the
-//! server, and the deadline is the backend's to keep (decision 0003).
+//! Nothing here can cut a call short: the deadline is the backend's to keep
+//! (decision 0003). A plugin in the process of the server may not keep it.
+//! One in a process of its own always does: it is `kmipkit-server-grpc`
+//! that waits for it, and stops at the deadline (decision 0030).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -34,9 +36,17 @@ pub struct Gate {
     inside: Mutex<u32>,
     /// Told each time one of them leaves.
     left: Condvar,
-    /// Why requests do not reach the backend, while they do not: it said
-    /// it was down, and the journal has not had its pass since.
-    closed: Mutex<Option<String>>,
+    closed: Mutex<Closed>,
+}
+
+/// Whether requests reach the backend.
+#[derive(Default)]
+struct Closed {
+    /// Why they do not, while they do not: it said it was down, and the
+    /// journal has not had its pass since.
+    why: Option<String>,
+    /// Whether it was down the last time it was asked.
+    down: bool,
 }
 
 impl Gate {
@@ -50,7 +60,7 @@ impl Gate {
             backend,
             inside: Mutex::new(0),
             left: Condvar::new(),
-            closed: Mutex::new(None),
+            closed: Mutex::default(),
         }
     }
 
@@ -79,11 +89,22 @@ impl Gate {
         deadline: Instant,
         call: impl FnOnce(&dyn Backend) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        if let Some(why) = &*lock(&self.closed) {
-            let why = format!("the backend is down, and was not called: {why}");
-            return Err(BackendError::new(ErrorKind::Unavailable, why));
+        self.closed()?;
+        self.call_always(deadline, |backend| {
+            // It may have closed while this one waited for its place.
+            self.closed()?;
+            call(backend)
+        })
+    }
+
+    fn closed(&self) -> Result<(), BackendError> {
+        match &lock(&self.closed).why {
+            None => Ok(()),
+            Some(why) => {
+                let why = format!("the backend is down, and was not called: {why}");
+                Err(BackendError::new(ErrorKind::Unavailable, why))
+            }
         }
-        self.call_always(deadline, call)
     }
 
     /// [`call`](Gate::call) for the task of the journal, which is what
@@ -121,27 +142,38 @@ impl Gate {
 
     /// Asks the backend how it is, as one more call, and remembers the
     /// answer: a backend that is down is closed to requests from now.
-    /// A backend with no room to be asked is degraded, not down.
+    /// A backend with no room to be asked is degraded, not down; but one
+    /// that was down is down until it says otherwise.
     pub fn ask_health(&self, deadline: Instant) -> Health {
-        let health = self
-            .call_always(deadline, |backend| Ok(backend.health(deadline)))
-            .unwrap_or_else(|error| Health::Degraded(error.detail));
+        let asked = self.call_always(deadline, |backend| Ok(backend.health(deadline)));
+        let mut closed = lock(&self.closed);
+        let health = match asked {
+            Ok(health) => health,
+            Err(error) if closed.down => Health::Down(error.detail),
+            Err(error) => Health::Degraded(error.detail),
+        };
+        closed.down = matches!(health, Health::Down(_));
         if let Health::Down(why) = &health {
-            *lock(&self.closed) = Some(why.clone());
+            closed.why = Some(why.clone());
         }
         health
+    }
+
+    /// Whether the backend was down the last time it was asked.
+    pub(crate) fn is_down(&self) -> bool {
+        lock(&self.closed).down
     }
 
     /// Lets requests reach the backend again. The task of the journal
     /// calls it after its pass: what a backend that was down left half
     /// done is settled before it is used again.
     pub(crate) fn reopen(&self) {
-        *lock(&self.closed) = None;
+        lock(&self.closed).why = None;
     }
 
     /// Whether requests reach the backend now.
     pub fn is_open(&self) -> bool {
-        lock(&self.closed).is_none()
+        lock(&self.closed).why.is_none()
     }
 }
 
@@ -303,6 +335,20 @@ mod tests {
             ErrorKind::Unavailable
         );
         assert_eq!(peak.load(Ordering::SeqCst), 0, "it was not called");
+        // With no room to ask it again, it is as it was.
+        std::thread::scope(|scope| {
+            let busy = scope.spawn(|| {
+                gate.call_always(soon(), |_| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    Ok(())
+                })
+            });
+            while *lock(&gate.inside) == 0 {
+                std::thread::yield_now();
+            }
+            assert!(matches!(gate.ask_health(Instant::now()), Health::Down(_)));
+            busy.join().unwrap().unwrap();
+        });
 
         // Back: but requests wait for the journal to have its pass.
         *lock(&health) = Health::Ok;

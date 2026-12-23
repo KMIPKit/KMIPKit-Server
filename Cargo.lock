@@ -560,6 +560,7 @@ dependencies = [
  "kmipkit-plugin",
  "kmipkit-plugin-fake",
  "kmipkit-server-core",
+ "kmipkit-server-grpc",
  "kmipkit-server-postgres",
  "log",
  "openssl",

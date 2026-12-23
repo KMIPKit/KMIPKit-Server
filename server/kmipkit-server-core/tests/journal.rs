@@ -900,6 +900,37 @@ fn a_backend_that_is_down_is_not_called_until_the_journal_has_had_its_pass() {
 }
 
 #[test]
+fn a_backend_that_was_down_waits_for_the_whole_journal() {
+    let lab = Lab::new();
+    lab.cuts.next("create_key", Cut::AnswerLost);
+    lab.create().unwrap_err();
+    // More rows than one pass takes: destructions of what has no key.
+    lab.catalogue
+        .client()
+        .batch_execute(
+            "INSERT INTO journal (tenant, object_id, kind, due_at) \
+             SELECT 'default', 'many-' || n, 'destroy', now() - interval '1 hour' \
+             FROM generate_series(1, 150) AS n",
+        )
+        .unwrap();
+    lab.cuts.next("health", Cut::RequestLost);
+    lab.core.pass();
+    let open = || lab.phases().iter().filter(|phase| *phase == "open").count();
+    assert_eq!((open(), lab.core.gate().is_open()), (151, false));
+
+    // The journal cannot be read: nobody knows what is open.
+    lab.store.away(true);
+    lab.core.pass();
+    assert!(!lab.core.gate().is_open());
+    lab.store.away(false);
+    lab.core.pass();
+    assert_eq!((open(), lab.core.gate().is_open()), (51, false));
+    lab.core.pass();
+    assert_eq!((open(), lab.core.gate().is_open()), (0, true));
+    lab.settled();
+}
+
+#[test]
 fn what_the_door_answers_itself_has_its_line_too() {
     let lab = Lab::new();
     let version = Version::V2_1;

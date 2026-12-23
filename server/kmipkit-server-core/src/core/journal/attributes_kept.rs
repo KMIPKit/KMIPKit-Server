@@ -14,9 +14,9 @@ use kmipkit::spec::{Enumeration, ResultReason, Tag};
 use kmipkit_plugin::AttributeChange;
 
 use super::{
-    Asked, Core, JournalEnd, JournalEntry, JournalKind, Object, ObjectId, Saved, StoreError,
-    Stored, TENANT, Transaction, attributes, catalogue_refusal, open_row, outcome, own_context,
-    own_line, own_request, passing, told,
+    AT_ONCE, Asked, Core, JournalEnd, JournalEntry, JournalKind, Object, ObjectId, Saved,
+    StoreError, Stored, TENANT, Transaction, attributes, catalogue_refusal, open_row, outcome,
+    own_context, own_line, own_request, passing, told,
 };
 use crate::core::attributes::Changed;
 
@@ -95,9 +95,8 @@ impl Core {
                     asked.correlation,
                     id.0
                 );
-                let again = self.settings.journal_interval;
                 let why = format!("the catalogue did not save the change: {error}");
-                let _ = self.transact(|tx| tx.journal_retry(TENANT, row, &why, again));
+                let _ = self.transact(|tx| tx.journal_retry(TENANT, row, &why, AT_ONCE));
                 Err(catalogue_refusal(
                     "the catalogue failed after the backend changed the attribute: the server \
                      finishes it",
@@ -128,7 +127,7 @@ impl Core {
             .call_always(deadline, |backend| backend.describe_key(&context, id, &key));
         let theirs = match facts {
             Ok(facts) => facts.kept,
-            Err(error) if passing(error.kind) => return self.later(entry, &told(&error)),
+            Err(error) if passing(error.kind) => return self.failed_for_now(entry, &error),
             Err(error) => return self.end(entry, JournalEnd::Failed, &told(&error)),
         };
 

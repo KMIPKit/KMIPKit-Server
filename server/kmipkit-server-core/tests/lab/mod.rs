@@ -50,7 +50,7 @@ pub use kmipkit_server_postgres::testing::TestCatalogue;
 /// when told.
 pub struct Lab {
     pub catalogue: TestCatalogue,
-    pub plugin: FakePlugin,
+    pub plugin: Arc<FakePlugin>,
     /// What a backend that keeps *Description* has, if this one does.
     pub descriptions: Option<Descriptions>,
     pub settings: Settings,
@@ -88,9 +88,20 @@ impl Lab {
     }
 
     fn built(plugin: FakePlugin, settings: Settings, descriptions: Option<Descriptions>) -> Lab {
+        let plugin = Arc::new(plugin);
+        Lab::reaching(Arc::clone(&plugin), &*plugin, settings, descriptions)
+    }
+
+    /// The fake backend, reached through something else.
+    pub fn reaching(
+        plugin: Arc<FakePlugin>,
+        through: &dyn Plugin,
+        settings: Settings,
+        descriptions: Option<Descriptions>,
+    ) -> Lab {
         let catalogue = TestCatalogue::new();
         let (store, cuts, core, desk) =
-            started(&catalogue, &plugin, &settings, descriptions.as_ref());
+            started(&catalogue, through, &settings, descriptions.as_ref());
         Lab {
             catalogue,
             plugin,
@@ -109,7 +120,7 @@ impl Lab {
     pub fn restart(&mut self) {
         let kept = self.descriptions.as_ref();
         let (store, cuts, core, desk) =
-            started(&self.catalogue, &self.plugin, &self.settings, kept);
+            started(&self.catalogue, &*self.plugin, &self.settings, kept);
         (self.store, self.cuts, self.core, self.desk) = (store, cuts, core, desk);
     }
 
@@ -540,7 +551,7 @@ impl Lab {
 
 pub fn started(
     catalogue: &TestCatalogue,
-    plugin: &FakePlugin,
+    plugin: &dyn Plugin,
     settings: &Settings,
     descriptions: Option<&Descriptions>,
 ) -> (Arc<FailingStore>, Cuts, Arc<Core>, Desk) {

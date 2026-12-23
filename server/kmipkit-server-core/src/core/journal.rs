@@ -27,8 +27,8 @@ use kmipkit::protocol::attributes::Attribute as Given;
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::State;
 use kmipkit_plugin::{
-    Backend, BackendError, Call as Declared, Client, Context, Created, ErrorKind, Found, KeyRef,
-    Storage,
+    Backend, BackendError, Call as Declared, Client, Context, Created, ErrorKind, Found, Health,
+    KeyRef, Storage,
 };
 
 use super::operations::name_taken;
@@ -47,6 +47,11 @@ mod state;
 /// How many rows the task takes in one pass. The rest are taken in the
 /// next: every row it takes is ended or set to be looked at later.
 const PAGE: u32 = 100;
+
+/// When the task looks at a row a request leaves to it: in its next pass.
+/// A backend that fell is not used again before that pass, so the row must
+/// be due by then.
+const AT_ONCE: Duration = Duration::ZERO;
 
 /// How often a request looks again at an object that another operation
 /// has open.
@@ -259,8 +264,7 @@ impl Core {
                     asked.correlation,
                     id.0
                 );
-                let again = self.settings.journal_interval;
-                self.transact(|tx| tx.journal_retry(TENANT, row, &told(&error), again))
+                self.transact(|tx| tx.journal_retry(TENANT, row, &told(&error), AT_ONCE))
             }
         };
         if let Err(error) = noted {
@@ -298,10 +302,7 @@ impl Core {
         let noted = self.transact(|tx| {
             match clear {
                 true => tx.journal_close(TENANT, row, JournalEnd::Failed, Some(&told(error)))?,
-                false => {
-                    let again = self.settings.journal_interval;
-                    tx.journal_retry(TENANT, row, &told(error), again)?;
-                }
+                false => tx.journal_retry(TENANT, row, &told(error), AT_ONCE)?,
             }
             tx.audit(TENANT, std::slice::from_ref(&line))
         });
@@ -377,9 +378,8 @@ impl Core {
                     asked.correlation,
                     id.0
                 );
-                let again = self.settings.journal_interval;
                 let why = format!("the catalogue did not save the destruction: {error}");
-                let _ = self.transact(|tx| tx.journal_retry(TENANT, row, &why, again));
+                let _ = self.transact(|tx| tx.journal_retry(TENANT, row, &why, AT_ONCE));
                 Err(catalogue_refusal(
                     "the catalogue failed after the key was destroyed: the server finishes it",
                 ))
@@ -482,13 +482,22 @@ impl Core {
 
     /// Settles the rows of the journal that are due: the operations no
     /// request answers for any more. Each is ended, or noted to be looked
-    /// at again later.
-    pub fn settle(&self) {
+    /// at again later. Says whether it got to the end of them: not if the
+    /// journal cannot be read, if there are more than it takes at once, or
+    /// if the backend falls meanwhile.
+    pub fn settle(&self) -> bool {
         let due = match self.transact(|tx| tx.journal_due_all_tenants(PAGE)) {
             Ok(due) => due,
-            Err(error) => return log::warn!("the journal cannot be read: {error}"),
+            Err(error) => {
+                log::warn!("the journal cannot be read: {error}");
+                return false;
+            }
         };
+        let whole = due.len() < PAGE as usize;
         for entry in due {
+            if self.gate.is_down() {
+                return false;
+            }
             let Some(_working) = self.work_on(&entry.object) else {
                 // Its request outlived the time the row was its own.
                 self.later(&entry, "a request of this server is still at it");
@@ -507,6 +516,7 @@ impl Core {
                 JournalKind::Attributes => self.settle_attributes(&entry),
             }
         }
+        whole && !self.gate.is_down()
     }
 
     /// A creation that was not answered "success": it is undone.
@@ -547,7 +557,7 @@ impl Core {
             .call_always(deadline, |backend| backend.find_key(&context, id));
         let found = match found {
             Ok(found) => found,
-            Err(error) => return self.later(entry, &told(&error)),
+            Err(error) => return self.failed_for_now(entry, &error),
         };
         if found.is_empty() {
             // Empty is what the backend has now. A creation whose answer
@@ -565,7 +575,7 @@ impl Core {
                 let note = "the key the backend made was destroyed";
                 log::info!("the journal: {}: failed: undone: {note}", id.0);
             }
-            Ok(Err(error)) if passing(error.kind) => self.later(entry, &told(&error)),
+            Ok(Err(error)) if passing(error.kind) => self.failed_for_now(entry, &error),
             Ok(Err(error)) => {
                 log::error!(
                     "a key of the object {}, which was not created, is left in the backend, \
@@ -650,7 +660,7 @@ impl Core {
                     log::warn!("the journal: {}: {error}", id.0);
                 }
             }
-            Err(error) if passing(error.kind) => self.later(entry, &told(&error)),
+            Err(error) if passing(error.kind) => self.failed_for_now(entry, &error),
             // Its last word: it did nothing. The object stays as it was.
             Err(error) => self.end(entry, JournalEnd::Failed, &told(&error)),
         }
@@ -681,6 +691,21 @@ impl Core {
     /// to 64 times.
     fn later(&self, entry: &JournalEntry, why: &str) {
         let again = self.settings.journal_interval * (1 << entry.attempts.min(6));
+        self.again(entry, why, again);
+    }
+
+    /// Notes an attempt that the backend did not let end, for an error that
+    /// may be another one [`later`](Core::later). If the backend fell, the
+    /// row is not the reason, and it does not wait: the backend is not used
+    /// again before it is looked at.
+    fn failed_for_now(&self, entry: &JournalEntry, error: &BackendError) {
+        match self.gate.ask_health(self.deadline()) {
+            Health::Down(_) => self.again(entry, &told(error), AT_ONCE),
+            _ => self.later(entry, &told(error)),
+        }
+    }
+
+    fn again(&self, entry: &JournalEntry, why: &str, again: Duration) {
         log::info!("the journal: {}: {why}", entry.object.0);
         let noted = self.transact(|tx| tx.journal_retry(&entry.tenant, entry.id, why, again));
         if let Err(error) = noted {

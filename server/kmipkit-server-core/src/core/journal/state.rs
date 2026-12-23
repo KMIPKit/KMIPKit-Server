@@ -27,9 +27,9 @@ use kmipkit::spec::{RevocationReasonCode, State};
 use kmipkit_plugin::{KeyRef, StateChange};
 
 use super::{
-    Asked, AuditLine, Core, JournalEnd, JournalEntry, JournalId, JournalKind, ObjectId, Saved,
-    StoreError, Stored, TENANT, Transaction, attributes, catalogue_refusal, outcome, own_context,
-    own_line, own_request, passing, told,
+    AT_ONCE, Asked, AuditLine, Core, JournalEnd, JournalEntry, JournalId, JournalKind, ObjectId,
+    Saved, StoreError, Stored, TENANT, Transaction, attributes, catalogue_refusal, outcome,
+    own_context, own_line, own_request, passing, told,
 };
 use crate::core::states::Change;
 
@@ -89,8 +89,7 @@ impl Core {
                         asked.correlation,
                         id.0
                     );
-                    let again = self.settings.journal_interval;
-                    self.transact(|tx| tx.journal_retry(TENANT, row, &told(error), again))
+                    self.transact(|tx| tx.journal_retry(TENANT, row, &told(error), AT_ONCE))
                 }
             };
             if let Err(error) = noted {
@@ -128,9 +127,8 @@ impl Core {
                     asked.correlation,
                     id.0
                 );
-                let again = self.settings.journal_interval;
                 let why = format!("the catalogue did not save the change of state: {error}");
-                let _ = self.transact(|tx| tx.journal_retry(TENANT, row, &why, again));
+                let _ = self.transact(|tx| tx.journal_retry(TENANT, row, &why, AT_ONCE));
                 Err(catalogue_refusal(
                     "the catalogue failed after the backend changed the state: the server \
                      finishes it",
@@ -163,7 +161,7 @@ impl Core {
                 Given::State(state) => state.known(),
                 _ => None,
             }),
-            Err(error) if passing(error.kind) => return self.later(entry, &told(&error)),
+            Err(error) if passing(error.kind) => return self.failed_for_now(entry, &error),
             Err(error) => return self.end(entry, JournalEnd::Failed, &told(&error)),
         };
         let ours = object.state.known();
@@ -183,7 +181,7 @@ impl Core {
             });
             return match heard {
                 Ok(()) => self.end(entry, JournalEnd::Done, "the backend was told"),
-                Err(error) if passing(error.kind) => self.later(entry, &told(&error)),
+                Err(error) if passing(error.kind) => self.failed_for_now(entry, &error),
                 Err(error) => {
                     // Its last word. The catalogue is the stricter of the
                     // two, and it is the one the server obeys.

@@ -213,18 +213,37 @@ impl Core {
     /// asks the backend how it is and, unless it is down, settles the rows
     /// of the journal that are due. Only then do requests reach a backend
     /// that was down: what it left half done is settled before it is used
-    /// again.
+    /// again. If the pass did not get to the end of them, the next one goes
+    /// on, and requests wait for it.
     pub fn pass(&self) -> Health {
         // Looking at the table forgets what is old in it.
         drop(self.streams());
         let health = self
             .gate
             .ask_health(Instant::now() + self.settings.call_timeout);
-        if !matches!(health, Health::Down(_)) {
-            self.settle();
+        if !matches!(health, Health::Down(_))
+            && (self.gate.is_open() || self.requests_are_over())
+            && self.settle()
+        {
             self.gate.reopen();
         }
         health
+    }
+
+    /// Waits for the requests that were changing something when the backend
+    /// fell, no longer than a call may take: until one is over, its row is
+    /// its own, and the task does not see it.
+    fn requests_are_over(&self) -> bool {
+        let working = || self.working.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = working().clone();
+        let until = Instant::now() + self.settings.call_timeout;
+        while !working().is_disjoint(&before) {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
     }
 
     /// One transaction, whole, tried again while another change wins.
