@@ -31,3 +31,4 @@ record supersedes the old one and both stay.
 | [0023](0023-an-attribute-the-backend-keeps.md) | An attribute the backend keeps | Accepted |
 | [0024](0024-the-undo-of-a-batch.md) | The undo of a batch | Accepted |
 | [0025](0025-the-formats-of-a-key.md) | The formats of a key | Accepted |
+| [0026](0026-encrypt-and-decrypt.md) | Encrypt and Decrypt | Accepted |

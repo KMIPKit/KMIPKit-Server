@@ -180,7 +180,7 @@ the only place where a key is.
 | 3DES | ECB | none or PKCS5 | none | none |
 | 3DES | CBC | none or PKCS5 | 8 bytes | none |
 | ChaCha20 | none | none | 8 or 12 bytes; the plugin chooses 12 | none |
-| ChaCha20-Poly1305 | none, or AEAD | none | 12 bytes | 16 bytes |
+| ChaCha20-Poly1305 | none, or AEAD | none | 12 bytes | 12 to 16 bytes; 16 if not said |
 
 - **To encrypt with no IV**, the plugin chooses a random one and gives it
   back. To decrypt, the IV must come in the request.
@@ -196,9 +196,9 @@ the only place where a key is.
 - **Long data in pieces** takes its parameters, its IV and its additional
   data with the first piece. The tag to check comes with the last. A piece
   that is refused ends the long data. To decrypt in pieces with GCM or
-  ChaCha20-Poly1305 gives each piece back before the tag is checked, as
-  KMIP asks: a client must not use any of it until the last piece is
-  answered well.
+  ChaCha20-Poly1305 gives each piece back before the tag is checked. The
+  server keeps those pieces, and a client gets none of them until the tag
+  has verified ([`crypt.md`](crypt.md)).
 
 ## What it answers when it refuses
 

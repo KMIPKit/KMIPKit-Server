@@ -214,6 +214,20 @@ fn read(text: &str, folder: &Path) -> Result<Config, String> {
         objects.end()?;
     }
 
+    if let Some(mut streams) = file.section("streams")? {
+        // A length of TTLV has 32 bits.
+        if let Some(bytes) = streams.number("max_bytes", u32::MAX.into())? {
+            core.stream_max_bytes = bytes as usize;
+        }
+        if let Some(seconds) = streams.number("idle_timeout_seconds", DAY)? {
+            core.stream_idle = Duration::from_secs(seconds);
+        }
+        if let Some(count) = streams.number("max_per_client", 65_536)? {
+            core.streams_per_client = count as usize;
+        }
+        streams.end()?;
+    }
+
     let log_level = match file.text("log_level")? {
         None => log::LevelFilter::Info,
         Some(level) => level

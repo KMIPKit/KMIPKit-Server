@@ -6,9 +6,9 @@ the catalogue of objects, their states and the audit trail; the plugin keeps
 the keys and does the cryptography.
 
 > **Not for production.** Do not put production keys behind it. It is a
-> laboratory server, with no external audit and one maintainer. Today it is
-> not even that: it starts, knows its clients and answers *Discover
-> Versions*, *Query*, *Interop* and *Log*, and it holds no keys yet.
+> laboratory server, with no external audit and one maintainer. Today it
+> makes, keeps, gives and destroys keys, and encrypts and decrypts with the
+> symmetric ones; it does not sign, and it is not packaged yet.
 
 Read this first:
 
@@ -88,11 +88,14 @@ on the way, and why.
 The software plugin keeps the keys in the server itself, sealed with a
 master key that lives in a file. It is not an HSM:
 [`docs/plugin-software.md`](docs/plugin-software.md) says what it does
-not protect, before anything else. The server does not load it yet.
+not protect, before anything else.
 
 The catalogue, where the server keeps what it knows of every object, is
 PostgreSQL behind an interface. [`docs/catalogue.md`](docs/catalogue.md)
 describes its tables, its settings and how to run its tests, which need a
 PostgreSQL. [`docs/objects.md`](docs/objects.md) has what an object is
 made of, the attributes the server keeps of it, how each version of KMIP
-is told them, and the states of an object.
+is told them, and the states of an object. [`docs/crypt.md`](docs/crypt.md)
+has how a client encrypts and decrypts with a key, and what it is answered
+when it may not. [`docs/performance.md`](docs/performance.md) has what was
+measured.

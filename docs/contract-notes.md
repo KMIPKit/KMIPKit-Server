@@ -685,6 +685,39 @@ is closed, so none of this changed it.
   backend imports, and the core does not read them before it calls: the
   answer would be the same.
 
+### `crypt`, when the core came to call it
+
+- **The tag of long data comes too late.** The contract gives it to the
+  plugin with the last piece; KMIP gives it to the server with the first
+  request, "this data MUST be supplied on the initial Decrypt request".
+  The core keeps it in between.
+- **A plugin gives clear data before the tag has verified.** `Crypted`
+  has no way to say that a piece is not to be used yet, and the contract
+  does not forbid to give it. The core keeps the pieces until the end
+  (decision 0026, point 10), so a plugin that waits and one that does not
+  are the same for a client.
+- **No capability says whether a backend takes long data.** One that does
+  not answers `UnsupportedParameters` to the first piece. So *Query* says
+  *Streaming Capability* true with any backend that encrypts, which may
+  not be so.
+- **Nothing tells a backend that long data is abandoned.** The core
+  forgets it after `streams.idle_timeout_seconds` and when a request
+  fails; the plugin, when its own time passes. Until then it counts
+  towards the most the plugin takes.
+- **`BadParameters` for long data that is not known** is *Invalid
+  Correlation Value* for the client: a later piece brings no parameters of
+  its own, so nothing else of it can be bad.
+- **`Debug` of `Crypt` and of `Crypted` shows the IV and the tag.** The
+  core never formats either. They should show a length, as they do of the
+  data.
+- **The text of an error of `crypt` is not written in the log.** The
+  contract asks that it has no key material and says nothing of the data.
+  The core writes the kind alone.
+- **A tag of 12 bytes with ChaCha20-Poly1305.** The cases
+  CS-BC-M-CHACHA20POLY1305-1 of KMIP 2.0 and 2.1 decrypt with the first
+  12 bytes of the tag, and that of 3.0 does not. The software plugin took
+  16 alone, and now takes 12 to 16, as with GCM.
+
 ### Different from the design
 
 - **A registered object is kept in two parts, and the catalogue has the

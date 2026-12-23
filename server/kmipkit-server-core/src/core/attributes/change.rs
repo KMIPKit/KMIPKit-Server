@@ -204,6 +204,21 @@ fn in_time(
     Ok(())
 }
 
+/// KMIP 2.1, section 4.59: the *Usage Limits* are changed and deleted
+/// "as long as Get Usage Allocation has not been performed", and their
+/// total "SHALL NOT be changed once the object begins to be used for
+/// applying cryptographic protection". What was used is what the count
+/// lacks: this server takes it itself, when it encrypts.
+fn not_used_yet(had: &Given, reasons: &Reasons) -> Result<(), Refusal> {
+    match had {
+        Given::UsageLimits(limits) if limits.count.is_some_and(|left| left != limits.total) => {
+            let why = "the object has been used, and its Usage Limits are not changed afterwards";
+            Err(refusal(reasons.read_only, why))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A first value, or one more: *Add Attribute*, and a *Set Attribute* or
 /// an *Adjust Attribute* of an attribute the object does not have.
 fn add(
@@ -246,6 +261,7 @@ fn put(
     let unreadable = || catalogue_refusal("the catalogue has an attribute the server cannot read");
     let had = read(&rows[place]).ok_or_else(unreadable)?;
     in_time(rule, &name, Some(&had), at, reasons)?;
+    not_used_yet(&had, reasons)?;
     // KMIP 3.0, sections 4.26 and 4.61: "only from True to False", and
     // of Sensitive "only from False to True". In every version here: the
     // backend made the key as it was asked, and what has been allowed to
@@ -471,6 +487,9 @@ pub(in crate::core) fn apply(
             if of_it.is_empty() {
                 let why = format!("the object has no attribute {name}");
                 return Err(refusal(ResultReason::AttributeNotFound, why));
+            }
+            for had in of_it.iter().filter_map(|place| read(&rows[*place])) {
+                not_used_yet(&had, &DELETE)?;
             }
             match value {
                 Some(value) => {

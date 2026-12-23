@@ -965,18 +965,20 @@ fn query_offers_what_the_backend_declares() {
         assert_eq!(rest, of_the_catalogue);
         of_the_backend.to_vec()
     };
+    let uses = [Operation::Encrypt, Operation::Decrypt];
+    let and_uses = |first: &[Operation]| [first, &uses].concat();
     assert_eq!(
         offered(&Lab::new()),
-        [Operation::Create, Operation::Destroy]
+        and_uses(&[Operation::Create, Operation::Destroy])
     );
     let cannot_create = Lab::declaring(|capabilities| {
         capabilities
             .supports
             .retain(|support| support.call != Call::CreateKey);
     });
-    assert_eq!(offered(&cannot_create), [Operation::Destroy]);
+    assert_eq!(offered(&cannot_create), and_uses(&[Operation::Destroy]));
     let later = Lab::declaring(|capabilities| {
         capabilities.destroy = kmipkit_plugin::DestroyKind::Scheduled;
     });
-    assert_eq!(offered(&later), [Operation::Create]);
+    assert_eq!(offered(&later), and_uses(&[Operation::Create]));
 }

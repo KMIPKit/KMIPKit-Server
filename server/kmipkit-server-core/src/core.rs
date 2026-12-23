@@ -26,11 +26,13 @@ use kmipkit_plugin::RequestId;
 // For the battery of the store, which holds a search to `state_at`.
 pub(crate) mod attributes;
 mod change;
+mod crypt;
 mod journal;
 mod locate;
 mod material;
 mod operations;
 mod states;
+mod trail;
 mod undo;
 
 /// The one tenant, while the server has one.
@@ -84,6 +86,14 @@ pub struct Settings {
     /// The *Lease Time* of every object: the longest lease the server
     /// gives, in seconds. 3600.
     pub lease_time: u32,
+    /// The most data one *Encrypt* or *Decrypt* in several requests takes,
+    /// in all of them. 16 MiB.
+    pub stream_max_bytes: usize,
+    /// How long such data waits for its next request before the server
+    /// forgets it. 60 seconds.
+    pub stream_idle: Duration,
+    /// How many of them one client may have half way. 16.
+    pub streams_per_client: usize,
 }
 
 impl Default for Settings {
@@ -95,6 +105,9 @@ impl Default for Settings {
             locate_most: 1000,
             locate_count_most: 10_000,
             lease_time: 3600,
+            stream_max_bytes: 16 << 20,
+            stream_idle: Duration::from_secs(60),
+            streams_per_client: 16,
         }
     }
 }
@@ -111,6 +124,10 @@ pub struct Core {
     /// journal is due; this says it exactly, inside one process, so that
     /// the task never calls the backend about a key while a request does.
     working: Mutex<HashSet<ObjectId>>,
+    /// The data in several requests that is half way.
+    streams: Mutex<crypt::Streams>,
+    /// The lines of the audit trail that wait to be written.
+    trail: trail::Trail,
 }
 
 impl Core {
@@ -132,6 +149,9 @@ impl Core {
                 "the backend destroys its keys later, which this server does not accept yet: \
                  Destroy is not offered"
             ),
+        }
+        if capabilities.declares(Declared::Crypt) {
+            operations.extend([Operation::Encrypt, Operation::Decrypt]);
         }
         // What only the catalogue answers is offered whatever the backend.
         operations.extend([
@@ -156,6 +176,8 @@ impl Core {
             settings,
             operations,
             working: Mutex::default(),
+            streams: Mutex::default(),
+            trail: trail::Trail::default(),
         }
     }
 
@@ -187,11 +209,14 @@ impl Core {
         }
     }
 
-    /// One pass of the task: asks the backend how it is and, unless it is
-    /// down, settles the rows of the journal that are due. Only then do
-    /// requests reach a backend that was down: what it left half done is
-    /// settled before it is used again.
+    /// One pass of the task: forgets the long data that waited too long,
+    /// asks the backend how it is and, unless it is down, settles the rows
+    /// of the journal that are due. Only then do requests reach a backend
+    /// that was down: what it left half done is settled before it is used
+    /// again.
     pub fn pass(&self) -> Health {
+        // Looking at the table forgets what is old in it.
+        drop(self.streams());
         let health = self
             .gate
             .ask_health(Instant::now() + self.settings.call_timeout);
@@ -307,9 +332,12 @@ impl Core {
     }
 
     /// Writes one line of the audit trail by itself: for what changes
-    /// nothing in the backend. What cannot be audited is refused.
+    /// nothing in the backend. What cannot be audited is refused. The
+    /// lines of the requests that end at once are written together
+    /// ([`trail`]).
     fn audit_line(&self, line: &AuditLine) -> Result<(), Refusal> {
-        self.transact(|tx| tx.audit(TENANT, std::slice::from_ref(line)))
+        self.trail
+            .write(line, |lines| self.transact(|tx| tx.audit(TENANT, lines)))
             .map_err(|error| {
                 log::error!(
                     "request {}: the audit trail cannot be written: {error}",
@@ -374,6 +402,8 @@ impl Operations for Core {
             Some(Operation::Locate) => self.locate(call),
             Some(Operation::Activate) => self.activate(call),
             Some(Operation::Revoke) => self.revoke(call),
+            Some(Operation::Encrypt) => self.encrypt(call),
+            Some(Operation::Decrypt) => self.decrypt(call),
             // The door asks for nothing that is not in the list.
             _ => {
                 let why = format!("this server does not perform {}", call.item.operation);
@@ -383,8 +413,6 @@ impl Operations for Core {
     }
 
     fn audit(&self, call: &Call<'_>, refused: Option<&Refusal>) -> Result<(), Refusal> {
-        // shortcut: one transaction for each line; written in groups when
-        // the operations that only use a key arrive and are measured.
         self.audit_line(&AuditLine {
             request: call.request,
             client: Some(call.client.to_owned()),

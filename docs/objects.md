@@ -207,8 +207,8 @@ attribute".
 | Contact Information | 4.12 | Client | One | |
 | Cryptographic Algorithm | 4.13 | Client | One | Needed by *Create*. Kept as the backend says it made the key. In a *Register*, the one of the *Key Block*, which is the one of the key where the server reads it (RSA, DSA) |
 | Cryptographic Length | 4.15 | Client | One | The same |
-| Cryptographic Parameters | 4.16 | Client | Many | Kept. No operation uses a key yet |
-| Cryptographic Usage Mask | 4.17 | Client | One | Needed by *Create*, and given to the backend |
+| Cryptographic Parameters | 4.16 | Client | Many | The first is what *Encrypt* and *Decrypt* use when the request has none ([`crypt.md`](crypt.md)) |
+| Cryptographic Usage Mask | 4.17 | Client | One | Needed by *Create*, and given to the backend. *Encrypt* and *Decrypt* obey it |
 | Deactivation Date | 4.18 | Client | One | See "The state". Refused when the backend keeps *State* |
 | Description | 4.19 | Client | One | |
 | Destroy Date | 4.20 | Server | One | When *Destroy* succeeded |
@@ -230,8 +230,8 @@ attribute".
 | Object Type | 4.36 | Server | One | |
 | Opaque Data Type | 4.37 | Server | One | The one of the opaque object |
 | Original Creation Date | 4.38 | Client, in *Register* | One | The *Initial Date* of a key the server made, where a client that gives one is answered *Attribute Read Only*. A registered object has it only if the client gives it |
-| Process Start Date | 4.40 | Client | One | Kept. No operation uses a key yet |
-| Protect Stop Date | 4.41 | Client | One | Kept. In KMIP 3.0 it moves the state. Refused when the backend keeps *State* |
+| Process Start Date | 4.40 | Client | One | Before it the key does not *Decrypt* |
+| Protect Stop Date | 4.41 | Client | One | From it on the key does not *Encrypt*. In KMIP 3.0 it moves the state. Refused when the backend keeps *State* |
 | Protection Level | 4.42 | Client | One | |
 | Protection Period | 4.43 | Client | One | |
 | Protection Storage Mask | 4.44 | Server | One | What the plugin says of itself for a key it keeps; *Software* for an object the catalogue keeps whole |
@@ -242,7 +242,7 @@ attribute".
 | Short Unique Identifier | 4.56 | Server | One | The SHA-256 of the *Unique Identifier* |
 | State | 4.57 | Server | One | See "The state" |
 | Unique Identifier | 4.58 | Server | One | A random UUID |
-| Usage Limits | 4.59 | Client | One | The count starts at the total, whatever the request says. Kept. No operation uses a key yet |
+| Usage Limits | 4.59 | Client | One | The count starts at the total, whatever the request says. *Encrypt* takes from it before it encrypts |
 | Vendor Attribute | 4.60 | Client | Many | Any *Vendor Identification* of letters, digits, `_` and `.`, but `y`, which is the server's |
 
 Any other attribute of the specification is answered *Unsupported
@@ -259,7 +259,7 @@ it once the object exists.
 
 | What a client may do | Attributes |
 |---|---|
-| Add, change and delete, at any time | Alternative Name, Comment, Contact Information, Cryptographic Parameters, Description, Key Value Location, Link, Name, Object Group, Protection Level, Protection Period, Quantum Safe, Usage Limits, a vendor attribute |
+| Add, change and delete, at any time | Alternative Name, Comment, Contact Information, Cryptographic Parameters, Description, Key Value Location, Link, Name, Object Group, Protection Level, Protection Period, Quantum Safe, a vendor attribute; and Usage Limits, until some are used |
 | Add if the object has none, and change while the state allows | Activation Date (while Pre-Active), Deactivation Date (while Pre-Active or Active), Process Start Date and Protect Stop Date (until the date arrives) |
 | Add if the object has none, and change one way | Extractable (to false), Sensitive (to true) |
 | Add if the object has none, and nothing after | Cryptographic Usage Mask, Fresh, NIST Key Type, Original Creation Date, Random Number Generator |
