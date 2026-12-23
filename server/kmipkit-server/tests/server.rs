@@ -69,12 +69,15 @@ impl Folder {
             &format!("{}\n", at.password.as_str()),
             0o600,
         );
-        let made = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"))
-            .arg("create-master-key")
-            .arg(self.path.join("master-1.key"))
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
+        let master = self.path.join("master-1.key");
+        if !master.exists() {
+            let made = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"))
+                .arg("create-master-key")
+                .arg(master)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
         let nowhere = "  host: 127.0.0.1\n  port: 1\n  database: kmipkit\n  user: kmipkit\n";
         let there = format!(
             "  host: {}\n  port: {}\n  database: {}\n  user: {}\n  schema: {}\n",
@@ -88,19 +91,21 @@ impl Folder {
     /// Starts the server and reads what it says until it listens: the
     /// server, the rest of what it will say, what it said, and its port.
     fn start(&self, configuration: &str) -> (Running, BufReader<ChildStderr>, String, u16) {
-        let mut server = self.command("run", configuration);
-        let mut server = Running(server.stderr(Stdio::piped()).spawn().unwrap());
-        let mut said = BufReader::new(server.0.stderr.take().unwrap());
-        let mut log = String::new();
-        let port = loop {
-            let mut line = String::new();
-            assert_ne!(said.read_line(&mut line).unwrap(), 0, "it ended: {log}");
-            log.push_str(&line);
-            if let Some((_, address)) = line.split_once("listening on 127.0.0.1:") {
-                break address.trim().parse::<u16>().unwrap();
-            }
-        };
-        (server, said, log, port)
+        listening(self.command("run", configuration))
+    }
+
+    /// The command of a lab on this catalogue, with what it makes in the
+    /// folder `lab`: a new lab file each time, with these lines at its end.
+    fn lab(&self, catalogue: &TestCatalogue, more: &str) -> Command {
+        let served = self.served(catalogue);
+        let (_, catalogue) = served.split_once("catalogue:\n").unwrap();
+        let (catalogue, _) = catalogue.split_once("plugin:\n").unwrap();
+        let file = format!("listen:\n  address: 127.0.0.1:0\ncatalogue:\n{catalogue}{more}");
+        self.write("lab.yaml", &file, 0o644);
+        let mut lab = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+        lab.arg("lab").arg(self.path.join("lab.yaml"));
+        lab.arg(self.path.join("lab"));
+        lab
     }
 
     /// A configuration that is valid: the client `lab`, enrolled by its
@@ -161,6 +166,23 @@ log_level: trace
         assert!(error.contains(key), "{error}");
         error
     }
+}
+
+/// Starts a server and reads what it says until it listens
+/// ([`Folder::start`]).
+fn listening(mut server: Command) -> (Running, BufReader<ChildStderr>, String, u16) {
+    let mut server = Running(server.stderr(Stdio::piped()).spawn().unwrap());
+    let mut said = BufReader::new(server.0.stderr.take().unwrap());
+    let mut log = String::new();
+    let port = loop {
+        let mut line = String::new();
+        assert_ne!(said.read_line(&mut line).unwrap(), 0, "it ended: {log}");
+        log.push_str(&line);
+        if let Some((_, address)) = line.split_once("listening on 127.0.0.1:") {
+            break address.trim().parse::<u16>().unwrap();
+        }
+    };
+    (server, said, log, port)
 }
 
 /// A server of a test. A test that fails before it stops its server does
@@ -928,183 +950,6 @@ fn what_is_encrypted_is_nowhere_but_in_the_answers() {
     }
 }
 
-/// The OASIS cases the server passes, of the profiles of KMIP 2.0, 2.1 and
-/// 3.0, played by `kmipkit-oasis-player` against the server with the
-/// software plugin: the Baseline Server, BL-M; the twelve formats of a
-/// symmetric key, SKFF-M; its life, SKLC-M; and what is encrypted with it,
-/// CS-BC-M.
-///
-/// A name that ends in `{}` is played in each version, and another in its
-/// own. **SKFF-M-9-30 is not here**: it expects the answer of *Get
-/// Attribute List* in one order and SKFF-M-10-30, 11 and 12 in another,
-/// the player compares in order, and the server answers the order of the
-/// three (decision 0022). **Nor is CS-BC-M-13-20**: it asks for a random
-/// IV and has the IV and the data of one run, where those of 2.1 and 3.0
-/// have a symbol. The profiles let that output vary (2.0, section 4.1.1),
-/// and the player does not (decision 0026).
-///
-/// The player and the cases are of the repository of KMIPKit, and neither
-/// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
-/// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
-/// of the continuous integration sets both (`CONTRIBUTING.md`).
-const CASES: [&str; 53] = [
-    "BL-M-1-{}",
-    "BL-M-2-{}",
-    "BL-M-3-{}",
-    "BL-M-4-{}",
-    "BL-M-5-{}",
-    "BL-M-6-{}",
-    "BL-M-7-{}",
-    "BL-M-8-{}",
-    "BL-M-9-{}",
-    "BL-M-10-{}",
-    "BL-M-11-{}",
-    "BL-M-12-{}",
-    "BL-M-13-{}",
-    "BL-M-14-30",
-    "SKFF-M-1-{}",
-    "SKFF-M-2-{}",
-    "SKFF-M-3-{}",
-    "SKFF-M-4-{}",
-    "SKFF-M-5-{}",
-    "SKFF-M-6-{}",
-    "SKFF-M-7-{}",
-    "SKFF-M-8-{}",
-    "SKFF-M-9-20",
-    "SKFF-M-9-21",
-    "SKFF-M-10-{}",
-    "SKFF-M-11-{}",
-    "SKFF-M-12-{}",
-    "SKLC-M-1-{}",
-    "SKLC-M-2-{}",
-    "SKLC-M-3-{}",
-    "CS-BC-M-1-{}",
-    "CS-BC-M-2-{}",
-    "CS-BC-M-3-{}",
-    "CS-BC-M-4-{}",
-    "CS-BC-M-5-{}",
-    "CS-BC-M-6-{}",
-    "CS-BC-M-7-{}",
-    "CS-BC-M-8-{}",
-    "CS-BC-M-9-{}",
-    "CS-BC-M-10-{}",
-    "CS-BC-M-11-{}",
-    "CS-BC-M-12-{}",
-    "CS-BC-M-13-21",
-    "CS-BC-M-13-30",
-    "CS-BC-M-14-{}",
-    "CS-BC-M-GCM-1-{}",
-    "CS-BC-M-GCM-2-{}",
-    "CS-BC-M-GCM-3-{}",
-    "CS-BC-M-CHACHA20-1-{}",
-    "CS-BC-M-CHACHA20-2-{}",
-    "CS-BC-M-CHACHA20-3-{}",
-    "CS-BC-M-CHACHA20-4-30",
-    "CS-BC-M-CHACHA20POLY1305-1-{}",
-];
-
-/// Plays the mandatory cases of each version whose names have one of
-/// `only`, against a server of the test: what the player said of each
-/// version, the catalogue to look at, and the log of the server.
-fn played(only: &[String]) -> (Vec<String>, TestCatalogue, String) {
-    let variable = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-    let (player, cases) = (
-        variable("KMIPKIT_OASIS_PLAYER"),
-        variable("KMIPKIT_OASIS_CASES"),
-    );
-    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
-    // Each version is played by a client of its own, as on a server of its
-    // own: a case that leaves an object behind (BL-M-4 does) leaves it to
-    // nobody that comes after, and a search of the next version does not
-    // find it.
-    let versions = [
-        ("2.0/kmip-profiles-v2.0-os", "2.0"),
-        ("2.1/kmip-profiles-v2.1-os", "2.1"),
-        ("3.0/kmip-profiles-v3.0", "3.0"),
-    ];
-    let mut configuration = folder.served(&catalogue);
-    let mut players = Vec::new();
-    for (_, version) in versions {
-        let name = format!("player-{version}");
-        let player = folder.authority.issue(&name);
-        let enrolled = format!(
-            "  - name: {name}\n    certificate_sha256: {}\n    operations: {OPERATIONS}\ncatalogue:\n",
-            player.fingerprint()
-        );
-        configuration = configuration.replace("catalogue:\n", &enrolled);
-        players.push(player.write(&folder.path, &name));
-    }
-    let (mut server, mut said, mut log, port) = folder.start(&configuration);
-    // The log is read while the cases are played: with nobody reading, the
-    // server waits at the first line that no longer fits in the pipe.
-    let reading = std::thread::spawn(move || {
-        let mut rest = String::new();
-        said.read_to_string(&mut rest).unwrap();
-        rest
-    });
-
-    let mut reports = Vec::new();
-    for ((profiles, version), (certificate, key)) in versions.into_iter().zip(&players) {
-        let mandatory = format!("{cases}/{profiles}/test-cases/kmip-v{version}/mandatory");
-        let mut play = Command::new(&player);
-        play.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
-        play.arg("--ca").arg(folder.path.join("clients-ca.pem"));
-        play.arg("--cert").arg(certificate).arg("--key").arg(key);
-        play.args(["--cases", &mandatory]);
-        for case in only {
-            play.args(["--only", &case.replace("{}", &version.replace('.', ""))]);
-        }
-        let played = play.output().unwrap();
-        let report = String::from_utf8_lossy(&played.stdout);
-        let errors = String::from_utf8_lossy(&played.stderr);
-        reports.push(format!("KMIP {version}:\n{report}{errors}"));
-    }
-    // The server is stopped before anything is said of the cases: one left
-    // running would keep the output of the test open.
-    tell_to_stop(&server);
-    log.push_str(&reading.join().unwrap());
-    assert!(server.wait().unwrap().success(), "{log}");
-    (reports, catalogue, log)
-}
-
-#[test]
-#[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
-fn the_oasis_cases_pass() {
-    let (reports, catalogue, log) = played(&CASES.map(str::to_owned));
-    for (report, version) in reports.iter().zip(["20", "21", "30"]) {
-        println!("{report}");
-        let of_it = |case: &&&str| case.ends_with("{}") || case.ends_with(version);
-        let cases = CASES.iter().filter(of_it).count();
-        let all = format!("{cases} cases: {cases} passed, 0 failed");
-        assert!(report.contains(&all), "{report}");
-    }
-    assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
-
-    // Nothing is left half done. (Several cases of the Baseline Server
-    // end with their object alive, or compromised: what is left of each
-    // is not counted.)
-    let mut sql = catalogue.client();
-    let mut count = |query: &str| -> i64 { sql.query_one(query, &[]).unwrap().get(0) };
-    assert_eq!(
-        count("SELECT count(*) FROM journal WHERE phase <> 'done'"),
-        0
-    );
-}
-
-/// Not a test: the table of what the server passes today of the
-/// mandatory cases of the first stage (the Baseline Server and the
-/// symmetric keys), for whoever writes the next piece. It prints, and
-/// fails for nothing. Run it as the test above, with `--nocapture`.
-#[test]
-#[ignore = "needs kmipkit-oasis-player and the OASIS cases, of the repository of KMIPKit"]
-fn the_oasis_cases_of_the_first_stage_are_played_and_listed() {
-    let families = ["BL-M-*", "SKLC-M-*", "SKFF-M-*", "CS-BC-M-*"];
-    let (reports, _, _) = played(&families.map(str::to_owned));
-    for report in reports {
-        println!("{report}");
-    }
-}
-
 /// What the server says when it does not start.
 fn does_not_start(folder: &Folder, configuration: &str) -> String {
     let output = folder.command("run", configuration).output().unwrap();
@@ -1132,6 +977,167 @@ fn a_catalogue_of_another_plugin_stops_the_server_before_its_plugin_is_opened() 
     // It is still the catalogue of the other.
     let wrong = catalogue.open("software").map(drop);
     assert!(matches!(wrong, Err(StoreError::WrongPlugin { .. })));
+}
+
+/// A lab needs a PostgreSQL and nothing else, and cannot be taken for a
+/// server: it says what it is each time it starts, everything it makes
+/// says so too, and its catalogue is of no other server.
+#[test]
+fn a_lab_makes_what_it_needs_and_says_that_it_is_one() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let made = folder.path.join("lab");
+    let read = |name: &str| std::fs::read(made.join(name)).unwrap();
+    let connect = |port: u16, client: &str| {
+        let tls = TlsConfig::new()
+            .ca_file(made.join("clients/test-ca.pem"))
+            .identity_files(
+                made.join(format!("clients/test-{client}.pem")),
+                made.join(format!("clients/test-{client}.key")),
+            );
+        let client = Client::builder("127.0.0.1").port(port).tls(tls);
+        client.connect().unwrap()
+    };
+
+    // The log at its least: what a lab is, is said all the same.
+    let (server, said, mut log, port) = {
+        let lab = folder.lab(&catalogue, "log_level: info\n");
+        listening(lab)
+    };
+    let mut client = connect(port, "client-1");
+    let key = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
+    let usage = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
+    let key = key.cryptographic_usage_mask(usage).send().unwrap();
+    // A client may ask for anything, and does not see another's objects.
+    let mut other = connect(port, "client-4");
+    assert!(other.get(key.unique_identifier.clone()).send().is_err());
+    stop(server, said, &mut log);
+    let notices = |log: &str| {
+        let mut lines = log.lines();
+        let first = lines.next().unwrap().to_owned();
+        assert!(first.contains("NOT FOR PRODUCTION"), "{log}");
+        let second = lines.next().unwrap();
+        assert!(second.starts_with("THIS IS A LAB."), "{log}");
+        assert!(second.contains("NEVER GIVE IT A REAL KEY"), "{log}");
+    };
+    notices(&log);
+    assert!(!log.contains("beyond this machine"), "{log}");
+
+    // Every file says that it is a test's, and so does every certificate.
+    // What is secret is for its owner alone, and the key of the authority
+    // is in no file.
+    let mut names = Vec::new();
+    for place in [made.clone(), made.join("clients")] {
+        let mode = std::fs::metadata(&place).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{place:?}");
+        for file in std::fs::read_dir(place).unwrap() {
+            let file = file.unwrap();
+            let name = file.file_name().into_string().unwrap();
+            if file.file_type().unwrap().is_dir() {
+                continue;
+            }
+            assert!(name.starts_with("test-"), "{name}");
+            if name.ends_with(".key") {
+                let mode = file.metadata().unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{name}");
+            } else {
+                let pem = std::fs::read(file.path()).unwrap();
+                let certificate = openssl::x509::X509::from_pem(&pem).unwrap();
+                for of in [certificate.subject_name(), certificate.issuer_name()] {
+                    let of = of.entries().next().unwrap().data().to_string().unwrap();
+                    assert!(of.starts_with("TEST "), "{of}");
+                }
+            }
+            names.push(name);
+        }
+    }
+    assert_eq!(names.len(), 12, "{names:?}");
+    assert!(!names.contains(&"test-ca.key".to_owned()));
+
+    // Started again, it is the same lab: the certificates its clients have
+    // still work, the key is there, and it says what it is again.
+    let (before, master) = (read("clients/test-client-1.pem"), read("test-master.key"));
+    let lab = folder.lab(&catalogue, "log_level: trace\n");
+    let (server, said, mut log, port) = listening(lab);
+    assert_eq!(read("clients/test-client-1.pem"), before);
+    let mut client = connect(port, "client-1");
+    client.get(key.unique_identifier).send().unwrap();
+    stop(server, said, &mut log);
+    notices(&log);
+    let master = String::from_utf8(master).unwrap();
+    assert!(!log.contains(master.trim()), "{log}");
+    assert!(!log.contains(&*catalogue.config().password), "{log}");
+
+    // A server that is not a lab does not open its catalogue, and a lab
+    // does not open that of a server.
+    let said = does_not_start(&folder, &folder.served(&catalogue));
+    assert!(
+        said.contains("with the plugin \"software, in a lab\""),
+        "{said}"
+    );
+    let of_a_server = TestCatalogue::new();
+    drop(of_a_server.open("software").unwrap());
+    let lab = folder.lab(&of_a_server, "").output().unwrap();
+    assert_eq!(lab.status.code(), Some(1));
+    let said = String::from_utf8(lab.stderr).unwrap();
+    assert!(said.contains("with the plugin \"software\""), "{said}");
+}
+
+#[test]
+fn a_lab_file_has_nothing_of_what_the_lab_makes() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let refused = |lab: &mut Command, why: &str| {
+        let output = lab.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(said.contains(why), "{said}");
+    };
+    for (more, why) in [
+        ("clients: []\n", "clients: a lab makes its own"),
+        ("plugin:\n  name: software\n", "plugin: a lab makes its own"),
+        ("colour: blue\n", "colour: is not a setting"),
+    ] {
+        refused(&mut folder.lab(&catalogue, more), why);
+    }
+    // Nor the files of its listener.
+    let mut lab = folder.lab(&catalogue, "");
+    let file = std::fs::read_to_string(folder.path.join("lab.yaml")).unwrap();
+    let file = file.replace("listen:\n", "listen:\n  key_file: server.key\n");
+    folder.write("lab.yaml", &file, 0o644);
+    refused(&mut lab, "listen.key_file: is not a setting");
+}
+
+/// `health` says whether a server attends, not whether a port is open, and
+/// leaves no line in the log of the server.
+#[test]
+fn health_is_a_server_that_attends_and_not_a_port_that_is_open() {
+    let health = |address: &str| {
+        let program = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+        let output = { program }.args(["health", address]).output().unwrap();
+        output.status.code()
+    };
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let quiet = folder.served(&catalogue).replace("trace", "info");
+    let (server, said, mut log, port) = folder.start(&quiet);
+    let before = log.len();
+    assert_eq!(health(&format!("127.0.0.1:{port}")), Some(0));
+    // A connection that does say something and is refused has its line.
+    let anybody = TlsConfig::new().ca_pem(folder.authority.pem());
+    let anybody = Client::builder("127.0.0.1").port(port).tls(anybody);
+    let refused = anybody
+        .connect()
+        .and_then(|mut client| client.discover_versions().send().map(drop));
+    assert!(refused.is_err());
+    stop(server, said, &mut log);
+    let lines: Vec<&str> = log[before..].lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert!(lines[0].contains("handshake failed"), "{log}");
+    assert!(lines[1].contains("stopped"), "{log}");
+
+    // Nobody there, somebody who never answers, and no address at all.
+    assert_eq!(health(&format!("127.0.0.1:{port}")), Some(1));
+    let hangs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    assert_eq!(health(&hangs.local_addr().unwrap().to_string()), Some(1));
+    assert_eq!(health("localhost"), Some(1));
 }
 
 #[test]
@@ -1258,6 +1264,8 @@ fn anything_else_on_the_command_line_is_how_to_use_it() {
         vec!["serve", "a.yaml"],
         vec!["run", "a", "b"],
         vec!["create-master-key"],
+        vec!["lab", "lab.yaml"],
+        vec!["health"],
     ] {
         let server = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
         let output = { server }.args(&arguments).output().unwrap();

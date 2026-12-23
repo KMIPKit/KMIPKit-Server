@@ -38,7 +38,7 @@ these that passed.
 | BL-M-17-30 | Users: as BL-M-15-30, and Create User (KMIP 3.0, section 6.1.13) with a password |
 | BL-M-18-30 | Users: as BL-M-15-30, and Create User (KMIP 3.0, section 6.1.13) with a certificate |
 | BL-M-19-30 | Users: as BL-M-15-30, and Create User (KMIP 3.0, section 6.1.13) with a password and a certificate |
-| BL-M-20-30 | The case and the specification disagree. After an Obliterate the case expects Item Not Found of Get Attributes, and the specification says that "any attempt to reference an object with the Unique Identifier SHALL return an Object Not Found error" (KMIP 3.0, section 6.1.41); Item Not Found is not among the errors of Get Attributes (section 6.1.26.1). The server follows the specification: every step but that one passes (decision 0020) |
+| BL-M-20-30 | The case and the specification disagree. After an Obliterate the case expects Item Not Found of Get Attributes, and the specification says of what was obliterated: "Any attempt to reference an object with the Unique Identifier SHALL return an Object Not Found error" (KMIP 3.0, section 6.1.41); Item Not Found is not among the errors of Get Attributes (section 6.1.26.1). The server follows the specification: every step but that one passes (decision 0020) |
 | BL-M-21-30 | Users: it enters as BL-M-15-30 and asks Create Group (KMIP 3.0, section 6.1.10) |
 
 The reasons are those of the files in [`conformance/`](../conformance).

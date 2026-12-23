@@ -95,3 +95,32 @@ impl Lab {
         self.0.join(format!("clients/test-{name}.pem"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificates_that_end_are_made_again_and_the_master_key_is_not() {
+        let folder = std::env::temp_dir().join(format!("kmipkit-lab-{}", std::process::id()));
+        let read = |file: PathBuf| std::fs::read(file).unwrap();
+        let lab = Lab::make(&folder).unwrap();
+        let (client, master) = (read(lab.client("client-1")), read(lab.master_key()));
+
+        // Nothing to do: nothing is touched.
+        let lab = Lab::make(&folder).unwrap();
+        assert_eq!(read(lab.client("client-1")), client);
+
+        // An authority that ended, and one that is cut short.
+        let ended = Identity::authority("TEST", (-3, -2)).unwrap();
+        for authority in [ended.certificate_pem().unwrap(), b"-----BEGIN".to_vec()] {
+            let before = read(lab.client("client-1"));
+            std::fs::write(lab.authority(), authority).unwrap();
+            let lab = Lab::make(&folder).unwrap();
+            assert_ne!(read(lab.client("client-1")), before);
+            assert!(is_valid_in(&read(lab.authority()), 30).unwrap());
+        }
+        assert_eq!(read(lab.master_key()), master);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
