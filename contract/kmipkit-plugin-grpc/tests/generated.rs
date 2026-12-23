@@ -160,7 +160,8 @@ fn every_list_of_every_answer_is_counted() {
             .find(|(name, _)| *name == reply.name())
             .unwrap();
         let mut paths = paths.clone();
-        (expected.sort(), paths.sort());
+        expected.sort();
+        paths.sort();
         assert_eq!(paths, expected, "{}", reply.name());
     }
 }
