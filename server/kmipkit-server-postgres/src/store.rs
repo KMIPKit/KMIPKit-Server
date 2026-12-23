@@ -157,9 +157,10 @@ impl Transaction for PgTransaction<'_> {
                     &fields.class,
                     &fields.format,
                     &object.public,
-                    &fields.dates[0],
-                    &fields.dates[1],
-                    &fields.dates[2],
+                    &fields.beside[0],
+                    &fields.beside[1],
+                    &fields.beside[2],
+                    &fields.beside[3],
                 ],
             );
             done.map_err(error)?;
@@ -218,9 +219,10 @@ impl Transaction for PgTransaction<'_> {
                     &fields.class,
                     &fields.format,
                     &object.public,
-                    &fields.dates[0],
-                    &fields.dates[1],
-                    &fields.dates[2],
+                    &fields.beside[0],
+                    &fields.beside[1],
+                    &fields.beside[2],
+                    &fields.beside[3],
                 ],
             );
             if changed.map_err(error)? == 0 {
@@ -473,21 +475,24 @@ struct Fields<'a> {
     key: Option<&'a [u8]>,
     class: Option<&'static str>,
     format: Option<i64>,
-    /// The dates that move its state by themselves, in the order of
-    /// [`DATES`]: the earliest of each, if it has any.
-    dates: [Option<i64>; 3],
+    /// What a search asks of the object itself, in the order of
+    /// [`BESIDE`]: the least number of each, if it has any.
+    beside: [Option<i64>; 4],
 }
 
-/// The attributes whose date moves the state of an object (KMIP 2.1,
-/// section 4.57; 3.0, section 4.67), by the names the core gives their
-/// rows, which are those of the specification. The catalogue keeps the
-/// three beside the state, in the columns of its second schema change,
-/// for a search by the state of now
-/// ([`StateAt`](kmipkit_server_core::store::StateAt)).
-const DATES: [Tag; 3] = [
+/// The attributes the catalogue keeps beside the state of an object too,
+/// in the columns of its second schema change, by the names the core
+/// gives their rows, which are those of the specification: the dates
+/// that move the state by themselves (KMIP 2.1, section 4.57; 3.0,
+/// section 4.67), for a search by the state of now
+/// ([`StateAt`](kmipkit_server_core::store::StateAt)), and the mask of
+/// [`Search::usage`]. A search by them reads one row for each object, and
+/// no attribute.
+const BESIDE: [Tag; 4] = [
     Tag::ActivationDate,
     Tag::DeactivationDate,
     Tag::ProtectStopDate,
+    Tag::CryptographicUsageMask,
 ];
 
 impl<'a> Fields<'a> {
@@ -528,9 +533,9 @@ impl<'a> Fields<'a> {
             key: object.key.as_ref().map(|key| key.0.as_slice()),
             class,
             format: object.format.map(|format| i64::from(format.value())),
-            dates: DATES.map(|date| {
+            beside: BESIDE.map(|kept| {
                 let of_it = object.attributes.iter().filter_map(|attribute| {
-                    match (&attribute.key, attribute.name == date.name()) {
+                    match (&attribute.key, attribute.name == kept.name()) {
                         (SearchKey::Number(number), true) => Some(*number),
                         _ => None,
                     }
@@ -667,6 +672,10 @@ impl Sought {
             ]);
             s.push_str(sql::FIND_STATE_AT);
         }
+        if let Some(usage) = &search.usage {
+            find_part(s, v, sql::FIND_USAGE, usage);
+            find_part(s, v, sql::FIND_USAGE_IS, usage);
+        }
         if let Some(id) = &search.id {
             find_part(s, v, sql::FIND_ID, &id.0);
         }
@@ -686,32 +695,12 @@ impl Sought {
                     find_part(s, v, sql::FIND_FROM, from);
                     find_part(s, v, sql::FIND_TO, to);
                 }
-                Match::Bits(bits) => {
-                    find_part(s, v, sql::FIND_BITS, bits);
-                    find_part(s, v, sql::FIND_BITS_ARE, bits);
-                }
                 Match::Whole(value) => find_part(s, v, sql::FIND_WHOLE, value),
                 _ => return Err(unknown("kind of comparison")),
             }
             s.push(')');
         }
         Ok(statement)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The second schema change fills the three columns from the
-    /// attributes of these very names.
-    #[test]
-    fn the_dates_of_the_schema_are_those_the_store_writes() {
-        let change = include_str!("../migrations/0002_search.sql");
-        for date in DATES {
-            let named = format!("a.name = '{}')", date.name());
-            assert_eq!(change.matches(&named).count(), 1, "{named}");
-        }
     }
 }
 
@@ -903,5 +892,21 @@ fn why_not(client: &mut Client, exists: &str, key: &[&(dyn ToSql + Sync)]) -> St
         Ok(Some(_)) => StoreError::Conflict,
         Ok(None) => StoreError::NotFound,
         Err(failure) => error(failure),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The second schema change fills the four columns from the
+    /// attributes of these very names.
+    #[test]
+    fn the_columns_of_the_schema_are_filled_as_the_store_writes_them() {
+        let change = include_str!("../migrations/0002_search.sql");
+        for date in BESIDE {
+            let named = format!("a.name = '{}')", date.name());
+            assert_eq!(change.matches(&named).count(), 1, "{named}");
+        }
     }
 }

@@ -227,6 +227,12 @@ fn asked(
                     possible &= search.state_at.replace(at).is_none_or(|other| other == at);
                 }
             },
+            // "A matching candidate object has all of the bits set in its
+            // mask that are set in the requested mask, but MAY have
+            // additional bits set": two masks ask for the bits of both.
+            Given::CryptographicUsageMask(mask) => {
+                *search.usage.get_or_insert(0) |= i64::from(mask.bits());
+            }
             other => match attributes::sought(other)? {
                 (condition, Some(date)) => {
                     match dates.iter_mut().find(|(name, _)| *name == condition.name) {
@@ -302,8 +308,12 @@ mod tests {
     #[test]
     fn a_mask_asks_for_its_bits_and_a_structure_for_itself() {
         let mask = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
-        let found = conditions(&[Given::CryptographicUsageMask(mask)]);
-        assert_eq!(found[0].1, Match::Bits(i64::from(mask.bits())));
+        let sign = Given::CryptographicUsageMask(CryptographicUsageMask::SIGN);
+        let both = [Given::CryptographicUsageMask(mask), sign];
+        let (_, search) = read(&both, Version::V2_1).unwrap();
+        let bits = (mask | CryptographicUsageMask::SIGN).bits();
+        assert_eq!(search.usage, Some(i64::from(bits)));
+        assert!(search.conditions.is_empty());
         let found = conditions(&[Given::Sensitive(true), Given::CryptographicLength(256)]);
         assert_eq!(found[0].1, Match::Number(1));
         assert_eq!(found[1].1, Match::Number(256));

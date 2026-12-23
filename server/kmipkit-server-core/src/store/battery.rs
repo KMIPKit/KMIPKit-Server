@@ -571,14 +571,19 @@ pub fn a_search_matches_every_condition(opener: &Opener<'_>) {
         )]),
         ["c", "b", "a"]
     );
-    assert_eq!(
-        found(&[condition("Cryptographic Usage Mask", Match::Bits(0b0011))]),
-        ["c", "a"]
-    );
-    assert_eq!(
-        found(&[condition("Cryptographic Usage Mask", Match::Bits(0b0100))]),
-        ["c", "b"]
-    );
+    // Every bit of a mask, and any other. "d" has no mask: no bit.
+    let usage = |usage: i64| {
+        let usage = Some(usage);
+        let search = Search {
+            usage,
+            ..search(&[])
+        };
+        self::found(&*store, &search)
+    };
+    assert_eq!(usage(0b0011), ["c", "a"]);
+    assert_eq!(usage(0b0100), ["c", "b"]);
+    assert_eq!(usage(0b1000), [""; 0]);
+    assert_eq!(usage(0), ["c", "b", "a"]);
     // Every condition, not any.
     assert_eq!(
         found(&[
@@ -822,6 +827,25 @@ pub fn a_search_counts_the_state_as_the_dates_say(opener: &Opener<'_>) {
     object.attributes.clear();
     change(store, |t| t.replace_object(TENANT, 4, &object)).unwrap();
     assert!(is(State::PreActive));
+    // And a mask that is changed, in the same way.
+    let has = |usage| {
+        let (id, usage) = (Some(first.clone()), Some(usage));
+        find_all(
+            store,
+            TENANT,
+            &Search {
+                id,
+                usage,
+                ..search(&[])
+            },
+        )
+        .len()
+            == 1
+    };
+    assert!(!has(0b0001));
+    object.attributes = vec![number("Cryptographic Usage Mask", 0b0110)];
+    change(store, |t| t.replace_object(TENANT, 5, &object)).unwrap();
+    assert!(has(0b0100) && has(0b0110) && !has(0b0001) && !has(0b0111));
 }
 
 /// Text that looks like a statement is stored and found as the text it is.

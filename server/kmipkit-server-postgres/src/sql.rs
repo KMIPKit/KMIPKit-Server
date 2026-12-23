@@ -16,8 +16,8 @@ pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE";
 pub(crate) const INSERT_OBJECT: &str = "\
     INSERT INTO objects \
         (tenant, id, object_type, state, owner, key_ref, key_class, key_format, public_part, \
-        activation_date, deactivation_date, protect_stop_date) \
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+        activation_date, deactivation_date, protect_stop_date, usage_mask) \
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
 
 pub(crate) const INSERT_ATTRIBUTE: &str = "\
     INSERT INTO attributes (tenant, object_id, position, name, value, text_key, number_key) \
@@ -36,7 +36,8 @@ pub(crate) const OBJECT_EXISTS: &str = "SELECT 1 FROM objects WHERE tenant = $1 
 pub(crate) const UPDATE_OBJECT: &str = "\
     UPDATE objects SET version = version + 1, object_type = $4, state = $5, owner = $6, \
         key_ref = $7, key_class = $8, key_format = $9, public_part = $10, \
-        activation_date = $11, deactivation_date = $12, protect_stop_date = $13 \
+        activation_date = $11, deactivation_date = $12, protect_stop_date = $13, \
+        usage_mask = $14 \
     WHERE tenant = $1 AND id = $2 AND version = $3";
 
 pub(crate) const DELETE_ATTRIBUTES: &str =
@@ -72,6 +73,10 @@ pub(crate) const FIND_STATE_AT: &str = "\
             AND (o.deactivation_date <= $3 OR ($8 AND o.protect_stop_date <= $3)) THEN $7 \
         WHEN o.state = $5 THEN $6 \
         ELSE o.state END = $4";
+/// The two together, with the mask in both parameters: `mask & asked =
+/// asked`. A mask that is not there has no bit.
+pub(crate) const FIND_USAGE: &str = " AND coalesce(o.usage_mask, 0) & $";
+pub(crate) const FIND_USAGE_IS: &str = " = $";
 /// Each followed by the number of its parameter.
 pub(crate) const FIND_ID: &str = " AND o.id = $";
 pub(crate) const FIND_TYPE: &str = " AND o.object_type = $";
@@ -87,9 +92,6 @@ pub(crate) const FIND_TEXT: &str = " AND a.text_key = $";
 pub(crate) const FIND_NUMBER: &str = " AND a.number_key = $";
 pub(crate) const FIND_FROM: &str = " AND a.number_key >= $";
 pub(crate) const FIND_TO: &str = " AND a.number_key <= $";
-/// The two together, with the mask in both parameters: `number & mask = mask`.
-pub(crate) const FIND_BITS: &str = " AND a.number_key & $";
-pub(crate) const FIND_BITS_ARE: &str = " = $";
 pub(crate) const FIND_WHOLE: &str = " AND a.value = $";
 /// The most recently created first. `seq` is of one object alone, so the
 /// order is whole, and the pages of a search do not overlap.

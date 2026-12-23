@@ -941,6 +941,7 @@ fn query_offers_what_the_backend_declares() {
         Operation::Register,
         Operation::Get,
         Operation::GetAttributes,
+        Operation::Locate,
         Operation::Activate,
         Operation::Revoke,
         Operation::Obliterate,

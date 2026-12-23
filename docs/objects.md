@@ -305,7 +305,7 @@ the request names, the most recently created first
 | *Object Class Mask* (3.0) | Every object of this server is a User object: a mask without it finds nothing |
 
 - ***Located Items*** is how many objects the whole search finds,
-  whatever the page. The server counts up to a number, 100000 unless the
+  whatever the page. The server counts up to a number, 10000 unless the
   operator says another, and a search that finds more does not say it.
 - **Pages do not overlap**, and an object that is created or removed
   between two of them moves the ones after it by one.

@@ -63,7 +63,7 @@ what a search needs.
 | Table | What it holds |
 |---|---|
 | `meta` | One row: the name of the plugin the catalogue was made with |
-| `objects` | One row per object: identifier, tenant, version, type, state, owner, the reference of the plugin, the class of the key, the format it was registered in, its public part, and the three dates that move its state |
+| `objects` | One row per object: identifier, tenant, version, type, state, owner, the reference of the plugin, the class of the key, the format it was registered in, its public part, and what a search asks of the object itself: the three dates that move its state, and its usage mask |
 | `attributes` | One row per value of an attribute: its name, the whole value as the core encodes it, and what a search compares, a text or a number |
 | `journal` | One row per operation that changes something in the backend: the object, the kind, the phase (`open`, `done`, `failed`, `undone`), the attempts, the last error, when it was opened and when it is due |
 | `audit` | One row per line: when, the number of the request, the tenant, the client, the operation, the object and the outcome. Rows are added and never changed |
@@ -83,9 +83,10 @@ what a search needs.
   asked, and writes nothing. A search by the state of now counts it the
   same way, in the statement, from the three dates the row has beside
   the state: `activation_date`, `deactivation_date` and
-  `protect_stop_date`. The store writes them whenever it writes the
-  object, the earliest of its attributes of each of those names: the one
-  thing it knows of the attributes it keeps.
+  `protect_stop_date`. The row has the *Cryptographic Usage Mask* too,
+  `usage_mask`, which a search asks some bits of. The store writes the
+  four whenever it writes the object, the least number of its attributes
+  of each of those names: all it knows of the attributes it keeps.
 - **A date is a number**, as KMIP counts it. Every date KMIP can write
   fits, which is not true of the date type of PostgreSQL.
 - **The journal has one open row per object.** A second operation on the
@@ -132,9 +133,9 @@ A reference is still not shown: no error and no log holds one.
 - **Whose.** The objects of the owners it names, and no other, found or
   counted. A search that names no owner finds nothing.
 - **What.** Any of: this very object; a type; the states the last
-  operation may have left; the state of now (`StateAt`); and a condition
-  for each attribute, on its text, on its number (equal, between two, or
-  with every bit of a mask) or on its whole value.
+  operation may have left; the state of now (`StateAt`); the bits its
+  usage mask must have; and a condition for each attribute, on its text,
+  on its number (equal, or between two) or on its whole value.
 - **How many.** A limit, always, and how many of the first to leave out.
   The order is that of creation, the most recent first, and no two
   objects share a place in it: pages do not overlap.
@@ -249,8 +250,8 @@ With the feature `testing`:
 
 - No report of the journal: rows that failed are in the table and nothing
   lists them.
-- No index for a search by a state or a type that few objects have: it
-  reads every object of the tenant.
+- No index for a search by a state, a type or a mask that few objects
+  have: it reads every object of the owner.
 - A search of the objects of several owners reads all it finds before it
   answers a page.
 - A statement is prepared each time it runs.

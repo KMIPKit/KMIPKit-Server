@@ -150,7 +150,7 @@ released yet.
   Mask*. A client finds its own objects and is told nothing of the
   others, not how many there are. A search by *State* finds what *Get
   Attributes* says, dates counted. No search reads the whole catalogue:
-  it answers 1000 identifiers at most and counts up to 100000, which the
+  it answers 1000 identifiers at most and counts up to 10000, which the
   new block `locate` of the configuration changes. The catalogue has its
   second schema change, which the server applies when it starts. A
   client needs `Locate` among its `operations` (decision 0021, and "A

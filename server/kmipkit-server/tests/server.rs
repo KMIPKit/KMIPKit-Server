@@ -84,10 +84,10 @@ impl Folder {
 
     /// Starts the server and reads what it says until it listens: the
     /// server, the rest of what it will say, what it said, and its port.
-    fn start(&self, configuration: &str) -> (Child, BufReader<ChildStderr>, String, u16) {
+    fn start(&self, configuration: &str) -> (Running, BufReader<ChildStderr>, String, u16) {
         let mut server = self.command("run", configuration);
-        let mut server = server.stderr(Stdio::piped()).spawn().unwrap();
-        let mut said = BufReader::new(server.stderr.take().unwrap());
+        let mut server = Running(server.stderr(Stdio::piped()).spawn().unwrap());
+        let mut said = BufReader::new(server.0.stderr.take().unwrap());
         let mut log = String::new();
         let port = loop {
             let mut line = String::new();
@@ -157,6 +157,28 @@ log_level: trace
         let error = self.validate(configuration).expect("it is not valid");
         assert!(error.contains(key), "{error}");
         error
+    }
+}
+
+/// A server of a test. A test that fails before it stops its server does
+/// not leave it running: it is killed here.
+struct Running(Child);
+
+impl Running {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.wait()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // One that has ended already is not there to kill.
+        self.0.kill().ok();
+        self.0.wait().ok();
     }
 }
 
@@ -385,7 +407,7 @@ fn connect(folder: &Folder, port: u16) -> Client {
     client.connect().unwrap()
 }
 
-fn tell_to_stop(server: &Child) {
+fn tell_to_stop(server: &Running) {
     let kill = Command::new("kill")
         .arg("-TERM")
         .arg(server.id().to_string())
@@ -394,7 +416,7 @@ fn tell_to_stop(server: &Child) {
 }
 
 /// Tells the server to stop, and reads the rest of what it says.
-fn stop(mut server: Child, mut said: BufReader<ChildStderr>, log: &mut String) {
+fn stop(mut server: Running, mut said: BufReader<ChildStderr>, log: &mut String) {
     tell_to_stop(&server);
     said.read_to_string(log).unwrap();
     assert!(server.wait().unwrap().success(), "{log}");
@@ -410,8 +432,8 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, the two of the plugin and the six of the catalogue.
-    assert_eq!(answer.operations.len(), 12);
+    // Its own four, the two of the plugin and the seven of the catalogue.
+    assert_eq!(answer.operations.len(), 13);
     client
         .log("a line\nERROR and a second, forged")
         .send()

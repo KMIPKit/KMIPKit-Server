@@ -61,7 +61,7 @@ pub struct Settings {
     /// when the client names no *Maximum Items*. 1000.
     pub locate_most: u32,
     /// Up to how many objects a *Locate* counts to say its *Located
-    /// Items*. A search that finds more does not say how many. 100000.
+    /// Items*. A search that finds more does not say how many. 10000.
     pub locate_count_most: u32,
 }
 
@@ -72,7 +72,7 @@ impl Default for Settings {
             journal_interval: Duration::from_secs(5),
             journal_look_for: Duration::from_secs(300),
             locate_most: 1000,
-            locate_count_most: 100_000,
+            locate_count_most: 10_000,
         }
     }
 }

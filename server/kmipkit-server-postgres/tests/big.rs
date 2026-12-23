@@ -17,28 +17,40 @@ use kmipkit::spec::{Enumeration, ObjectType, State, Tag};
 use kmipkit_server_core::store::{Condition, Match, Search, StateAt, Store};
 use kmipkit_server_postgres::testing::TestCatalogue;
 
+/// Up to how many objects a search is counted: one more than the default
+/// of the server.
+const COUNTED: u32 = 10_001;
+
+/// The mask of an object, and its algorithm, by its number.
+const MASK: &str = "CASE WHEN i % 50 = 0 THEN 3 ELSE 12 END";
+const ALGORITHM: &str = "CASE WHEN i % 1000 = 5 THEN 2 ELSE 3 END";
+
 /// The time of the catalogue: half of its Activation Dates have come.
 fn now(objects: i64) -> i64 {
     objects / 2
 }
 
 /// Objects numbered from 1, three of four of `alice` and the others of
-/// `bob`, each with six attributes: a name of its own, a group of a
+/// `bob`, each with seven attributes: a name of its own, a group of a
 /// thousand, its Activation Date, which is its number, a mask, another
-/// date and a comment. One in a hundred
-/// thousand is a certificate; seven in ten are Pre-Active, two Active and
-/// one Destroyed, and one in two hundred and fifty thousand Compromised.
+/// date, a comment and an algorithm, which is the same for all but one in
+/// a thousand. One in a hundred thousand is a certificate; seven in ten
+/// are Pre-Active, two Active and one Destroyed, and one in two hundred
+/// and fifty thousand Compromised.
 fn fill(catalogue: &TestCatalogue, objects: i64) {
     let number = |state: State| i64::from(state.value());
     let mut client = catalogue.client();
     let filled = client.execute(
-        "INSERT INTO objects (tenant, id, object_type, state, owner, activation_date) \
+        &format!(
+            "INSERT INTO objects (tenant, id, object_type, state, owner, activation_date, \
+            usage_mask) \
          SELECT 'default', 'big-' || i, \
-            CASE WHEN i % 100000 = 0 THEN $2::bigint ELSE $3::bigint END, \
+            CASE WHEN i % 100000 = 7 THEN $2::bigint ELSE $3::bigint END, \
             CASE WHEN i % 250000 = 1 THEN $4::bigint WHEN i % 10 < 7 THEN $5::bigint \
                 WHEN i % 10 < 9 THEN $6::bigint ELSE $7::bigint END, \
-            CASE WHEN i % 4 = 0 THEN 'bob' ELSE 'alice' END, i \
-         FROM generate_series(1, $1::bigint) AS i",
+            CASE WHEN i % 4 = 0 THEN 'bob' ELSE 'alice' END, i, {MASK} \
+         FROM generate_series(1, $1::bigint) AS i"
+        ),
         &[
             &objects,
             &i64::from(ObjectType::Certificate.value()),
@@ -54,14 +66,10 @@ fn fill(catalogue: &TestCatalogue, objects: i64) {
         (0_i64, "Name", "'key-' || i", "NULL"),
         (1, "x:group", "'group-' || (i % 1000)", "NULL"),
         (2, Tag::ActivationDate.name(), "NULL", "i"),
-        (
-            3,
-            "Cryptographic Usage Mask",
-            "NULL",
-            "CASE WHEN i % 50 = 0 THEN 3 ELSE 12 END",
-        ),
+        (3, "Cryptographic Usage Mask", "NULL", MASK),
         (4, "Initial Date", "NULL", "i"),
         (5, "Comment", "NULL", "NULL"),
+        (6, "Cryptographic Algorithm", "NULL", ALGORITHM),
     ] {
         // The two columns are texts of this file, not values of anybody.
         let statement = format!(
@@ -93,7 +101,7 @@ fn a_search_in_a_big_catalogue() {
     fill(&catalogue, objects);
     println!(
         "{objects} objects, {} rows of attributes: filled in {:.0?}",
-        objects * 6,
+        objects * 7,
         begun.elapsed()
     );
 
@@ -170,7 +178,7 @@ fn a_search_in_a_big_catalogue() {
             None,
         ),
         (
-            "by a type ten objects are of",
+            "by a type few objects are of",
             alice(&|s| s.object_type = Some(ObjectType::Certificate.into())),
             None,
         ),
@@ -184,7 +192,40 @@ fn a_search_in_a_big_catalogue() {
         ),
         (
             "by a mask one object in fifty has",
-            alice(&|s| s.conditions = vec![by("Cryptographic Usage Mask", Match::Bits(3))]),
+            alice(&|s| s.usage = Some(3)),
+            Some(1000),
+        ),
+        (
+            "by a mask nobody has",
+            alice(&|s| s.usage = Some(16)),
+            Some(0),
+        ),
+        (
+            "by the algorithm nearly all have",
+            alice(&|s| s.conditions = vec![by("Cryptographic Algorithm", Match::Number(3))]),
+            Some(1000),
+        ),
+        (
+            "by the algorithm one in a thousand has",
+            alice(&|s| s.conditions = vec![by("Cryptographic Algorithm", Match::Number(2))]),
+            None,
+        ),
+        (
+            "by that algorithm and the mask most have",
+            alice(&|s| {
+                s.conditions = vec![by("Cryptographic Algorithm", Match::Number(3))];
+                s.usage = Some(4);
+            }),
+            Some(1000),
+        ),
+        (
+            "by that algorithm, in a group of a thousand",
+            alice(&|s| {
+                s.conditions = vec![
+                    by("Cryptographic Algorithm", Match::Number(3)),
+                    by("x:group", Match::Text("group-7".to_owned())),
+                ];
+            }),
             None,
         ),
         (
@@ -212,7 +253,7 @@ fn a_search_in_a_big_catalogue() {
         let count = || {
             let mut transaction = store.begin().unwrap();
             transaction
-                .count_objects("default", &search, 100_001)
+                .count_objects("default", &search, COUNTED)
                 .unwrap() as usize
         };
         let (found, first) = timed(&find);
@@ -224,6 +265,6 @@ fn a_search_in_a_big_catalogue() {
         if let Some(expected) = expected {
             assert_eq!(found, expected, "{what}");
         }
-        assert!(found <= 1000 && counted <= 100_001);
+        assert!(found <= 1000 && counted <= COUNTED as usize);
     }
 }

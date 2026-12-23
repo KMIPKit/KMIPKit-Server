@@ -22,7 +22,7 @@ use kmipkit::protocol::Identifier;
 use kmipkit::protocol::attributes::{Attribute as Given, VendorAttribute};
 use kmipkit::protocol::operations::AttributeReference;
 use kmipkit::s2c::Refusal;
-use kmipkit::spec::{Enumeration, Mask, ResultReason, State, Tag};
+use kmipkit::spec::{Enumeration, ResultReason, State, Tag};
 use kmipkit::ttlv::{self, Value};
 
 use super::catalogue_refusal;
@@ -219,9 +219,6 @@ fn as_kept(attribute: &Given) -> (Given, Option<Tag>) {
 /// it is one, which a second one makes a range.
 ///
 /// - A text and a number are compared whole. A *Name* is its text.
-/// - A *Cryptographic Usage Mask* asks for its bits: "a matching candidate
-///   object has all of the bits set in its mask that are set in the
-///   requested mask, but MAY have additional bits set".
 /// - A structure is compared whole, as it is kept.
 ///
 /// An attribute this server keeps of no object is refused, *Invalid
@@ -251,11 +248,10 @@ pub(super) fn sought(attribute: &Given) -> Result<(Condition, Option<i64>), Refu
         Some(Value::DateTime(date)) => Some(date),
         _ => None,
     };
-    let matches = match (&attribute, row.key) {
-        (Given::CryptographicUsageMask(mask), _) => Match::Bits(mask.bits().into()),
-        (_, SearchKey::Text(text)) => Match::Text(text),
-        (_, SearchKey::Number(number)) => Match::Number(number),
-        (_, _) => Match::Whole(row.value),
+    let matches = match row.key {
+        SearchKey::Text(text) => Match::Text(text),
+        SearchKey::Number(number) => Match::Number(number),
+        _ => Match::Whole(row.value),
     };
     let name = row.name;
     Ok((Condition { name, matches }, date))

@@ -82,36 +82,50 @@ open:
    attributes, inside the condition, and PostgreSQL planned it badly:
    with twenty thousand objects it took 150 ms, and it grew faster than
    the catalogue. With the dates in the row the state of now is an
-   expression over one row. These three names are the one thing the
-   store knows of the attributes it keeps.
+   expression over one row.
+9. **So is the *Cryptographic Usage Mask*** (`usage_mask`), which a
+   search does not compare whole: it asks for some of its bits.
+   PostgreSQL has no count of how many rows have a bit, takes it for few,
+   and with a mask and an algorithm together, which is what a client asks
+   for, it read every object of the catalogue: 17 seconds with a million.
+   In the row of the object the mask is a filter of the objects the
+   search is walking already. These four names are all the store knows
+   of the attributes it keeps.
 
 ### The size
 
-9. **Every search has a limit.** The store takes no search without one.
+10. **Every search has a limit.** The store takes no search without one.
    A *Locate* answers at most `locate.maximum_items` identifiers (1000
    unless told), which is also what it answers when the request names no
    *Maximum Items*: "the server ... MAY impose an internal maximum limit
    due to resource limitations". A client that wants the rest asks for
    the next page with *Offset Items*.
-10. **The order is whole**: by the number the catalogue gives an object
+11. **The order is whole**: by the number the catalogue gives an object
     when it is created, the most recent first. Two pages of one search
     share no object. An object created or removed between two pages moves
     the ones after it by one: a page is of a moment, and the specification
     has no cursor.
-11. ***Located Items* is counted up to a number**,
-    `locate.count_up_to` (100000 unless told). A search that finds more
+12. ***Located Items* is counted up to a number**,
+    `locate.count_up_to` (10000 unless told). A search that finds more
     does not say how many: "a server MAY elect to omit this value from
     the Response if it is unable or unwilling to determine the total
     count". A page that is not full is the last one, and its count is not
-    asked of the catalogue at all.
-12. **One index more**: `objects_by_owner (tenant, owner, seq)`, which a
+    asked of the catalogue at all. Counting is what a search of a value
+    most objects have costs most, so the number is not large.
+13. **One index more**: `objects_by_owner (tenant, owner, seq)`, which a
     search of one owner walks backwards and leaves at its limit. A search
-    by the text of an attribute, a *Name* or a vendor attribute, starts
-    from the index of texts the catalogue had.
+    by a value few objects have, a *Name* or a vendor attribute, starts
+    from the indexes of texts and numbers the catalogue had.
+14. **PostgreSQL is told that a value belongs to its attribute**
+    (`CREATE STATISTICS` on the name of an attribute with its number, and
+    with its text). Which of the two ways above is the fast one depends
+    on how many objects have the value, and PostgreSQL counted the values
+    of all the attributes together: 256 is the length of half the keys
+    and the date of none.
 
 ### What a client sends
 
-13. **No text of a client is part of a statement.** The search is put
+15. **No text of a client is part of a statement.** The search is put
     together from the constants of `sql.rs` and the numbers of its
     parameters, and every value is a parameter: the tenant, the owners,
     the name of the attribute and what it is compared with. The battery
@@ -120,18 +134,44 @@ open:
 
 ## Measured
 
-With a million objects and six million rows of attributes, in the
-PostgreSQL 18 of the tests (a container with 512 MB), on the machine
-where it was written; three of four objects belong to the client that
-asks. `cargo test -p kmipkit-server-postgres --test big -- --ignored
+With a million objects and seven million rows of attributes, 2.5 GB, in
+the PostgreSQL 18 of the tests: a container with 512 MB of memory and
+128 MB of shared buffers, so that most of the catalogue is read from the
+disk the first time. Three of four objects belong to the client that
+asks. Each search answers 1000 identifiers at most, and is counted up to
+10001. `cargo test -p kmipkit-server-postgres --test big -- --ignored
 --nocapture` repeats it.
 
-MEASURED
+| A search | Found | The first time | Again | Counted |
+|---|---|---|---|---|
+| By a name one object has | 1 | 89 ms | 3 ms | 5 ms |
+| By a name nobody has | 0 | 2 ms | 1 ms | 1 ms |
+| By the name of an object of another | 0 | 4 ms | 2 ms | 1 ms |
+| By a vendor attribute a thousand have | 1000 | 260 ms | 11 ms | 9 ms |
+| With no attribute, the first page | 1000 | 6 ms | 2 ms | 5 ms |
+| With no attribute, after a hundred thousand | 1000 | 116 ms | 22 ms | 6 ms |
+| On-line objects alone, the first page | 1000 | 5 ms | 3 ms | 5 ms |
+| By the state Active, which most are in | 1000 | 110 ms | 9 ms | 11 ms |
+| By the state Pre-Active, which a date ends | 1000 | 16 ms | 8 ms | 44 ms |
+| By the state Compromised, which four are in | 4 | 49 ms | 48 ms | 45 ms |
+| By a type ten objects are of | 10 | 49 ms | 50 ms | 47 ms |
+| By a range of dates with a hundred objects | 75 | 6 ms | 2 ms | 2 ms |
+| By a mask one object in fifty has | 1000 | 29 ms | 22 ms | 51 ms |
+| By a mask nobody has | 0 | 752 ms | 111 ms | 56 ms |
+| By the algorithm nearly all have | 1000 | 34 ms | 7 ms | 117 ms |
+| By the algorithm one in a thousand has | 1000 | 238 ms | 9 ms | 7 ms |
+| By that algorithm and the mask most have | 1000 | 26 ms | 14 ms | 124 ms |
+| By that algorithm, in a group of a thousand | 1000 | 1.3 s | 23 ms | 30 ms |
+| By a name and a type together | 1 | 2 ms | 1 ms | 1 ms |
+
+The slow ones the first time are the disk: a thousand objects found by
+an attribute are a thousand pages, each read once.
 
 ## Consequences
 
-- A second schema change, `0002_search.sql`: the three columns, filled
-  from the attributes of the objects there are, and the index.
+- A second schema change, `0002_search.sql`: the four columns, filled
+  from the attributes of the objects there are, the index and the
+  statistics.
 - `Transaction::find_objects` takes a `Search` and `count_objects` is
   new. `Permissions` has `owners_seen`. Another store, and another way
   of giving permissions, have these to write.
@@ -141,9 +181,10 @@ MEASURED
 
 ## What is left
 
-- A search by a state or a type that few objects have reads every object
-  of the tenant to find them: the measure above says how long. An index
-  by state is one line of a schema change, when a catalogue asks for it.
+- A search by a state, a type or a mask that few objects have reads
+  every object of the owner to find them: the measure above says how
+  long. An index by state is one line of a schema change, when a
+  catalogue asks for it.
 - *Offset Items* is counted from the start each time: a page far from
   the start costs what the pages before it cost.
 - A client sees the objects of one owner, itself. With users and groups

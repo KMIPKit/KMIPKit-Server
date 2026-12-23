@@ -64,13 +64,13 @@ fn an_object_is_found_by_what_it_has_in_every_version() {
         // most recently created first.
         assert_eq!(found(vec![]), [second.clone(), first.clone()]);
         assert_eq!(found(vec![symmetric_key()]).len(), 2);
-        assert_eq!(found(vec![named("first")]), [first.clone()]);
+        assert_eq!(found(vec![named("first")]), [first.as_str()]);
         // Any value of an attribute that has several.
-        assert_eq!(found(vec![named("also second")]), [second.clone()]);
-        assert_eq!(found(vec![vendor("ID", "two")]), [second.clone()]);
+        assert_eq!(found(vec![named("also second")]), [second.as_str()]);
+        assert_eq!(found(vec![vendor("ID", "two")]), [second.as_str()]);
         // "Returned objects SHALL match all of the attributes".
         let both = vec![symmetric_key(), named("first"), vendor("ID", "one")];
-        assert_eq!(found(both), [first.clone()]);
+        assert_eq!(found(both), [first.as_str()]);
         assert_eq!(found(vec![named("first"), vendor("ID", "two")]), [""; 0]);
         // Whole and exact, and of that attribute.
         assert_eq!(found(vec![named("firs")]), [""; 0]);
@@ -81,7 +81,7 @@ fn an_object_is_found_by_what_it_has_in_every_version() {
         assert_eq!(found(vec![certificate]), [""; 0]);
         // What the server sets is searched too.
         let id = Attribute::UniqueIdentifier(Identifier::Id(first.clone()));
-        assert_eq!(found(vec![id]), [first.clone()]);
+        assert_eq!(found(vec![id]), [first.as_str()]);
         let raw = Attribute::KeyFormatType(KeyFormatType::Raw.into());
         assert_eq!(found(vec![raw, Attribute::Extractable(true)]).len(), 2);
         assert_eq!(found(vec![Attribute::Sensitive(true)]), [""; 0]);
@@ -303,13 +303,13 @@ fn a_destroyed_object_is_found_only_when_the_request_says_so() {
         StorageStatusMask::ARCHIVAL_STORAGE,
     );
     // "If omitted, then only on-line objects SHALL be returned."
-    assert_eq!(with(None, vec![]), [kept.clone()]);
-    assert_eq!(with(Some(on_line), vec![]), [kept.clone()]);
-    assert_eq!(with(Some(destroyed), vec![]), [gone.clone()]);
+    assert_eq!(with(None, vec![]), [kept.as_str()]);
+    assert_eq!(with(Some(on_line), vec![]), [kept.as_str()]);
+    assert_eq!(with(Some(destroyed), vec![]), [gone.as_str()]);
     assert_eq!(with(Some(on_line | destroyed), vec![]).len(), 2);
     // This server archives nothing.
     assert_eq!(with(Some(archival), vec![]), [""; 0]);
-    assert_eq!(with(Some(archival | destroyed), vec![]), [gone.clone()]);
+    assert_eq!(with(Some(archival | destroyed), vec![]), [gone.as_str()]);
     // Nor by its name, nor by its identifier (the test cases SKFF-M-5).
     assert_eq!(with(None, vec![named("gone")]), [""; 0]);
     let id = Attribute::UniqueIdentifier(Identifier::Id(gone.clone()));
@@ -325,7 +325,7 @@ fn a_destroyed_object_is_found_only_when_the_request_says_so() {
         };
         lab.locate_as("lab", Version::V3_0, &request).unwrap().0
     };
-    assert_eq!(of(ObjectClassMask::USER), [kept.clone()]);
+    assert_eq!(of(ObjectClassMask::USER), [kept.as_str()]);
     assert_eq!(of(ObjectClassMask::USER | ObjectClassMask::SYSTEM), [kept]);
     assert_eq!(of(ObjectClassMask::SYSTEM), [""; 0]);
     lab.settled();
@@ -341,15 +341,15 @@ fn a_date_is_found_by_itself_or_in_a_range() {
         let dates = dates.iter().copied().map(Attribute::DeactivationDate);
         lab.locate(Version::V2_1, dates.collect())
     };
-    assert_eq!(found(&[soon]), [first.clone()]);
+    assert_eq!(found(&[soon]), [first.as_str()]);
     assert_eq!(found(&[soon + 1]), [""; 0]);
     // "Inside or at a limit of the range", whichever comes first.
     assert_eq!(found(&[soon, later]), [second.clone(), first.clone()]);
-    assert_eq!(found(&[later - 1, soon]), [first.clone()]);
+    assert_eq!(found(&[later - 1, soon]), [first.as_str()]);
     assert_eq!(found(&[soon + 1, later - 1]), [""; 0]);
     // The largest date is no date: every object, with one or without.
     assert_eq!(found(&[i64::MAX]).len(), 2);
-    assert_eq!(found(&[soon + 1, i64::MAX]), [second.clone()]);
+    assert_eq!(found(&[soon + 1, i64::MAX]), [second.as_str()]);
     // The dates the server sets.
     let initial = |dates: &[i64]| {
         let dates = dates.iter().copied().map(Attribute::InitialDate);
@@ -375,8 +375,8 @@ fn what_a_client_sends_is_a_value_and_never_a_statement() {
     for text in hostile {
         let id = key(&lab, vec![named(text), vendor(text, text)]);
         for version in Version::ALL {
-            assert_eq!(lab.locate(version, vec![named(text)]), [id.clone()]);
-            assert_eq!(lab.locate(version, vec![vendor(text, text)]), [id.clone()]);
+            assert_eq!(lab.locate(version, vec![named(text)]), [id.as_str()]);
+            assert_eq!(lab.locate(version, vec![vendor(text, text)]), [id.as_str()]);
             assert_eq!(lab.locate(version, vec![vendor(text, "plain")]), [""; 0]);
         }
     }

@@ -299,6 +299,12 @@ pub struct Search {
     pub left_in: Option<Vec<State>>,
     /// In this state at this time.
     pub state_at: Option<StateAt>,
+    /// With every bit of this mask in its *Cryptographic Usage Mask*,
+    /// which is the number of its attribute of that name: "a matching
+    /// candidate object has all of the bits set in its mask that are set
+    /// in the requested mask, but MAY have additional bits set" (KMIP 2.1,
+    /// section 6.1.28). An object with no such attribute has no bit.
+    pub usage: Option<i64>,
     /// With an attribute for each of these.
     pub conditions: Vec<Condition>,
     /// How many of the first to leave out.
@@ -317,8 +323,10 @@ pub struct Search {
 ///   `protect_stop`, the *Protect Stop Date* (KMIP 3.0, section 4.67).
 ///
 /// A date is the number ([`SearchKey::Number`]) of an attribute with that
-/// name, as KMIP counts it; of several, the earliest. So this is the one
-/// thing a catalogue knows of the attributes it keeps: these three names.
+/// name, as KMIP counts it; of several, the earliest. So this is what a
+/// catalogue knows of the attributes it keeps: these three names, and
+/// that of the mask of [`Search::usage`]. A catalogue is free to keep
+/// the four beside the state, so that a search by them reads no attribute.
 /// The core counts the same when it reads an object
 /// (`core::attributes::state_at`), and the battery holds the two together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,8 +359,6 @@ pub enum Match {
     Number(i64),
     /// The number is between the two, both included: a range of dates.
     Between(i64, i64),
-    /// The number has every bit of this one: a mask.
-    Bits(i64),
     /// The whole value is this one, byte by byte: for an attribute with
     /// no search key, a structure.
     Whole(Vec<u8>),
