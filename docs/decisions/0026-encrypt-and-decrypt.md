@@ -1,6 +1,7 @@
 # 0026. Encrypt and Decrypt
 
-**Status:** Accepted · 2026-12-23.
+**Status:** Accepted · 2026-12-23. Point 4, and the last alternative, are
+replaced by [decision 0028](0028-a-key-that-is-not-active.md).
 
 ## Context
 

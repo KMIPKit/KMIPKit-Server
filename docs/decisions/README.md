@@ -31,5 +31,6 @@ record supersedes the old one and both stay.
 | [0023](0023-an-attribute-the-backend-keeps.md) | An attribute the backend keeps | Accepted |
 | [0024](0024-the-undo-of-a-batch.md) | The undo of a batch | Accepted |
 | [0025](0025-the-formats-of-a-key.md) | The formats of a key | Accepted |
-| [0026](0026-encrypt-and-decrypt.md) | Encrypt and Decrypt | Accepted |
+| [0026](0026-encrypt-and-decrypt.md) | Encrypt and Decrypt | Accepted; point 4 replaced by 0028 |
 | [0027](0027-the-lab-and-its-image.md) | The lab, its image, and how conformance is shown | Accepted |
+| [0028](0028-a-key-that-is-not-active.md) | A key that is not Active | Accepted |
