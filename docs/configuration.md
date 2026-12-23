@@ -88,6 +88,10 @@ journal:
   interval_seconds: 5
   look_for_seconds: 300
 
+locate:
+  maximum_items: 1000
+  count_up_to: 10000
+
 log_level: info
 ```
 
@@ -265,6 +269,17 @@ settles it ([`journal.md`](journal.md)). The block is optional.
 |---|---|---|
 | `interval_seconds` | 5 | How often the task of the journal runs: it asks the backend how it is, and settles the operations no request answers for any more. From 1 to 86400 |
 | `look_for_seconds` | 300 | After a creation whose outcome nobody knows, how long the task keeps looking for the key in the backend before it decides that none was made. A real server was seen to create a key six seconds after it stopped answering. Shorter, and a key that arrives late stays in the backend with nobody knowing. From 1 to 86400 |
+
+## `locate`: how much a search answers
+
+A *Locate* never reads the whole catalogue
+([decision 0021](decisions/0021-locate-a-search-in-the-catalogue.md)).
+The block is optional.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `maximum_items` | 1000 | The most identifiers one *Locate* answers, and how many it answers when the client names no *Maximum Items*. A client reads the rest in pages, with *Offset Items*. From 1 to 100000 |
+| `count_up_to` | 10000 | Up to how many objects a *Locate* counts to say its *Located Items*. A search that finds more is answered without it. Higher, and a search that finds many objects costs more each time. From 1 to 10000000 |
 
 ## `log_level`
 

@@ -142,6 +142,12 @@ pub trait Permissions: Send + Sync {
 
     /// Whether the client may know that an object of `owner` exists.
     fn sees(&self, client: &str, owner: &str) -> bool;
+
+    /// Every owner whose objects the client may know of: those
+    /// [`sees`](Permissions::sees) says yes to, and no other. A search is
+    /// of the objects of these, so that the catalogue itself leaves out,
+    /// and never counts, what the client may not see.
+    fn owners_seen(&self, client: &str) -> Vec<String>;
 }
 
 /// The permissions written in the configuration file: for each client, the
@@ -164,6 +170,10 @@ impl Permissions for WrittenPermissions {
 
     fn sees(&self, client: &str, owner: &str) -> bool {
         client == owner
+    }
+
+    fn owners_seen(&self, client: &str) -> Vec<String> {
+        vec![client.to_owned()]
     }
 }
 
@@ -218,6 +228,10 @@ mod tests {
         assert!(!permissions.may("", Operation::Query));
         assert!(permissions.sees("lab", "lab"));
         assert!(!permissions.sees("lab", "other"));
+        // A search is of the same owners: one answer, said two ways.
+        let seen = permissions.owners_seen("lab");
+        assert_eq!(seen, ["lab"]);
+        assert!(seen.iter().all(|owner| permissions.sees("lab", owner)));
     }
 
     /// An object of another client answers as one that does not exist.

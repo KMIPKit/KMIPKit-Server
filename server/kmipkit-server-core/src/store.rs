@@ -110,14 +110,23 @@ pub trait Transaction {
         id: &ObjectId,
     ) -> Result<(), StoreError>;
 
-    /// The objects of the tenant that meet every condition, the most
-    /// recently created first, which is the order KMIP asks of *Locate*.
-    /// With no condition, all of them.
-    fn find_objects(
+    /// The objects of the tenant a search asks for, the most recently
+    /// created first, which is the order KMIP asks of *Locate*: no more
+    /// than [`Search::limit`], after [`Search::offset`] of them. The
+    /// order is whole, so the pages of one search never share an object
+    /// unless one is created or removed between them.
+    fn find_objects(&mut self, tenant: &str, search: &Search) -> Result<Vec<ObjectId>, StoreError>;
+
+    /// How many objects of the tenant a search asks for, whatever its
+    /// offset and its limit, counted up to `most`: the answer is `most`
+    /// when there are that many or more. Counting costs what the objects
+    /// counted cost, so the caller says where it stops.
+    fn count_objects(
         &mut self,
         tenant: &str,
-        conditions: &[Condition],
-    ) -> Result<Vec<ObjectId>, StoreError>;
+        search: &Search,
+        most: u32,
+    ) -> Result<u32, StoreError>;
 
     // --- The journal -----------------------------------------------------------
 
@@ -263,7 +272,8 @@ pub struct Attribute {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SearchKey {
-    /// Nothing: a search does not find the object by this attribute.
+    /// Nothing: a search finds the object by this attribute only by its
+    /// whole value ([`Match::Whole`]).
     None,
     /// A text, compared whole and exactly.
     Text(String),
@@ -272,17 +282,74 @@ pub enum SearchKey {
     Number(i64),
 }
 
+/// What [`find_objects`](Transaction::find_objects) is asked: the objects
+/// that are every one of these things. What is left as it starts asks
+/// nothing, but for the owners: a search with none finds nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Search {
+    /// Whose: of one of these owners. A search never answers, or counts,
+    /// an object of another: who asks is told nothing of what it may not
+    /// see, not even how many there are.
+    pub owners: Vec<String>,
+    /// This very object.
+    pub id: Option<ObjectId>,
+    /// Of this type.
+    pub object_type: Option<Enumerated<ObjectType>>,
+    /// Left by its last operation in one of these states.
+    pub left_in: Option<Vec<State>>,
+    /// In this state at this time.
+    pub state_at: Option<StateAt>,
+    /// With every bit of this mask in its *Cryptographic Usage Mask*,
+    /// which is the number of its attribute of that name: "a matching
+    /// candidate object has all of the bits set in its mask that are set
+    /// in the requested mask, but MAY have additional bits set" (KMIP 2.1,
+    /// section 6.1.28). An object with no such attribute has no bit.
+    pub usage: Option<i64>,
+    /// With an attribute for each of these.
+    pub conditions: Vec<Condition>,
+    /// How many of the first to leave out.
+    pub offset: u64,
+    /// The most to answer. Every search has one: the catalogue is never
+    /// read whole.
+    pub limit: u32,
+}
+
+/// The state of an object at a time. The catalogue keeps the state the
+/// last operation left, and the dates; the ones that have come since move
+/// it, as the attribute *State* of KMIP says (2.1, section 4.57):
+///
+/// - Pre-Active to Active when the *Activation Date* has come.
+/// - Active to Deactivated when the *Deactivation Date* has come or, if
+///   `protect_stop`, the *Protect Stop Date* (KMIP 3.0, section 4.67).
+///
+/// A date is the number ([`SearchKey::Number`]) of an attribute with that
+/// name, as KMIP counts it; of several, the earliest. So this is what a
+/// catalogue knows of the attributes it keeps: these three names, and
+/// that of the mask of [`Search::usage`]. A catalogue is free to keep
+/// the four beside the state, so that a search by them reads no attribute.
+/// The core counts the same when it reads an object
+/// (`core::attributes::state_at`), and the battery holds the two together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateAt {
+    /// The state asked for.
+    pub state: State,
+    /// The time, in seconds since 1970-01-01 UTC.
+    pub now: i64,
+    /// Whether a *Protect Stop Date* that has come deactivates.
+    pub protect_stop: bool,
+}
+
 /// One thing [`find_objects`](Transaction::find_objects) asks of an object:
-/// that it has an attribute with this name whose [`SearchKey`] matches.
+/// that it has an attribute with this name that matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
     /// The name of the attribute.
     pub name: String,
-    /// What its search key must be.
+    /// What it must be.
     pub matches: Match,
 }
 
-/// How a search key is compared.
+/// How an attribute is compared: its [`SearchKey`], or its whole value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Match {
@@ -292,8 +359,9 @@ pub enum Match {
     Number(i64),
     /// The number is between the two, both included: a range of dates.
     Between(i64, i64),
-    /// The number has every bit of this one: a mask.
-    Bits(i64),
+    /// The whole value is this one, byte by byte: for an attribute with
+    /// no search key, a structure.
+    Whole(Vec<u8>),
 }
 
 /// What an operation in the journal has to finish or undo.

@@ -197,6 +197,16 @@ fn read(text: &str, folder: &Path) -> Result<Config, String> {
         journal.end()?;
     }
 
+    if let Some(mut locate) = file.section("locate")? {
+        if let Some(items) = locate.number("maximum_items", 100_000)? {
+            core.locate_most = items as u32;
+        }
+        if let Some(items) = locate.number("count_up_to", 10_000_000)? {
+            core.locate_count_most = items as u32;
+        }
+        locate.end()?;
+    }
+
     let log_level = match file.text("log_level")? {
         None => log::LevelFilter::Info,
         Some(level) => level

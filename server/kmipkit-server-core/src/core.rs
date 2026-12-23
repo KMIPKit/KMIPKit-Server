@@ -22,8 +22,10 @@ use crate::door::{Call, Operations};
 use crate::gate::Gate;
 use crate::store::{AuditLine, ObjectId, Store, StoreError, Transaction};
 
-mod attributes;
+// For the battery of the store, which holds a search to `state_at`.
+pub(crate) mod attributes;
 mod journal;
+mod locate;
 mod material;
 mod operations;
 mod states;
@@ -55,6 +57,12 @@ pub struct Settings {
     /// nothing was made. 300 seconds: a real server was seen to create a
     /// key six seconds after the plugin gave up.
     pub journal_look_for: Duration,
+    /// The most objects one *Locate* answers, and how many it answers
+    /// when the client names no *Maximum Items*. 1000.
+    pub locate_most: u32,
+    /// Up to how many objects a *Locate* counts to say its *Located
+    /// Items*. A search that finds more does not say how many. 10000.
+    pub locate_count_most: u32,
 }
 
 impl Default for Settings {
@@ -63,6 +71,8 @@ impl Default for Settings {
             call_timeout: Duration::from_secs(30),
             journal_interval: Duration::from_secs(5),
             journal_look_for: Duration::from_secs(300),
+            locate_most: 1000,
+            locate_count_most: 10_000,
         }
     }
 }
@@ -106,6 +116,7 @@ impl Core {
             Operation::Register,
             Operation::Get,
             Operation::GetAttributes,
+            Operation::Locate,
             Operation::Activate,
             Operation::Revoke,
             Operation::Obliterate,
@@ -320,6 +331,7 @@ impl Operations for Core {
             Some(Operation::Get) => self.get(call),
             Some(Operation::Obliterate) => self.obliterate(call),
             Some(Operation::GetAttributes) => self.get_attributes(call),
+            Some(Operation::Locate) => self.locate(call),
             Some(Operation::Activate) => self.activate(call),
             Some(Operation::Revoke) => self.revoke(call),
             // The door asks for nothing that is not in the list.

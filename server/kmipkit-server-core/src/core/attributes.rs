@@ -26,7 +26,7 @@ use kmipkit::spec::{Enumeration, ResultReason, State, Tag};
 use kmipkit::ttlv::{self, Value};
 
 use super::catalogue_refusal;
-use crate::store::{Attribute, Object, ObjectId, SearchKey};
+use crate::store::{Attribute, Condition, Match, Object, ObjectId, SearchKey};
 
 /// The version every attribute is kept in: one form, whatever the version
 /// of the request that brought it.
@@ -167,14 +167,7 @@ pub(super) fn given(attributes: &[Given]) -> Result<Vec<Given>, Refusal> {
     let mut seen = Vec::new();
     let mut checked = Vec::with_capacity(attributes.len());
     for attribute in attributes {
-        // A link of KMIP 3.0 becomes the Link of 2.1 it is, unless 2.1
-        // cannot write it: one that names its object by its name.
-        let link = attribute.as_link().map(Given::Link);
-        let is_link = link.is_some();
-        let mut attribute = match link {
-            Some(link) if link.encode(KEPT_AS).is_ok() => link,
-            _ => attribute.clone(),
-        };
+        let (mut attribute, tag) = as_kept(attribute);
         match &mut attribute {
             Given::Vendor(vendor) => vendor_rules(vendor)?,
             Given::UsageLimits(limits) => {
@@ -190,10 +183,6 @@ pub(super) fn given(attributes: &[Given]) -> Result<Vec<Given>, Refusal> {
             _ => {}
         }
         if !matches!(attribute, Given::Vendor(_)) {
-            let tag = match is_link {
-                true => Some(Tag::Link),
-                false => attribute.tag().known(),
-            };
             let name = tag.map_or("of an unknown tag", Enumeration::name);
             let Some(rule) = tag.and_then(rule) else {
                 let why = format!("this server does not keep the attribute {name}");
@@ -212,6 +201,60 @@ pub(super) fn given(attributes: &[Given]) -> Result<Vec<Given>, Refusal> {
         checked.push(attribute);
     }
     Ok(checked)
+}
+
+/// An attribute in the one form it is kept in, and the tag its rules are
+/// of. A link of KMIP 3.0 becomes the *Link* of 2.1 it is, unless 2.1
+/// cannot write it: one that names its object by its name.
+fn as_kept(attribute: &Given) -> (Given, Option<Tag>) {
+    match attribute.as_link().map(Given::Link) {
+        Some(link) if link.encode(KEPT_AS).is_ok() => (link, Some(Tag::Link)),
+        Some(_) => (attribute.clone(), Some(Tag::Link)),
+        None => (attribute.clone(), attribute.tag().known()),
+    }
+}
+
+/// What a *Locate* asks of the objects when it names this attribute
+/// (KMIP 2.1, section 6.1.28): an attribute that matches, and its date if
+/// it is one, which a second one makes a range.
+///
+/// - A text and a number are compared whole. A *Name* is its text.
+/// - A structure is compared whole, as it is kept.
+///
+/// An attribute this server keeps of no object is refused, *Invalid
+/// Attribute*: answering that nothing has it would say what the server
+/// does not know.
+pub(super) fn sought(attribute: &Given) -> Result<(Condition, Option<i64>), Refusal> {
+    let (attribute, tag) = as_kept(attribute);
+    if !matches!(attribute, Given::Vendor(_)) && tag.and_then(rule).is_none() {
+        let name = tag.map_or("of an unknown tag", Enumeration::name);
+        let why = format!("this server keeps no attribute {name} to search by");
+        return Err(refusal(ResultReason::InvalidAttribute, why));
+    }
+    if matches!(attribute, Given::UsageLimits(_)) {
+        // shortcut: "a Usage Limits Count and Usage Limits Total equal to
+        // or larger than the values specified" is a comparison of two
+        // numbers inside one value, which the catalogue does not have as
+        // numbers; it gets them when an operation counts the use of a key.
+        let why = "this server does not search by Usage Limits yet";
+        return Err(refusal(ResultReason::FeatureNotSupported, why));
+    }
+    let row = kept(&attribute)?;
+    let value = match &attribute {
+        Given::Vendor(vendor) => vendor.attribute_value.clone(),
+        other => other.encode(KEPT_AS).ok().map(|item| item.value),
+    };
+    let date = match value {
+        Some(Value::DateTime(date)) => Some(date),
+        _ => None,
+    };
+    let matches = match row.key {
+        SearchKey::Text(text) => Match::Text(text),
+        SearchKey::Number(number) => Match::Number(number),
+        _ => Match::Whole(row.value),
+    };
+    let name = row.name;
+    Ok((Condition { name, matches }, date))
 }
 
 /// A *Vendor Attribute* a client may give (KMIP 2.1, section 4.60): its
@@ -431,15 +474,15 @@ pub(super) fn names(reference: &AttributeReference, attribute: &Given) -> bool {
 ///
 /// "Only the transitions described above are permitted": a Deactivation
 /// Date moves no object that is not Active.
-pub(super) fn state_at(
+pub(crate) fn state_at(
     left: Option<State>,
     attributes: &[Given],
     version: Version,
     now: i64,
 ) -> Option<State> {
+    // Of several, the earliest: as a search counts it (`store::StateAt`).
     let reached = |date: fn(&Given) -> Option<i64>| {
-        let date = attributes.iter().find_map(date);
-        date.is_some_and(|date| date <= now)
+        attributes.iter().filter_map(date).any(|date| date <= now)
     };
     let mut state = left?;
     if state == State::PreActive

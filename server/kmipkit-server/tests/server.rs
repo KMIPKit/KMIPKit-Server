@@ -84,10 +84,10 @@ impl Folder {
 
     /// Starts the server and reads what it says until it listens: the
     /// server, the rest of what it will say, what it said, and its port.
-    fn start(&self, configuration: &str) -> (Child, BufReader<ChildStderr>, String, u16) {
+    fn start(&self, configuration: &str) -> (Running, BufReader<ChildStderr>, String, u16) {
         let mut server = self.command("run", configuration);
-        let mut server = server.stderr(Stdio::piped()).spawn().unwrap();
-        let mut said = BufReader::new(server.stderr.take().unwrap());
+        let mut server = Running(server.stderr(Stdio::piped()).spawn().unwrap());
+        let mut said = BufReader::new(server.0.stderr.take().unwrap());
         let mut log = String::new();
         let port = loop {
             let mut line = String::new();
@@ -113,7 +113,7 @@ impl Folder {
 clients:
   - name: lab
     certificate_sha256: {}
-    operations: [DiscoverVersions, Query, Interop, Log, Create, Register, Get, GetAttributes, Activate, Revoke, Destroy, Obliterate]
+    operations: {OPERATIONS}
 catalogue:
   host: 127.0.0.1
   port: 1
@@ -160,11 +160,38 @@ log_level: trace
     }
 }
 
+/// A server of a test. A test that fails before it stops its server does
+/// not leave it running: it is killed here.
+struct Running(Child);
+
+impl Running {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.wait()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // One that has ended already is not there to kill.
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
 impl Drop for Folder {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.path).ok();
     }
 }
+
+/// What the client of the tests may ask for: every operation the server
+/// performs.
+const OPERATIONS: &str = "[DiscoverVersions, Query, Interop, Log, Create, Register, Get, \
+    GetAttributes, Locate, Activate, Revoke, Destroy, Obliterate]";
 
 /// The example of `docs/configuration.md`, as it is written there.
 fn example() -> String {
@@ -380,7 +407,7 @@ fn connect(folder: &Folder, port: u16) -> Client {
     client.connect().unwrap()
 }
 
-fn tell_to_stop(server: &Child) {
+fn tell_to_stop(server: &Running) {
     let kill = Command::new("kill")
         .arg("-TERM")
         .arg(server.id().to_string())
@@ -389,7 +416,7 @@ fn tell_to_stop(server: &Child) {
 }
 
 /// Tells the server to stop, and reads the rest of what it says.
-fn stop(mut server: Child, mut said: BufReader<ChildStderr>, log: &mut String) {
+fn stop(mut server: Running, mut said: BufReader<ChildStderr>, log: &mut String) {
     tell_to_stop(&server);
     said.read_to_string(log).unwrap();
     assert!(server.wait().unwrap().success(), "{log}");
@@ -405,8 +432,8 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, the two of the plugin and the six of the catalogue.
-    assert_eq!(answer.operations.len(), 12);
+    // Its own four, the two of the plugin and the seven of the catalogue.
+    assert_eq!(answer.operations.len(), 13);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -526,8 +553,9 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
 /// is copied here: `KMIPKIT_OASIS_PLAYER` is the program, built there, and
 /// `KMIPKIT_OASIS_CASES` its folder `tests/vectors/oasis`. The job `oasis`
 /// of the continuous integration sets both (`CONTRIBUTING.md`).
-const CASES: [&str; 6] = [
-    "SKFF-M-1", "SKFF-M-2", "SKFF-M-3", "SKFF-M-4", "SKLC-M-1", "SKLC-M-2",
+const CASES: [&str; 12] = [
+    "BL-M-1", "BL-M-4", "SKFF-M-1", "SKFF-M-2", "SKFF-M-3", "SKFF-M-4", "SKFF-M-5", "SKFF-M-6",
+    "SKFF-M-7", "SKFF-M-8", "SKLC-M-1", "SKLC-M-2",
 ];
 
 /// Plays the mandatory cases of each version whose names have one of
@@ -540,8 +568,28 @@ fn played(only: &[String]) -> (Vec<String>, TestCatalogue, String) {
         variable("KMIPKIT_OASIS_CASES"),
     );
     let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
-    let (certificate, key) = folder.lab.write(&folder.path, "lab");
-    let (mut server, mut said, mut log, port) = folder.start(&folder.served(&catalogue));
+    // Each version is played by a client of its own, as on a server of its
+    // own: a case that leaves an object behind (BL-M-4 does) leaves it to
+    // nobody that comes after, and a search of the next version does not
+    // find it.
+    let versions = [
+        ("2.0/kmip-profiles-v2.0-os", "2.0"),
+        ("2.1/kmip-profiles-v2.1-os", "2.1"),
+        ("3.0/kmip-profiles-v3.0", "3.0"),
+    ];
+    let mut configuration = folder.served(&catalogue);
+    let mut players = Vec::new();
+    for (_, version) in versions {
+        let name = format!("player-{version}");
+        let player = folder.authority.issue(&name);
+        let enrolled = format!(
+            "  - name: {name}\n    certificate_sha256: {}\n    operations: {OPERATIONS}\ncatalogue:\n",
+            player.fingerprint()
+        );
+        configuration = configuration.replace("catalogue:\n", &enrolled);
+        players.push(player.write(&folder.path, &name));
+    }
+    let (mut server, mut said, mut log, port) = folder.start(&configuration);
     // The log is read while the cases are played: with nobody reading, the
     // server waits at the first line that no longer fits in the pipe.
     let reading = std::thread::spawn(move || {
@@ -551,16 +599,12 @@ fn played(only: &[String]) -> (Vec<String>, TestCatalogue, String) {
     });
 
     let mut reports = Vec::new();
-    for (profiles, version) in [
-        ("2.0/kmip-profiles-v2.0-os", "2.0"),
-        ("2.1/kmip-profiles-v2.1-os", "2.1"),
-        ("3.0/kmip-profiles-v3.0", "3.0"),
-    ] {
+    for ((profiles, version), (certificate, key)) in versions.into_iter().zip(&players) {
         let mandatory = format!("{cases}/{profiles}/test-cases/kmip-v{version}/mandatory");
         let mut play = Command::new(&player);
         play.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
         play.arg("--ca").arg(folder.path.join("clients-ca.pem"));
-        play.arg("--cert").arg(&certificate).arg("--key").arg(&key);
+        play.arg("--cert").arg(certificate).arg("--key").arg(key);
         play.args(["--cases", &mandatory]);
         for case in only {
             play.args(["--only", &case.replace("{}", &version.replace('.', ""))]);
@@ -590,17 +634,21 @@ fn the_oasis_cases_of_a_symmetric_key_pass() {
     }
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
 
-    // Each case made one key in each version, and none is left.
+    // Each case made one object in each version, and destroyed it; but
+    // BL-M-4 of KMIP 2.0 and of 2.1, which registers a secret and ends
+    // there.
     let mut sql = catalogue.client();
     let mut count = |query: &str| -> i64 { sql.query_one(query, &[]).unwrap().get(0) };
     // The key of SKLC-M-2 is Destroyed Compromised, the others Destroyed.
     let destroyed = "SELECT count(*) FROM objects WHERE state = 5";
-    assert_eq!(count(destroyed), 3 * (CASES.len() as i64 - 1));
+    assert_eq!(count(destroyed), 3 * (CASES.len() as i64 - 1) - 2);
     let compromised = "SELECT count(*) FROM objects WHERE state = 6";
     assert_eq!(count(compromised), 3);
+    let kept = "SELECT count(*) FROM objects WHERE key_ref IS NOT NULL AND state = 1";
+    assert_eq!(count(kept), 2);
     assert_eq!(
-        count("SELECT count(*) FROM objects WHERE key_ref IS NOT NULL"),
-        0
+        count("SELECT count(*) FROM objects"),
+        3 * CASES.len() as i64
     );
     assert_eq!(
         count("SELECT count(*) FROM journal WHERE phase <> 'done'"),
