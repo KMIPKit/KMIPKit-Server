@@ -1,0 +1,28 @@
+[package]
+name = "kmipkit-plugin-grpc"
+description = "The plugin contract of KMIPKit-Server as gRPC messages, and their conversion to its types."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+kmipkit-plugin = { path = "../kmipkit-plugin" }
+# Writes and reads the messages. 0.14 and no other: `src/secret.rs` writes by
+# hand what its macro writes for the rest
+# (docs/decisions/0029-the-messages-of-grpc.md).
+prost = "0.14.6"
+
+[dev-dependencies]
+kmipkit-plugin-check = { path = "../kmipkit-plugin-check" }
+kmipkit-plugin-fake = { path = "../kmipkit-plugin-fake" }
+# They make src/generated/ from the .proto, in Rust and with no protoc. Only
+# tests/generated.rs uses them: who depends on this package does not build
+# them.
+prost-build = "0.14.6"
+protox = { version = "0.10", default-features = false }
+
+[lints]
+workspace = true

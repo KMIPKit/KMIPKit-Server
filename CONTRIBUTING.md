@@ -71,8 +71,13 @@ is built on, uses OpenSSL).
 - A change to the plugin contract (`contract/kmipkit-plugin`) is a
   decision too, with its record: version 0.1 is closed
   ([decision 0009](docs/decisions/0009-contract-0-1-is-closed.md)). It
-  comes with its change in the checker, in the fake backend and in
-  [`docs/contract.md`](docs/contract.md).
+  comes with its change in the checker, in the fake backend, in the
+  messages of gRPC and in [`docs/contract.md`](docs/contract.md).
+- Generated code is not edited. After a change of `plugin.proto`, whose head
+  has the rules of its numbers,
+  `KMIPKIT_GENERATE=1 cargo test -p kmipkit-plugin-grpc --test generated`
+  writes `contract/kmipkit-plugin-grpc/src/generated/` again; without the
+  variable, the same test fails if it is old.
 - A change comes with its tests, updates the documentation it makes false,
   and adds its line under *Unreleased* in [`CHANGELOG.md`](CHANGELOG.md).
 - Documentation is in plain English: short sentences, the concrete thing

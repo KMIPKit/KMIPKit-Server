@@ -770,3 +770,31 @@ is closed, so none of this changed it.
 - **Health has no endpoint yet.** It is asked at every pass of the task,
   written in the log when it changes, and a backend that is down is not
   called.
+
+## The messages of gRPC, against contract 0.1
+
+The contract as the messages of a plugin in a process of its own
+([decision 0029](decisions/0029-the-messages-of-grpc.md)). **It changed
+nothing in the contract**, and all of it can be said. These are the points
+where the contract leaves a channel without an answer.
+
+- **Texts, attributes, pages, stream references and cursors have no largest
+  size.** Only the data and a `KeyRef` have one. The messages give 4 MiB to
+  all the rest together. **For contract 0.2:** a limit for a `StreamRef` and
+  for a `Cursor`, as a `KeyRef` has, and one in bytes for a page.
+- **`find_key` answers every key with a label, in one answer.** `list_keys`
+  has pages, and it does not. Thousands of keys with one label would not
+  fit in a message. No backend that is right has them.
+- **No kind of error says that a side does not understand the other.** In
+  one process it cannot happen. It is told as `OutcomeUnknown` after a call
+  that changes something, and as `Internal` after one that does not.
+- **`max_message_bytes` may be 4 GiB, and a message has at most 2 GiB.** A
+  backend that says more is told `NoSpace` for what does not fit.
+- **`Attribute` can hold what KMIP does not have**: an `Attribute::Other`
+  with the tag of an attribute the library knows and another type. It
+  would be read back as something else, or not at all. The messages refuse
+  to write it.
+- **A new field of a `#[non_exhaustive]` type is not seen by the
+  compiler** in another package, so an adapter could lose it in silence.
+  The version of the contract is what tells: a test of the messages fails
+  when it changes.
