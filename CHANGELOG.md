@@ -267,4 +267,8 @@ released yet.
 - The server has no core dumps, on Linux, whatever its plugin.
 - What a request leaves to the journal is looked at in the next pass, and
   not after `journal.interval_seconds`; and a backend that was down is not
-  used again until the pass got to the end of what was due.
+  used again until the pass got to the end of what was due. A row that cannot
+  be settled in three attempts does not keep it closed.
+- A call that waited for its place and has less than a tenth of
+  `plugin.timeout_seconds` left is answered *Server Limit Exceeded*, and is
+  not sent.

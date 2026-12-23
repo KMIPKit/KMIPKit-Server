@@ -87,6 +87,13 @@ A call that changes nothing and has no answer leaves the connection as it
 is, unless it was cut: one client that asks for something slow does not
 take the plugin from the others.
 
+**A server with too much to do is not a plugin that is lost.** A call that
+waited for its place and has less than a tenth of its time left is not
+sent: it is `NoSpace` (0017 sent it until its deadline). `health` has the whole of its time from the moment it
+has its place. With no place, or no time to ask, the backend is degraded and
+not down. And a request that waited for its object has the whole time of a
+call when it calls.
+
 Some answers can be read and are not answers to what was asked: random
 bytes of another length, more keys than the page asked for, and **a key
 with another label from `find_key`**. The journal destroys what `find_key`
@@ -96,8 +103,9 @@ answers, so this one matters. They are answers that cannot be read.
 
 It is lost when it is cut, when `health` has no answer, and when a call
 that changes something has none, though the socket is open. Then nothing
-more is sent on it. What comes after is made by `health` and nothing else,
-which the task of the core asks:
+more is sent on it, and the socket is shut, though the plugin has stopped
+reading: what was left to send is not sent later. What comes after is made
+by `health` and nothing else, which the task of the core asks:
 
 1. The first `health` says the backend is down, and does not connect. So
    the gate closes **before** there is another connection.
@@ -128,15 +136,22 @@ was not enough:
 - The pass that finds the backend back waits for the requests that were
   under way, whose rows are still theirs.
 - The gate stays closed if the journal cannot be read, if there are more
-  rows than one pass takes, or if the backend falls again while they are
-  settled. A row that was being settled then does not wait longer for it.
+  rows than one pass takes, if the backend falls again while they are
+  settled, or if a row is still due after the pass: the catalogue failed, or
+  a request had the object.
+- While the gate is closed, a row that could not be settled is due again at
+  once, **for its first three attempts**. After them it waits as any other,
+  longer each time, and the gate opens without it: the plugin may be
+  falling because of that very row.
 
 **What does not keep it closed:** a creation whose key is not in the backend
 yet. The task looks for it for 300 seconds more, and the server would be
 stopped all that time for a key that most likely was never made. So a
 backend is used again when all that is due has been looked at, and not when
-everything has an end. Nor does a row that the backend, being well, does
-not let settle: one bad key would stop the server for ever.
+everything has an end. Nor does a row that cannot be settled, after its
+three attempts: one bad key would stop the server for ever. When its time
+comes the plugin may fall again, and the server is without it for some
+seconds, less and less often: up to 64 times the interval of the task.
 
 ### 7. What an answer may cost
 
@@ -208,8 +223,10 @@ greeting and without the journal.
   which key it is of, but for `find_key`. HTTP/2 joins each answer to its
   request, so it takes a defect in the plugin; a plugin compiled in could
   have it too ([`contract-notes.md`](../contract-notes.md)).
-- **A plugin that hangs is found by its `health`**, which may take the whole
-  of `plugin.timeout_seconds`. Until then each request waits its own time.
+- **A plugin that hangs is found by its `health`**, which is asked every
+  `journal.interval_seconds` and may take the whole of
+  `plugin.timeout_seconds`, and as long again to have a place if all are
+  taken. Until then each request waits its own time.
 - **Back within some seconds.** The task looks every
   `journal.interval_seconds`, and the server is well again one or two of its
   passes after the plugin is, and up to 30 seconds more if it was away for

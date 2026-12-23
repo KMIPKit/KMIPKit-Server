@@ -291,7 +291,7 @@ block is required.
 |---|---|---|
 | `name` | none | The plugin. This program has one: `software`, which keeps the keys itself, sealed inside the catalogue ([`plugin-software.md`](plugin-software.md)). With `process`, the name the plugin gives itself |
 | `process` | none | Where the plugin is, if it runs in a process of its own. [See below](#a-plugin-in-another-process) |
-| `timeout_seconds` | 30 | How long one call to the plugin may take, its wait for a place among the calls of the others included. From 1 to 86400. A call that finds no place in that time is answered *Server Limit Exceeded* |
+| `timeout_seconds` | 30 | How long one call to the plugin may take, its wait for a place among the calls of the others included. From 1 to 86400. A call that finds no place in nine tenths of that time is answered *Server Limit Exceeded* |
 | `settings` | none | The settings of the plugin, which are its own: the server passes them on and the plugin checks them. Those of `software` are in [`plugin-software.md`](plugin-software.md), "Settings" |
 
 - **The settings are written in YAML and reach the plugin as JSON.** A
@@ -367,7 +367,10 @@ one from the other then, and the log warns of it.
 | It comes back with another name, or able to do other things than before | It is not used, and the log says it. Start the server again |
 | It refuses its settings when it comes back | It is not asked again until the server starts again: a wrong PIN tried many times locks a token |
 
-A plugin that hangs is noticed after `timeout_seconds` at most.
+A plugin that hangs is noticed by the task of the journal, which asks it how
+it is every `journal.interval_seconds` and gives it `timeout_seconds` to
+answer: after the two together, and up to `timeout_seconds` more if all the
+places for calls are taken.
 
 The master key of the software plugin is made once, on purpose, and never
 by a server that starts:
