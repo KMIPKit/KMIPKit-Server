@@ -80,6 +80,11 @@ replies! {
     SetStateReply: &[];
     SetAttributesReply: &[];
     CryptReply: &[];
+    CreateKeyPairReply: CREATED;
+    SignReply: &[];
+    VerifyReply: &[];
+    MacReply: &[];
+    VerifyMacReply: &[];
     RandomReply: &[];
     ListKeysReply: FOUND;
     FindKeyReply: FOUND;

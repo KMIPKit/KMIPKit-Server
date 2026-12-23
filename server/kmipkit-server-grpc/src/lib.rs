@@ -32,9 +32,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kmipkit_plugin::{
-    Backend, BackendError, CONTRACT, Config, ErrorKind, Plugin, PluginInfo, checked,
+    Backend, BackendError, Config, ContractVersion, ErrorKind, Plugin, PluginInfo, checked,
 };
-use kmipkit_plugin_grpc::{agree, proto};
+use kmipkit_plugin_grpc::{SPOKEN, agree, proto};
 use tokio::runtime::Runtime;
 
 use crate::channel::{Connection, Failed};
@@ -83,7 +83,7 @@ impl PluginProcess {
             timeout,
             runtime: Arc::new(runtime),
         };
-        let (_, info) = end.greet(0, Instant::now() + timeout)?;
+        let (_, info, _) = end.greet(0, Instant::now() + timeout)?;
         Ok(PluginProcess { end, info })
     }
 }
@@ -102,13 +102,13 @@ impl Plugin for PluginProcess {
 }
 
 impl End {
-    /// A new connection with a plugin that speaks our contract, and who it
-    /// is.
+    /// A new connection with a plugin that speaks our contract, who it is,
+    /// and the version of the contract the two speak.
     fn greet(
         &self,
         number: u64,
         deadline: Instant,
-    ) -> Result<(Connection, PluginInfo), BackendError> {
+    ) -> Result<(Connection, PluginInfo, ContractVersion), BackendError> {
         let connected = self.runtime.block_on(async {
             let connection = Connection::new(&self.socket, number);
             let connected = tokio::time::timeout_at(deadline.into(), connection).await;
@@ -129,12 +129,12 @@ impl End {
         let mut info = answer
             .read()
             .map_err(|error| unavailable(format!("its greeting cannot be read: {error}")))?;
-        agree(&[CONTRACT], &info.contract)
+        let contract = agree(&SPOKEN, &info.contract)
             .map_err(|error| unavailable(line(&error.to_string())))?;
         for text in [&mut info.name, &mut info.vendor, &mut info.version] {
             *text = line(text);
         }
-        Ok((connection, info))
+        Ok((connection, info, contract))
     }
 }
 

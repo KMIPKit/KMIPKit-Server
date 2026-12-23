@@ -10,8 +10,8 @@ use crate::backend::Backend;
 use crate::error::{BackendError, ErrorKind};
 use crate::types::{
     AttributeChange, Call, Capabilities, Context, CreateKey, Created, Crypt, Crypted, Cursor,
-    Destroyed, Found, Health, ImportKey, KeyFacts, KeyPage, KeyRef, Material, ObjectId,
-    StateChange,
+    Destroyed, Found, Health, ImportKey, KeyFacts, KeyPage, KeyRef, Mac, Maced, Material, ObjectId,
+    Sign, Signed, StateChange, Step, StreamRef, ToSign, Verified, Verify, VerifyMac,
 };
 
 /// Wraps a backend, and enforces the rules that do not depend on the
@@ -29,16 +29,22 @@ use crate::types::{
 ///   answers [`MustUnderstand`](ErrorKind::MustUnderstand).
 /// - **A request larger than [`Capabilities::max_message_bytes`]** answers
 ///   [`NoSpace`](ErrorKind::NoSpace). The size of a message is the bytes of
-///   its data: the material of a key, or the data, IV, additional data and
-///   tag of a [`Crypt`].
+///   its data: the material of a key; the data, IV, additional data and
+///   tag of a [`Crypt`]; or the public key, the data, and the signature or
+///   the MAC of the calls that sign and verify.
 /// - **An IV that AES cannot have in its mode** answers
 ///   [`BadParameters`](ErrorKind::BadParameters): in CBC, CFB and OFB the
 ///   IV is one block, 16 bytes. The rule holds when the parameters name
 ///   AES and the mode. A backend may take a shorter IV and fill it by
 ///   itself, so the rule is here and not in each plugin.
+/// - **A piece that is not what its step says** answers
+///   [`BadParameters`](ErrorKind::BadParameters): a digest comes whole, and
+///   the signature or the MAC to verify comes with the last piece.
 ///
 /// An answer of the backend larger than its own limit is turned into
-/// [`Internal`](ErrorKind::Internal).
+/// [`Internal`](ErrorKind::Internal). So is one that does not say what its
+/// step asks for: the last piece has the signature, the MAC or whether it is
+/// valid, and any other has the reference to go on.
 ///
 /// A plugin returns its backend wrapped from
 /// [`open`](crate::Plugin::open). The capabilities are read once, here.
@@ -127,6 +133,47 @@ fn iv_fits(req: &Crypt<'_>) -> Result<(), BackendError> {
 
 fn length(bytes: Option<&[u8]>) -> usize {
     bytes.map_or(0, <[u8]>::len)
+}
+
+/// Whether this step ends the data.
+fn is_last(step: &Step) -> bool {
+    matches!(step, Step::Whole | Step::Finish(_))
+}
+
+/// A digest comes whole.
+fn digest_fits(step: &Step, input: &ToSign<'_>) -> Result<(), BackendError> {
+    match (step, input) {
+        (Step::Whole, _) | (_, ToSign::Data(_)) => Ok(()),
+        _ => Err(BackendError::new(
+            ErrorKind::BadParameters,
+            "a digest comes whole, not in pieces",
+        )),
+    }
+}
+
+/// What is verified comes with the last piece, and with no other.
+fn proof_fits(step: &Step, proof: Option<&[u8]>) -> Result<(), BackendError> {
+    if proof.is_some() == is_last(step) {
+        Ok(())
+    } else {
+        Err(BackendError::new(
+            ErrorKind::BadParameters,
+            "what is verified comes with the last piece of the data, and with no other",
+        ))
+    }
+}
+
+/// The answer to a piece says what its step asks for: the end result, or
+/// how to go on.
+fn answered(step: &Step, result: bool, stream: Option<&StreamRef>) -> Result<(), BackendError> {
+    if (result, stream.is_some()) == (is_last(step), !is_last(step)) {
+        Ok(())
+    } else {
+        Err(BackendError::new(
+            ErrorKind::Internal,
+            "the answer has not what the step of its request asks for",
+        ))
+    }
 }
 
 impl Backend for Checked {
@@ -229,7 +276,85 @@ impl Backend for Checked {
         let answer =
             crypted.data.len() + length(crypted.iv.as_deref()) + length(crypted.tag.as_deref());
         self.fits(answer, ErrorKind::Internal, "the answer")?;
+        answered(&req.step, is_last(&req.step), crypted.stream.as_ref())?;
         Ok(crypted)
+    }
+
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        self.declared(ctx, Call::CreateKeyPair, "create_key_pair")?;
+        self.backend.create_key_pair(ctx, req)
+    }
+
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        self.declared(ctx, Call::Sign, "sign")?;
+        self.fits(req.input.bytes().len(), ErrorKind::NoSpace, "the request")?;
+        digest_fits(&req.step, &req.input)?;
+        let signed = self.backend.sign(ctx, id, key, req)?;
+        let answer = length(signed.signature.as_deref());
+        self.fits(answer, ErrorKind::Internal, "the answer")?;
+        answered(
+            &req.step,
+            signed.signature.is_some(),
+            signed.stream.as_ref(),
+        )?;
+        Ok(signed)
+    }
+
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        self.declared(ctx, Call::Verify, "verify")?;
+        let request = req.public_key.len() + req.input.bytes().len() + length(req.signature);
+        self.fits(request, ErrorKind::NoSpace, "the request")?;
+        digest_fits(&req.step, &req.input)?;
+        proof_fits(&req.step, req.signature)?;
+        let verified = self.backend.verify(ctx, req)?;
+        answered(
+            &req.step,
+            verified.valid.is_some(),
+            verified.stream.as_ref(),
+        )?;
+        Ok(verified)
+    }
+
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        self.declared(ctx, Call::Mac, "mac")?;
+        self.fits(req.data.len(), ErrorKind::NoSpace, "the request")?;
+        let maced = self.backend.mac(ctx, id, key, req)?;
+        let answer = maced.mac.as_ref().map_or(0, |mac| mac.len());
+        self.fits(answer, ErrorKind::Internal, "the answer")?;
+        answered(&req.step, maced.mac.is_some(), maced.stream.as_ref())?;
+        Ok(maced)
+    }
+
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        self.declared(ctx, Call::VerifyMac, "verify_mac")?;
+        let request = req.data.len() + length(req.mac);
+        self.fits(request, ErrorKind::NoSpace, "the request")?;
+        proof_fits(&req.step, req.mac)?;
+        let verified = self.backend.verify_mac(ctx, id, key, req)?;
+        answered(
+            &req.step,
+            verified.valid.is_some(),
+            verified.stream.as_ref(),
+        )?;
+        Ok(verified)
     }
 
     fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
@@ -283,12 +408,28 @@ mod tests {
         calls: Arc<AtomicU32>,
         /// What `crypt` and `export_key` answer.
         answer: usize,
+        /// Answers each piece as if it were the last, and the last as if it
+        /// were not.
+        backwards: bool,
     }
 
     impl Open {
         fn called<T>(&self, answer: T) -> Result<T, BackendError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(answer)
+        }
+
+        /// The answer to a step: the end result, or how to go on.
+        fn piece<T>(
+            &self,
+            step: &Step,
+            end: T,
+            more: impl FnOnce(StreamRef) -> T,
+        ) -> Result<T, BackendError> {
+            self.called(match is_last(step) == self.backwards {
+                true => more(StreamRef(vec![1])),
+                false => end,
+            })
         }
     }
 
@@ -356,9 +497,47 @@ mod tests {
             _: &Context<'_>,
             _: &ObjectId,
             _: &KeyRef,
-            _: &Crypt<'_>,
+            req: &Crypt<'_>,
         ) -> Result<Crypted, BackendError> {
-            self.called(Crypted::new(vec![0; self.answer]))
+            let end = Crypted::new(vec![0; self.answer]);
+            self.piece(&req.step, end, |stream| {
+                let mut more = Crypted::new(Vec::new());
+                more.stream = Some(stream);
+                more
+            })
+        }
+        fn create_key_pair(&self, _: &Context<'_>, _: &CreateKey) -> Result<Created, BackendError> {
+            self.called(Created::new(KeyRef(vec![1]), KeyFacts::new(spec(), true)))
+        }
+        fn sign(
+            &self,
+            _: &Context<'_>,
+            _: &ObjectId,
+            _: &KeyRef,
+            req: &Sign<'_>,
+        ) -> Result<Signed, BackendError> {
+            self.piece(&req.step, Signed::new(vec![0; self.answer]), Signed::more)
+        }
+        fn verify(&self, _: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+            self.piece(&req.step, Verified::new(true), Verified::more)
+        }
+        fn mac(
+            &self,
+            _: &Context<'_>,
+            _: &ObjectId,
+            _: &KeyRef,
+            req: &Mac<'_>,
+        ) -> Result<Maced, BackendError> {
+            self.piece(&req.step, Maced::new(vec![0; self.answer]), Maced::more)
+        }
+        fn verify_mac(
+            &self,
+            _: &Context<'_>,
+            _: &ObjectId,
+            _: &KeyRef,
+            req: &VerifyMac<'_>,
+        ) -> Result<Verified, BackendError> {
+            self.piece(&req.step, Verified::new(true), Verified::more)
         }
         fn random(&self, _: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
             self.called(Secret::new(vec![0; bytes as usize]))
@@ -385,7 +564,7 @@ mod tests {
     }
 
     const LIMIT: u32 = 64;
-    const CALLS: [Call; 8] = [
+    const CALLS: [Call; 13] = [
         Call::CreateKey,
         Call::ImportKey,
         Call::ExportKey,
@@ -394,6 +573,11 @@ mod tests {
         Call::ListKeys,
         Call::FindKey,
         Call::RefreshRef,
+        Call::CreateKeyPair,
+        Call::Sign,
+        Call::Verify,
+        Call::Mac,
+        Call::VerifyMac,
     ];
 
     fn nothing_declared() -> Capabilities {
@@ -414,6 +598,7 @@ mod tests {
             capabilities,
             calls: Arc::clone(&calls),
             answer,
+            backwards: false,
         };
         (checked(Box::new(backend)), calls)
     }
@@ -453,6 +638,7 @@ mod tests {
         let create = CreateKey::new(id.clone(), spec(), CryptographicUsageMask::default(), true);
         let parameters = CryptographicParameters::new();
         let crypt = Crypt::new(Direction::Encrypt, &parameters, b"data");
+        let data = ToSign::Data(b"data");
         fn kind<T>(result: Result<T, BackendError>) -> Option<ErrorKind> {
             result.err().map(|error| error.kind)
         }
@@ -471,6 +657,31 @@ mod tests {
                 kind(backend.set_attributes(ctx, &id, &key, &usage())),
             ),
             ("crypt", kind(backend.crypt(ctx, &id, &key, &crypt))),
+            (
+                "create_key_pair",
+                kind(backend.create_key_pair(ctx, &create)),
+            ),
+            (
+                "sign",
+                kind(backend.sign(ctx, &id, &key, &Sign::new(&parameters, data))),
+            ),
+            (
+                "verify",
+                kind(backend.verify(ctx, &Verify::new(b"key", &parameters, data, b"signature"))),
+            ),
+            (
+                "mac",
+                kind(backend.mac(ctx, &id, &key, &Mac::new(&parameters, b"data"))),
+            ),
+            (
+                "verify_mac",
+                kind(backend.verify_mac(
+                    ctx,
+                    &id,
+                    &key,
+                    &VerifyMac::new(&parameters, b"data", b"mac"),
+                )),
+            ),
             ("random", kind(backend.random(ctx, 8))),
             ("list_keys", kind(backend.list_keys(ctx, None, 10))),
             ("find_key", kind(backend.find_key(ctx, &id))),
@@ -485,7 +696,7 @@ mod tests {
         for (call, error) in call_all(backend.as_ref(), &context(&known)) {
             assert_eq!(error, None, "{call}");
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 12);
+        assert_eq!(calls.load(Ordering::Relaxed), 17);
         assert_eq!(backend.health(Instant::now()), Health::Ok);
         assert_eq!(backend.capabilities(), everything_declared());
     }
@@ -612,7 +823,31 @@ mod tests {
         let error = backend.crypt(&ctx, &id, &key, &crypt).unwrap_err();
         assert_eq!(error.kind, ErrorKind::NoSpace);
 
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        // So do the public key, the data and the signature, and the data
+        // and the MAC.
+        let input = ToSign::Data(&data);
+        let verify = |signature: &[u8]| {
+            let request = Verify::new(&[1], &parameters, input, signature);
+            backend.verify(&ctx, &request).map_err(|error| error.kind)
+        };
+        assert!(verify(&[2, 3]).is_ok());
+        assert_eq!(verify(&[2, 3, 4]), Err(ErrorKind::NoSpace));
+        let verify_mac = |mac: &[u8]| {
+            let request = VerifyMac::new(&parameters, &data, mac);
+            let answer = backend.verify_mac(&ctx, &id, &key, &request);
+            answer.map_err(|error| error.kind)
+        };
+        assert!(verify_mac(&[1, 2, 3]).is_ok());
+        assert_eq!(verify_mac(&[1, 2, 3, 4]), Err(ErrorKind::NoSpace));
+        let data = vec![0; limit + 1];
+        let sign = Sign::new(&parameters, ToSign::Data(&data));
+        let error = backend.sign(&ctx, &id, &key, &sign).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NoSpace);
+        let mac = Mac::new(&parameters, &data);
+        let error = backend.mac(&ctx, &id, &key, &mac).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NoSpace);
+
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
     }
 
     #[test]
@@ -653,6 +888,98 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Internal);
         let error = backend.export_key(&ctx, &id, &key).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Internal);
+        let sign = Sign::new(&parameters, ToSign::Data(b"data"));
+        let error = backend.sign(&ctx, &id, &key, &sign).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        let mac = Mac::new(&parameters, b"data");
+        let error = backend.mac(&ctx, &id, &key, &mac).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
+    }
+
+    /// Each call that takes long data, with this step. What is verified goes
+    /// with the last piece.
+    fn pieces(backend: &dyn Backend, step: &Step) -> Vec<Option<ErrorKind>> {
+        let ctx = context(&[]);
+        let (id, key) = (ObjectId("id".to_owned()), KeyRef(vec![1]));
+        let parameters = CryptographicParameters::new();
+        let data = ToSign::Data(b"data");
+        let proof: Option<&[u8]> = is_last(step).then_some(b"proof");
+        let mut crypt = Crypt::new(Direction::Encrypt, &parameters, b"data");
+        crypt.step = step.clone();
+        let mut sign = Sign::new(&parameters, data);
+        sign.step = step.clone();
+        let mut verify = Verify::new(b"key", &parameters, data, &[]);
+        (verify.step, verify.signature) = (step.clone(), proof);
+        let mut mac = Mac::new(&parameters, b"data");
+        mac.step = step.clone();
+        let mut verify_mac = VerifyMac::new(&parameters, b"data", &[]);
+        (verify_mac.step, verify_mac.mac) = (step.clone(), proof);
+        vec![
+            backend.crypt(&ctx, &id, &key, &crypt).err(),
+            backend.sign(&ctx, &id, &key, &sign).err(),
+            backend.verify(&ctx, &verify).err(),
+            backend.mac(&ctx, &id, &key, &mac).err(),
+            backend.verify_mac(&ctx, &id, &key, &verify_mac).err(),
+        ]
+        .into_iter()
+        .map(|error| error.map(|error| error.kind))
+        .collect()
+    }
+
+    #[test]
+    fn an_answer_that_is_not_what_the_step_asks_for_is_an_internal_error() {
+        let stream = StreamRef(vec![1]);
+        let steps = [
+            Step::Whole,
+            Step::Begin,
+            Step::Continue(stream.clone()),
+            Step::Finish(stream),
+        ];
+        for backwards in [false, true] {
+            let backend = checked(Box::new(Open {
+                capabilities: everything_declared(),
+                calls: Arc::default(),
+                answer: 8,
+                backwards,
+            }));
+            let expected = backwards.then_some(ErrorKind::Internal);
+            for step in &steps {
+                assert_eq!(pieces(backend.as_ref(), step), [expected; 5], "{step:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_digest_in_pieces_or_a_proof_out_of_place_does_not_reach_the_backend() {
+        let (backend, calls) = wrap(everything_declared(), 8);
+        let ctx = context(&[]);
+        let (id, key) = (ObjectId("id".to_owned()), KeyRef(vec![1]));
+        let parameters = CryptographicParameters::new();
+        let bad = Some(ErrorKind::BadParameters);
+        let kind = |error: Option<BackendError>| error.map(|error| error.kind);
+
+        let digest = ToSign::Digest(b"digest");
+        let mut sign = Sign::new(&parameters, digest);
+        assert_eq!(kind(backend.sign(&ctx, &id, &key, &sign).err()), None);
+        sign.step = Step::Begin;
+        assert_eq!(kind(backend.sign(&ctx, &id, &key, &sign).err()), bad);
+        let mut verify = Verify::new(b"key", &parameters, digest, b"signature");
+        assert_eq!(kind(backend.verify(&ctx, &verify).err()), None);
+        (verify.step, verify.signature) = (Step::Begin, None);
+        assert_eq!(kind(backend.verify(&ctx, &verify).err()), bad);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // A signature with the first piece, and none with the last.
+        for (step, proof) in [(Step::Begin, Some(&b"proof"[..])), (Step::Whole, None)] {
+            let mut verify = Verify::new(b"key", &parameters, ToSign::Data(b"data"), &[]);
+            (verify.step, verify.signature) = (step.clone(), proof);
+            assert_eq!(kind(backend.verify(&ctx, &verify).err()), bad, "{step:?}");
+            let mut verify = VerifyMac::new(&parameters, b"data", &[]);
+            (verify.step, verify.mac) = (step.clone(), proof);
+            let error = backend.verify_mac(&ctx, &id, &key, &verify).err();
+            assert_eq!(kind(error), bad, "{step:?}");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -662,6 +989,6 @@ mod tests {
         for (call, error) in call_all(twice.as_ref(), &context(&[])) {
             assert_eq!(error, None, "{call}");
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 12);
+        assert_eq!(calls.load(Ordering::Relaxed), 17);
     }
 }

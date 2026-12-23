@@ -10,6 +10,9 @@ publish = false
 
 [dependencies]
 kmipkit-plugin = { path = "../kmipkit-plugin" }
+# Looks at a signature and at a MAC without the backend that made them.
+# `kmipkit` brings it already (docs/decisions/0032).
+openssl = "0.10"
 
 [dev-dependencies]
 kmipkit-plugin-fake = { path = "../kmipkit-plugin-fake" }

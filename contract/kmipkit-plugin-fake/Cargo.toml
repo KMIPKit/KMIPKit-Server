@@ -10,6 +10,9 @@ publish = false
 
 [dependencies]
 kmipkit-plugin = { path = "../kmipkit-plugin" }
+# Key pairs, signatures and MACs: what has a public key must be right for
+# whoever has it. `kmipkit` brings it already (docs/decisions/0032).
+openssl = "0.10"
 
 [lints]
 workspace = true

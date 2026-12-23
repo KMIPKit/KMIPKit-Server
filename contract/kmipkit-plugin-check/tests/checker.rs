@@ -52,10 +52,10 @@ fn only_creates() -> Capabilities {
 }
 
 #[test]
-fn the_fake_passes_the_eleven_checks_and_none_is_skipped() {
+fn the_fake_passes_the_thirteen_checks_and_none_is_skipped() {
     let report = run(&FakePlugin::new());
     assert!(report.passed(), "{report}");
-    assert_eq!(report.checks.len(), 11);
+    assert_eq!(report.checks.len(), 13);
     assert!(skipped(&report).is_empty(), "{report}");
     for check in &report.checks {
         assert_eq!(check.outcome, Outcome::Passed, "{report}");
@@ -65,16 +65,16 @@ fn the_fake_passes_the_eleven_checks_and_none_is_skipped() {
 
     let text = report.to_string();
     let first = text.lines().next().unwrap();
-    assert!(first.contains("contract 0.1:"), "{text}");
+    assert!(first.contains("contract 0.2:"), "{text}");
     assert!(first.contains("the plugin fake"), "{text}");
-    assert!(text.ends_with("11 passed, 0 failed, 0 skipped"), "{text}");
+    assert!(text.ends_with("13 passed, 0 failed, 0 skipped"), "{text}");
 }
 
 #[test]
 fn the_report_says_what_was_skipped_because_it_is_not_declared() {
     let report = run(&FakePlugin::new().with_capabilities(only_creates()));
     assert!(report.passed(), "{report}");
-    assert_eq!(skipped(&report), [4, 6, 9, 10], "{report}");
+    assert_eq!(skipped(&report), [4, 6, 9, 10, 12, 13], "{report}");
 
     let text = report.to_string();
     for why in [
@@ -87,7 +87,7 @@ fn the_report_says_what_was_skipped_because_it_is_not_declared() {
     ] {
         assert!(text.contains(why), "{why}: {text}");
     }
-    assert!(text.ends_with("7 passed, 0 failed, 4 skipped"), "{text}");
+    assert!(text.ends_with("7 passed, 0 failed, 6 skipped"), "{text}");
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn a_backend_that_only_imports_is_checked_with_imported_keys() {
     capabilities.supports.push(Support::new(Call::ExportKey));
     let report = run(&FakePlugin::new().with_capabilities(capabilities));
     assert!(report.passed(), "{report}");
-    assert_eq!(skipped(&report), [4, 6, 9, 10], "{report}");
+    assert_eq!(skipped(&report), [4, 6, 9, 10, 12, 13], "{report}");
 }
 
 #[test]
@@ -107,7 +107,11 @@ fn a_backend_that_makes_no_key_passes_what_needs_none() {
     let report = run(&FakePlugin::new().with_capabilities(capabilities));
     assert!(report.passed(), "{report}");
     // What is left: the declarations, the feature, the deadline.
-    assert_eq!(skipped(&report), [2, 3, 4, 5, 6, 9, 10, 11], "{report}");
+    assert_eq!(
+        skipped(&report),
+        [2, 3, 4, 5, 6, 9, 10, 11, 12, 13],
+        "{report}"
+    );
 }
 
 #[test]
@@ -142,6 +146,13 @@ fn each_fault_fails_its_check() {
         (Fault::AnyStateChange, 9, "WrongState"),
         (Fault::ListStopsEarly, 10, "0 times"),
         (Fault::OneCallAtATime, 11, "at the same time"),
+        (
+            Fault::SignsWithoutDer,
+            12,
+            "does not verify with the public key",
+        ),
+        (Fault::AnySignatureIsValid, 12, "a bit changed is not valid"),
+        (Fault::AnyMacIsValid, 13, "a bit changed is not valid"),
     ];
     for (fault, number, why) in faults {
         let report = run(&FakePlugin::new().with_fault(fault));
@@ -169,6 +180,7 @@ fn a_call_that_answers_without_being_declared_fails_the_first_check() {
     for call in [
         "import_key succeeded",
         "random succeeded",
+        "create_key_pair succeeded",
         "list_keys succeeded",
     ] {
         assert!(reason.contains(call), "{reason}");
@@ -240,7 +252,7 @@ fn all_fail_with(plugin: &Broken, why: &str) {
     let report = run(plugin);
     assert_eq!(
         failed(&report),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
         "{report}"
     );
     assert!(report.to_string().contains(why), "{report}");
@@ -264,13 +276,13 @@ fn opens_a_backend_that_panics() -> Result<Box<dyn Backend>, BackendError> {
 
 #[test]
 fn a_plugin_that_cannot_be_checked_fails_every_check() {
-    let later = ContractVersion { major: 0, minor: 2 };
+    let later = ContractVersion { major: 0, minor: 3 };
     all_fail_with(
         &Broken {
             contract: later,
             open: opens_the_fake,
         },
-        "does not speak contract 0.1",
+        "does not speak contract 0.2",
     );
     all_fail_with(
         &Broken {
@@ -302,5 +314,5 @@ fn a_backend_that_panics_fails_the_check_and_not_the_checker() {
             .contains("the plugin panicked: a defect of the plugin"),
         "{report}"
     );
-    assert_eq!(report.checks.len(), 11);
+    assert_eq!(report.checks.len(), 13);
 }

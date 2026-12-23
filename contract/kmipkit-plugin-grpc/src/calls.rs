@@ -9,16 +9,21 @@ use std::time::Instant;
 
 use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::{
-    AttributeChange, BackendError, CONTRACT, Capabilities, Config, Context, ContractVersion,
-    CreateKey, Created, Crypt, Crypted, Cursor, Destroyed, Found, Health, ImportKey, KeyFacts,
-    KeyPage, KeyRef, Material, ObjectId, PluginInfo, StateChange,
+    AttributeChange, BackendError, Capabilities, Config, Context, ContractVersion, CreateKey,
+    Created, Crypt, Crypted, Cursor, Destroyed, Found, Health, ImportKey, KeyFacts, KeyPage,
+    KeyRef, Mac, Maced, Material, ObjectId, PluginInfo, Sign, Signed, StateChange, Verified,
+    Verify, VerifyMac,
 };
 
 use crate::types::{
-    Carried, deadline, need, read, read_context, read_crypt, remaining_nanos, write_context,
-    write_crypt,
+    Carried, deadline, need, read, read_context, read_crypt, read_mac, read_sign, read_verify,
+    read_verify_mac, remaining_nanos, write_context, write_crypt, write_mac, write_sign,
+    write_verify, write_verify_mac,
 };
-use crate::{OwnedContext, OwnedCrypt, WireError, proto};
+use crate::{
+    OwnedContext, OwnedCrypt, OwnedMac, OwnedSign, OwnedVerify, OwnedVerifyMac, SPOKEN, WireError,
+    proto,
+};
 
 type Result<T> = StdResult<T, WireError>;
 
@@ -67,28 +72,45 @@ about_a_key! {
     SetAttributesRequest(change: AttributeChange)
 }
 
-impl proto::CryptRequest {
-    /// The request of this call. The data is copied into it, and the copy is
-    /// erased with it.
-    pub fn new(ctx: &Context<'_>, id: &ObjectId, key: &KeyRef, req: &Crypt<'_>) -> Result<Self> {
-        Ok(proto::CryptRequest {
-            context: Some(write_context(ctx)?),
-            id: Some(id.0.clone()),
-            key: Some(key.clone().write()?),
-            crypt: Some(write_crypt(req)?),
-        })
-    }
+/// The requests that use a key: the data, and what to do with it.
+macro_rules! with_a_key {
+    ($($request:ident($field:ident: $what:ident, $owned:ident) $write:ident $read:ident)*) => {$(
+        impl proto::$request {
+            /// The request of this call. The data is copied into it, and the
+            /// copy is erased with it.
+            pub fn new(
+                ctx: &Context<'_>,
+                id: &ObjectId,
+                key: &KeyRef,
+                req: &$what<'_>,
+            ) -> Result<Self> {
+                Ok(proto::$request {
+                    context: Some(write_context(ctx)?),
+                    id: Some(id.0.clone()),
+                    key: Some(key.clone().write()?),
+                    $field: Some($write(req)?),
+                })
+            }
 
-    /// What the call receives. Read it as soon as it arrives: the deadline
-    /// counts from here.
-    pub fn read(self) -> Result<(OwnedContext, ObjectId, KeyRef, OwnedCrypt)> {
-        Ok((
-            read_context(self.context)?,
-            ObjectId(need(self.id, "id")?),
-            read(self.key, "key")?,
-            read_crypt(self.crypt)?,
-        ))
-    }
+            /// What the call receives. Read it as soon as it arrives: the
+            /// deadline counts from here.
+            pub fn read(self) -> Result<(OwnedContext, ObjectId, KeyRef, $owned)> {
+                Ok((
+                    read_context(self.context)?,
+                    ObjectId(need(self.id, "id")?),
+                    read(self.key, "key")?,
+                    $read(self.$field)?,
+                ))
+            }
+        }
+    )*};
+}
+
+with_a_key! {
+    CryptRequest(crypt: Crypt, OwnedCrypt) write_crypt read_crypt
+    SignRequest(sign: Sign, OwnedSign) write_sign read_sign
+    MacRequest(mac: Mac, OwnedMac) write_mac read_mac
+    VerifyMacRequest(verify: VerifyMac, OwnedVerifyMac) write_verify_mac read_verify_mac
 }
 
 // --- The other requests ---------------------------------------------------------
@@ -118,7 +140,25 @@ macro_rules! about_a_new_key {
 
 about_a_new_key! {
     CreateKeyRequest(create: CreateKey)
+    CreateKeyPairRequest(create: CreateKey)
     ImportKeyRequest(import: ImportKey)
+}
+
+impl proto::VerifyRequest {
+    /// The request of this call. The data is copied into it, and the copy is
+    /// erased with it.
+    pub fn new(ctx: &Context<'_>, req: &Verify<'_>) -> Result<Self> {
+        Ok(proto::VerifyRequest {
+            context: Some(write_context(ctx)?),
+            verify: Some(write_verify(req)?),
+        })
+    }
+
+    /// What the call receives. Read it as soon as it arrives: the deadline
+    /// counts from here.
+    pub fn read(self) -> Result<(OwnedContext, OwnedVerify)> {
+        Ok((read_context(self.context)?, read_verify(self.verify)?))
+    }
 }
 
 impl proto::RandomRequest {
@@ -192,10 +232,11 @@ impl proto::HealthRequest {
 // --- The greeting and the opening -----------------------------------------------
 
 impl proto::GreetRequest {
-    /// The greeting of a server that speaks the contract of this package.
+    /// The greeting of a server that speaks the versions of the contract
+    /// these messages can say: [`SPOKEN`].
     pub fn new() -> Result<Self> {
         Ok(proto::GreetRequest {
-            contract: vec![CONTRACT].write()?,
+            contract: SPOKEN.to_vec().write()?,
         })
     }
 
@@ -299,6 +340,11 @@ answers! {
     SetStateReply(set_state_reply::Done: ())
     SetAttributesReply(set_attributes_reply::Done: ())
     CryptReply(crypt_reply::Crypted: Crypted)
+    CreateKeyPairReply(create_key_pair_reply::Created: Created)
+    SignReply(sign_reply::Signed: Signed)
+    VerifyReply(verify_reply::Verified: Verified)
+    MacReply(mac_reply::Maced: Maced)
+    VerifyMacReply(verify_mac_reply::Verified: Verified)
     RandomReply(random_reply::Bytes: Secret<Vec<u8>>)
     ListKeysReply(list_keys_reply::Page: KeyPage)
     FindKeyReply(find_key_reply::Found: Vec<Found>)
