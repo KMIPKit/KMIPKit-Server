@@ -383,6 +383,8 @@ it asks (section 4.57; KMIP 2.0, section 4.50; KMIP 3.0, section 4.67).
   ([decision 0019](decisions/0019-a-change-of-state-and-the-backend.md)).
   The audit trail says *Wrong Key Lifecycle State* for all.
 - A *Deactivation Date* does not move an object that was never Active.
+- Only an Active key encrypts. What a Deactivated or a Compromised one may
+  still do is in [`crypt.md`](crypt.md#a-key-that-is-no-longer-active).
 - A key past its *Protect Stop Date* is Active for a client of KMIP 2.x
   and Deactivated for one of 3.0, and each is answered as its own
   specification says.

@@ -710,6 +710,13 @@ is closed, so none of this changed it.
 - **`Debug` of `Crypt` and of `Crypted` shows the IV and the tag.** The
   core never formats either. They should show a length, as they do of the
   data.
+- **A backend with states of its own cannot be told of a special
+  permission.** The core may let a client decrypt with a *Deactivated* or a
+  *Compromised* key ([decision 0028](decisions/0028-a-key-that-is-not-active.md)),
+  and the contract says that such a backend "uses a key only while it is
+  Active". It answers `WrongState`, and the client is refused. **For contract
+  0.2:** the call says that the use has the permission, or a backend that
+  keeps *State* leaves the decision to the core.
 - **The text of an error of `crypt` is not written in the log.** The
   contract asks that it has no key material and says nothing of the data.
   The core writes the kind alone.

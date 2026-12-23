@@ -270,7 +270,9 @@ Every call to the plugin goes through `Gate`:
   If the group is not saved, every request in it is refused.
 - A line says who, what, on which object and how it went: `success`,
   `failed: ` and the name of the result reason, or `unknown: left to the
-  journal`. Never the message of an error, a value or a reference.
+  journal`. A *Decrypt* that needed a special permission has the state of the
+  key after it, as in `success (Deactivated key)`
+  ([decision 0028](decisions/0028-a-key-that-is-not-active.md)). Never the message of an error, a value or a reference.
 - A request the door refuses whole, because it cannot be read, is in the
   log of the server and not in the audit trail: it has no client's item
   to audit.

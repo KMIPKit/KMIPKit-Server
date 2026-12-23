@@ -76,6 +76,7 @@ clients:
   - name: app
     issuer_and_subject_of: clients/app.pem
     operations: [DiscoverVersions, Query, Interop, Log]
+    process_with_keys: []
 
 catalogue:
   host: db.example.com
@@ -176,6 +177,7 @@ key, nobody gets in.
 | `certificate_sha256` | Enrols one certificate: its SHA-256 fingerprint, 64 hexadecimal digits, with or without `:` |
 | `issuer_and_subject_of` | Enrols a certificate and those that renew it: a PEM file with a certificate of the client |
 | `operations` | The operations the client may ask for, named as KMIP writes them in JSON and XML: `DiscoverVersions`, `GetAttributes` |
+| `process_with_keys` | Special permissions, none unless they are written: `Deactivated` and `Compromised`, the states other than *Active* in which the client may still decrypt with its keys. Never encrypt. See below |
 
 Each client has `certificate_sha256` or `issuer_and_subject_of`, one of
 the two.
@@ -219,6 +221,22 @@ gets in and may do nothing.
 **To use a key a client needs `Encrypt` and `Decrypt`**, and to make one
 `Create` or `Register`, and `Activate`: each is given by its name, and none
 brings another.
+
+**`process_with_keys` is for the extraordinary case**
+([decision 0028](decisions/0028-a-key-that-is-not-active.md)). Leave it out,
+or empty, unless a client must decrypt something with a key that was revoked:
+
+- `Deactivated`: a key that was retired. To decrypt after a rotation it is
+  not needed in KMIP 2.x: give the old key a *Protect Stop Date* and leave it
+  *Active*. In KMIP 3.0 that date deactivates the key, and it is needed.
+- `Compromised`: a key that somebody else may have, who can have read the
+  data, or written it. Neither of the two brings the other.
+- No setting lets a key that is not *Active* encrypt.
+
+[`crypt.md`](crypt.md#a-key-that-is-no-longer-active) says what each risks,
+and how to find these uses in the audit trail. Take the permission out when
+the data has been encrypted again with a new key. A lab gives it to none of
+its clients.
 
 ***Obliterate* is given by name, as any other.** It removes an object for
 good, with its key and its attributes, in any state
@@ -386,7 +404,6 @@ with it.
 
 ## What it does not do yet
 
-- A *Deactivated* or *Compromised* key does not decrypt: it is so today, and still to be confirmed ([0026](decisions/0026-encrypt-and-decrypt.md)).
 - **No time limit for a whole request.** A client that sends a request a
   little at a time, never silent for `idle_timeout_seconds`, keeps its
   connection. It is one of the client's own, within

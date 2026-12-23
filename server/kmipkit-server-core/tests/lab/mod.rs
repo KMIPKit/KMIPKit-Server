@@ -239,6 +239,17 @@ impl Lab {
         code: Option<RevocationReasonCode>,
         occurred: Option<i64>,
     ) -> Answer<()> {
+        self.revoke_as("lab", version, id, code, occurred)
+    }
+
+    pub fn revoke_as(
+        &self,
+        client: &str,
+        version: Version,
+        id: &str,
+        code: Option<RevocationReasonCode>,
+        occurred: Option<i64>,
+    ) -> Answer<()> {
         let request = RevokeRequest {
             unique_identifier: Some(Identifier::Id(id.to_owned())),
             revocation_reason: code.map(|code| RevocationReason {
@@ -248,7 +259,7 @@ impl Lab {
             compromise_occurrence_date: occurred,
         };
         let item = RequestBatchItem::new(Operation::Revoke, request.encode(version).unwrap());
-        self.one("lab", version, item).map(drop)
+        self.one(client, version, item).map(drop)
     }
 
     pub fn register(
@@ -552,7 +563,14 @@ pub fn started(
     let mut permissions = WrittenPermissions::default();
     let all: Vec<Operation> = Operation::ENTRIES.iter().map(|entry| entry.item).collect();
     permissions.allow("lab", all.clone());
-    permissions.allow("other", all);
+    permissions.allow("other", all.clone());
+    // Each with the special permission of its name, and not the other
+    // (decision 0028).
+    for state in [State::Deactivated, State::Compromised] {
+        let client = format!("{state:?}");
+        permissions.allow(&client, all.clone());
+        permissions.allow_processing_with(&client, vec![state]);
+    }
     permissions.allow("reader", vec![Operation::Query]);
     let desk = Desk::new(Box::new(permissions), Box::new(Arc::clone(&core)));
     (store, cuts, core, desk)

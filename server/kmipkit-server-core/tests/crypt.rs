@@ -111,9 +111,34 @@ impl Lab {
 
     /// An active key with these attributes too.
     fn key(&self, more: Vec<Attribute>) -> String {
-        let mut attributes = vec![Attribute::ActivationDate(now() - 100)];
+        self.key_as("lab", more)
+    }
+
+    fn key_as(&self, client: &str, more: Vec<Attribute>) -> String {
+        let mut attributes = key_attributes();
+        attributes.push(Attribute::ActivationDate(now() - 100));
         attributes.extend(more);
-        self.create_with(V, attributes).unwrap()
+        let made = self.one(client, V, create_with(V, attributes)).unwrap();
+        match CreateResponse::decode(&made, V).unwrap().unique_identifier {
+            Identifier::Id(id) => id,
+            other => panic!("not an identifier: {other:?}"),
+        }
+    }
+
+    /// Takes the key of a client to Deactivated or to Compromised.
+    fn leave_active(&self, client: &str, id: &str, state: State) {
+        let reason = match state {
+            State::Deactivated => RevocationReasonCode::Superseded,
+            _ => RevocationReasonCode::KeyCompromise,
+        };
+        self.revoke_as(client, V, id, Some(reason), None).unwrap();
+    }
+
+    /// How the last use of a key went, as the audit trail says it.
+    fn last_use(&self) -> String {
+        let last = "SELECT outcome FROM audit WHERE operation IN ('Encrypt', 'Decrypt') \
+                    ORDER BY seq DESC LIMIT 1";
+        self.texts(last)[0][0].clone().unwrap()
     }
 
     /// Begins to encrypt: the *Correlation Value*.
@@ -274,6 +299,136 @@ fn a_key_is_used_when_its_state_its_dates_and_its_mask_allow_it() {
     for (client, request) in [("other", request), ("lab", encrypt("none", CLEAR))] {
         let refused = lab.encrypt_as(client, V, &request).unwrap_err();
         assert_eq!(refused, ResultReason::ObjectNotFound);
+    }
+}
+
+/// Decision 0028: a Deactivated and a Compromised key decrypt each for the
+/// client that has its permission, and encrypt for nobody.
+#[test]
+fn a_key_that_is_not_active_decrypts_with_its_permission_and_never_encrypts() {
+    let lab = lab();
+    let refused = |version| match version {
+        Version::V2_0 => ResultReason::PermissionDenied,
+        _ => ResultReason::WrongKeyLifecycleState,
+    };
+    for state in [State::Deactivated, State::Compromised] {
+        for client in ["lab", "Deactivated", "Compromised"] {
+            let id = lab.key_as(client, vec![]);
+            let made = lab.encrypt_as(client, V, &encrypt(&id, CLEAR)).unwrap();
+            lab.decrypt_as(client, V, &decrypt(&id, &made)).unwrap();
+            assert_eq!(lab.last_use(), "success", "an ordinary use");
+            lab.leave_active(client, &id, state);
+            for version in VERSIONS {
+                let encrypted = lab.encrypt_as(client, version, &encrypt(&id, CLEAR));
+                assert_eq!(
+                    encrypted.unwrap_err(),
+                    refused(version),
+                    "{client} {state:?}"
+                );
+                assert_eq!(lab.last_use(), "failed: WrongKeyLifecycleState");
+                let decrypted = lab.decrypt_as(client, version, &decrypt(&id, &made));
+                if client == format!("{state:?}") {
+                    assert_eq!(decrypted.unwrap().data.unwrap().as_slice(), CLEAR);
+                    assert_eq!(lab.last_use(), format!("success ({state:?} key)"));
+                } else {
+                    assert_eq!(
+                        decrypted.unwrap_err(),
+                        refused(version),
+                        "{client} {state:?}"
+                    );
+                    assert_eq!(lab.last_use(), "failed: WrongKeyLifecycleState");
+                }
+            }
+            // Destroyed, it decrypts for nobody.
+            lab.destroy_as(client, &id).unwrap();
+            let decrypted = lab.decrypt_as(client, V, &decrypt(&id, &made));
+            assert_eq!(decrypted.unwrap_err(), refused(V), "{client} {state:?}");
+        }
+    }
+}
+
+/// The permission is of the state alone: what else a use is held to, it is
+/// held to with the permission too.
+#[test]
+fn a_permission_opens_a_state_and_nothing_else() {
+    let lab = lab();
+    let made = lab.encrypt(&encrypt(&lab.key(vec![]), CLEAR)).unwrap();
+    let ask = |client: &str, version, id: &str| {
+        let decrypted = lab.decrypt_as(client, version, &decrypt(id, &made));
+        (decrypted.map(drop).unwrap_err(), lab.last_use())
+    };
+    let state = ResultReason::WrongKeyLifecycleState;
+    let closed = (state, "failed: WrongKeyLifecycleState".to_owned());
+
+    // Never Active, and what never was Active and was then compromised.
+    let client = "Compromised";
+    let id = lab.create_as(client, V).unwrap();
+    assert_eq!(ask(client, V, &id), closed);
+    lab.leave_active(client, &id, State::Compromised);
+    assert_eq!(ask(client, V, &id), closed);
+
+    // Before its Process Start Date.
+    let client = "Deactivated";
+    let id = lab.key_as(client, vec![Attribute::ProcessStartDate(now() + 1000)]);
+    lab.leave_active(client, &id, State::Deactivated);
+    assert_eq!(ask(client, V, &id), closed);
+
+    // KMIP 3.0 deactivates at the Protect Stop Date, and 2.x does not: the
+    // same key needs the permission in one and not in the other. This key
+    // did not encrypt the data, so both uses fail, and each is told apart.
+    let id = lab.key_as(client, vec![Attribute::ProtectStopDate(now() - 10)]);
+    for (version, said) in [
+        (Version::V2_1, "failed: CryptographicFailure"),
+        (
+            Version::V3_0,
+            "failed: CryptographicFailure (Deactivated key)",
+        ),
+    ] {
+        let failed = (ResultReason::CryptographicFailure, said.to_owned());
+        assert_eq!(ask(client, version, &id), failed);
+    }
+    // The key of another stays another's.
+    let hidden = lab.decrypt_as("Compromised", V, &decrypt(&id, &made));
+    assert_eq!(hidden.unwrap_err(), ResultReason::ObjectNotFound);
+
+    // A backend that keeps the state itself has the last word.
+    let lab = Lab::new();
+    let id = lab.create_as(client, V).unwrap();
+    lab.one(client, V, activate_item(V, Some(&id))).unwrap();
+    let made = lab.encrypt_as(client, V, &encrypt(&id, CLEAR)).unwrap();
+    lab.leave_active(client, &id, State::Deactivated);
+    let refused = lab.decrypt_as(client, V, &decrypt(&id, &made));
+    assert_eq!(refused.unwrap_err(), state);
+    assert_eq!(
+        lab.last_use(),
+        "failed: WrongKeyLifecycleState (Deactivated key)"
+    );
+}
+
+/// Long data: the state is looked at, and the permission asked, at each of
+/// its requests.
+#[test]
+fn a_key_revoked_half_way_goes_on_only_with_the_permission() {
+    let lab = lab();
+    for client in ["lab", "Compromised"] {
+        let id = lab.key_as(client, vec![]);
+        let made = lab.encrypt_as(client, V, &encrypt(&id, CLEAR)).unwrap();
+        let first = DecryptRequest {
+            init_indicator: Some(true),
+            ..decrypt(&id, &made)
+        };
+        let begun = lab.decrypt_as(client, V, &first).unwrap();
+        assert_eq!(lab.last_use(), "success");
+        lab.leave_active(client, &id, State::Compromised);
+        let last = more_to_decrypt(&id, &begun.correlation_value, b"", true);
+        let last = lab.decrypt_as(client, V, &last);
+        if client == "lab" {
+            assert_eq!(last.unwrap_err(), ResultReason::WrongKeyLifecycleState);
+            assert_eq!(lab.last_use(), "failed: WrongKeyLifecycleState");
+        } else {
+            assert_eq!(last.unwrap().data.unwrap().as_slice(), CLEAR);
+            assert_eq!(lab.last_use(), "success (Compromised key)");
+        }
     }
 }
 
@@ -506,15 +661,7 @@ fn long_data_comes_in_several_requests() {
 fn a_correlation_value_is_of_the_client_the_key_and_the_operation_that_began() {
     let lab = lab();
     let (id, another) = (lab.key(vec![]), lab.key(vec![]));
-    let theirs = {
-        let mut attributes = key_attributes();
-        attributes.push(Attribute::ActivationDate(now() - 100));
-        let made = lab.one("other", V, create_with(V, attributes)).unwrap();
-        match CreateResponse::decode(&made, V).unwrap().unique_identifier {
-            Identifier::Id(id) => id,
-            other => panic!("not an identifier: {other:?}"),
-        }
-    };
+    let theirs = lab.key_as("other", vec![]);
     let value = lab.begin("lab", &id).unwrap();
     let ended = lab.begin("lab", &id).unwrap();
     lab.encrypt(&more_to_encrypt(&id, &ended, b"", true))

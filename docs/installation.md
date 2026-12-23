@@ -127,7 +127,9 @@ kmipkit-server lab <lab file> <folder>
 - **It listens on `127.0.0.1:5696`** unless `listen.address` says otherwise.
   If it is asked to listen beyond the machine it does, and warns each time.
 - **The four clients may ask for every operation**, *Obliterate* too. None
-  sees the objects of another.
+  sees the objects of another, and none has the special permission to decrypt
+  with a key that is *Deactivated* or *Compromised*
+  ([`crypt.md`](crypt.md#a-key-that-is-no-longer-active)).
 - **The certificates end after 60 days.** A lab that starts on their last
   day, or later, makes all of them again: take the files of the clients out
   again. The clients keep their objects. The master key is never made again.

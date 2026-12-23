@@ -242,6 +242,12 @@ released yet.
 - `kmipkit-server health <address>` says whether a server attends there.
   A connection from the machine itself that ends without a word is now
   logged at `debug`, and not at `info`.
+- **A key that is not *Active* may decrypt with a special permission**, as
+  NIST SP 800-57 Part 1 Rev. 5 and KMIP have it (decision 0028). New setting
+  of each client, `process_with_keys`: `Deactivated`, `Compromised`, both or,
+  unless it is written, none. Such a key never encrypts, and no setting
+  allows it. The audit trail tells these uses apart: `success (Deactivated
+  key)`. The lab gives the permission to nobody.
 - [`docs/conformance.md`](docs/conformance.md): which mandatory OASIS cases
   pass, case by case, and why the others do not (48 of 49 in KMIP 2.0, 49 of
   49 in 2.1, 51 of 58 in 3.0), and what the battery of KMIPKit says. `cargo

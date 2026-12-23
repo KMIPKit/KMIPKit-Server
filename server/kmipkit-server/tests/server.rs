@@ -7,13 +7,15 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use kmipkit::client::ClientBuilder;
 use kmipkit::protocol::attributes::{Attribute, WithAttributes};
 use kmipkit::protocol::objects::{KeyBlock, KeyMaterial, KeyValue, ManagedObject};
 use kmipkit::spec::{
-    CryptographicAlgorithm, CryptographicUsageMask, KeyFormatType, QueryFunction, ResultReason,
+    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, KeyFormatType, QueryFunction,
+    ResultReason, RevocationReasonCode,
 };
 use kmipkit::transport::tls::TlsConfig;
-use kmipkit::{Client, Error};
+use kmipkit::{Client, Error, Version};
 use kmipkit_server_core::door::testing::{Authority, Identity};
 use kmipkit_server_core::store::StoreError;
 use kmipkit_server_postgres::testing::TestCatalogue;
@@ -361,6 +363,27 @@ fn what_a_setting_cannot_be_is_an_error_that_names_it() {
         &valid.replace("Query,", "Querry,"),
         "clients[0].operations: not an operation",
     );
+    // The special permissions: two states, and no other.
+    let processes = |with: &str| {
+        let key = format!("    process_with_keys: {with}\ncatalogue:");
+        valid.replace("catalogue:", &key)
+    };
+    for good in [
+        "[]",
+        "[Deactivated]",
+        "[Compromised]",
+        "[Deactivated, Compromised]",
+    ] {
+        assert_eq!(folder.validate(&processes(good)), None, "{good}");
+    }
+    for wrong in ["[PreActive]", "[Active]", "[Destroyed]", "[true]", "[[]]"] {
+        let why = "clients[0].process_with_keys: one of Deactivated and Compromised";
+        folder.refused(&processes(wrong), why);
+    }
+    folder.refused(
+        &processes("true"),
+        "clients[0].process_with_keys: must be a list",
+    );
     let twice = valid.replace(
         "catalogue:",
         "  - name: lab\n    certificate_sha256: AB\ncatalogue:",
@@ -427,11 +450,14 @@ fn a_secret_is_in_no_error() {
 
 /// A connection of the client `lab`.
 fn connect(folder: &Folder, port: u16) -> Client {
+    builder(folder, port).connect().unwrap()
+}
+
+fn builder(folder: &Folder, port: u16) -> ClientBuilder {
     let tls = TlsConfig::new()
         .ca_pem(folder.authority.pem())
         .identity_pem(folder.lab.certificate_pem(), folder.lab.key_pem());
-    let client = Client::builder("127.0.0.1").port(port).tls(tls);
-    client.connect().unwrap()
+    Client::builder("127.0.0.1").port(port).tls(tls)
 }
 
 fn tell_to_stop(server: &Running) {
@@ -801,7 +827,7 @@ fn a_private_key_is_registered_and_given_in_every_format_of_its_algorithm() {
 fn what_is_encrypted_is_nowhere_but_in_the_answers() {
     use kmipkit::protocol::attributes::CryptographicParameters;
     use kmipkit::protocol::operations::{DecryptRequest, EncryptRequest};
-    use kmipkit::spec::{BlockCipherMode, PaddingMethod};
+    use kmipkit::spec::PaddingMethod;
 
     let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
     let (server, said, mut log, port) = folder.start(&folder.served(&catalogue));
@@ -950,6 +976,65 @@ fn what_is_encrypted_is_nowhere_but_in_the_answers() {
     }
 }
 
+/// Whether a client decrypts what it encrypted with a key that it then
+/// revoked for this reason. In KMIP 2.x: every *Revoke* of 3.0 compromises.
+fn decrypts_once_revoked(client: &mut Client, reason: RevocationReasonCode) -> bool {
+    use kmipkit::protocol::attributes::{CryptographicParameters, RevocationReason};
+    use kmipkit::protocol::operations::{DecryptRequest, EncryptRequest};
+    let usage = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
+    let key = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
+    let key = key.cryptographic_usage_mask(usage).send().unwrap();
+    let id = key.unique_identifier;
+    client.activate(id.clone()).send().unwrap();
+    let gcm = CryptographicParameters::new().block_cipher_mode(BlockCipherMode::Gcm);
+    let encrypt = EncryptRequest {
+        unique_identifier: Some(id.clone()),
+        cryptographic_parameters: Some(gcm.clone()),
+        data: Some(b"of before".to_vec().into()),
+        ..EncryptRequest::default()
+    };
+    let made = client.send(&encrypt).unwrap();
+    assert_eq!(client.version(), Version::V2_1);
+    let reason = RevocationReason::new(reason);
+    client.revoke(id.clone(), reason).send().unwrap();
+    let decrypt = DecryptRequest {
+        unique_identifier: Some(id),
+        cryptographic_parameters: Some(gcm),
+        data: made.data.map(Into::into),
+        iv_counter_nonce: made.iv_counter_nonce,
+        authenticated_encryption_tag: made.authenticated_encryption_tag,
+        ..DecryptRequest::default()
+    };
+    // Encrypt never comes back, whatever the client may do.
+    assert!(client.send(&encrypt).is_err());
+    client.send(&decrypt).is_ok()
+}
+
+/// `process_with_keys`, from the file to the answer (decision 0028).
+#[test]
+fn a_key_that_is_not_active_decrypts_if_the_file_says_so_of_the_client() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let served = folder.served(&catalogue);
+    for (states, deactivated, compromised) in [
+        ("", false, false),
+        ("    process_with_keys: [Deactivated]\n", true, false),
+        ("    process_with_keys: [Compromised]\n", false, true),
+    ] {
+        let configuration = served.replace("catalogue:", &format!("{states}catalogue:"));
+        let (server, said, mut log, port) = folder.start(&configuration);
+        let client = builder(&folder, port).version(Version::V2_1);
+        let mut client = client.connect().unwrap();
+        for (reason, expected) in [
+            (RevocationReasonCode::Superseded, deactivated),
+            (RevocationReasonCode::KeyCompromise, compromised),
+        ] {
+            let decrypts = decrypts_once_revoked(&mut client, reason);
+            assert_eq!(decrypts, expected, "{states} {reason:?}");
+        }
+        stop(server, said, &mut log);
+    }
+}
+
 /// What the server says when it does not start.
 fn does_not_start(folder: &Folder, configuration: &str) -> String {
     let output = folder.command("run", configuration).output().unwrap();
@@ -995,7 +1080,7 @@ fn a_lab_makes_what_it_needs_and_says_that_it_is_one() {
                 made.join(format!("clients/test-{client}.key")),
             );
         let client = Client::builder("127.0.0.1").port(port).tls(tls);
-        client.connect().unwrap()
+        client.version(Version::V2_1).connect().unwrap()
     };
 
     // The log at its least: what a lab is, is said all the same.
@@ -1007,6 +1092,13 @@ fn a_lab_makes_what_it_needs_and_says_that_it_is_one() {
     let key = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
     let usage = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
     let key = key.cryptographic_usage_mask(usage).send().unwrap();
+    // No client has a special permission (decision 0028).
+    for reason in [
+        RevocationReasonCode::Superseded,
+        RevocationReasonCode::KeyCompromise,
+    ] {
+        assert!(!decrypts_once_revoked(&mut client, reason), "{reason:?}");
+    }
     // A client may ask for anything, and does not see another's objects.
     let mut other = connect(port, "client-4");
     assert!(other.get(key.unique_identifier.clone()).send().is_err());
