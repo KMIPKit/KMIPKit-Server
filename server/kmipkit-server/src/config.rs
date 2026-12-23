@@ -17,6 +17,7 @@ use kmipkit_server_postgres::PostgresConfig;
 use saphyr_parser::{Event, Parser, ScalarStyle};
 
 use crate::lab::{self, Lab};
+use crate::program::Program;
 
 /// What the file says.
 pub struct Config {
@@ -28,46 +29,75 @@ pub struct Config {
     pub permissions: WrittenPermissions,
     /// Where the catalogue is.
     pub catalogue: PostgresConfig,
-    /// The name of the plugin of the server.
-    pub plugin: String,
-    /// Where it is, if it runs in a process of its own.
-    pub plugin_process: Option<Socket>,
-    /// The settings of the plugin, as the JSON text the contract gives it.
-    /// A secret: those of a plugin may hold one.
-    pub plugin_settings: kmipkit::Secret<String>,
+    /// The plugin of the server.
+    pub plugin: Plugin,
     /// The times of a call to the plugin and of the journal.
     pub core: core::Settings,
     /// How much the server logs.
     pub log_level: log::LevelFilter,
 }
 
+/// The block `plugin` of the file.
+pub struct Plugin {
+    /// Its name.
+    pub name: String,
+    /// Where it is, if it runs in a process of its own.
+    pub process: Option<Socket>,
+    /// What starts that process, in a lab.
+    pub program: Option<Program>,
+    /// Its settings, as the JSON text the contract gives it. A secret:
+    /// those of a plugin may hold one.
+    pub settings: kmipkit::Secret<String>,
+    /// How long a call to it may take, if the file says it.
+    pub timeout: Option<Duration>,
+}
+
 /// Reads the file. An error says the file, the key and what is wrong.
 pub fn load(path: &Path) -> Result<Config, String> {
-    load_with(path, Ok)
+    load_with(path, |file, folder| read(file, folder, false))
+}
+
+/// Reads the block `plugin` of a file, and nothing else of it. It may be of
+/// a lab: the plugin may have a `program`.
+pub fn load_plugin(path: &Path) -> Result<Plugin, String> {
+    load_with(path, |file, folder| {
+        let mut file = Section::of(String::new(), file)?;
+        plugin(&mut file, folder, true)
+    })
 }
 
 /// Reads the file of a lab: that of a server, without what the lab makes.
 pub fn load_lab(path: &Path, lab: &Lab) -> Result<Config, String> {
-    load_with(path, |file| with_lab(file, lab))
+    load_with(path, |file, folder| {
+        read(with_lab(file, lab)?, folder, true)
+    })
 }
 
-fn load_with(path: &Path, change: impl Fn(Node) -> Result<Node, String>) -> Result<Config, String> {
+fn load_with<T>(path: &Path, read: impl Fn(Node, &Path) -> Result<T, String>) -> Result<T, String> {
     let folder = path.parent().unwrap_or(Path::new("."));
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string());
-    text.and_then(|text| read(change(parse(&text)?)?, folder))
+    text.and_then(|text| read(parse(&text)?, folder))
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// The file of a lab with what the lab makes written in it: where its
 /// certificates are, its clients, who may ask for anything, and the
-/// software plugin.
+/// software plugin. The file may have a plugin of its own, if it says the
+/// program the lab starts for it.
 fn with_lab(file: Node, lab: &Lab) -> Result<Node, String> {
     let mut file = Section::of(String::new(), file)?;
-    for made in ["clients", "plugin"] {
-        if file.take(made).is_some() {
-            return Err(format!("{made}: a lab makes its own: take it out"));
-        }
+    if file.take("clients").is_some() {
+        return Err("clients: a lab makes its own: take it out".to_owned());
     }
+    let mut plugin = match file.section("plugin")? {
+        None => Vec::new(),
+        Some(plugin) if plugin.has("program") => plugin.fields,
+        Some(_) => {
+            let why =
+                "a lab makes its own: take it out, or say its program for the lab to start it";
+            return Err(format!("plugin: {why}"));
+        }
+    };
     let mut address = lab::ADDRESS.to_owned();
     if let Some(mut listen) = file.section("listen")? {
         address = listen.text("address")?.unwrap_or(address);
@@ -107,18 +137,73 @@ fn with_lab(file: Node, lab: &Lab) -> Result<Node, String> {
         ("master_keys", Node::List(vec![master_key])),
         ("seal_with", number("1")),
     ]);
-    let plugin = map(vec![("name", text("software")), ("settings", settings)]);
+    if plugin.is_empty() {
+        plugin.push(("name".to_owned(), text("software")));
+    }
+    // The master key of the lab, for the software plugin that has no other.
+    let is = |key: &str| plugin.iter().find(|(written, _)| written == key);
+    let software = matches!(is("name"), Some((_, Node::Text(name, _))) if name == "software");
+    if software && is("settings").is_none() {
+        plugin.push(("settings".to_owned(), settings));
+    }
     for (key, node) in [
         ("listen", listen),
         ("clients", Node::List(clients)),
-        ("plugin", plugin),
+        ("plugin", Node::Map(plugin)),
     ] {
         file.fields.push((key.to_owned(), node));
     }
     Ok(Node::Map(file.fields))
 }
 
-fn read(file: Node, folder: &Path) -> Result<Config, String> {
+/// The block `plugin`. Only the one of a lab may say the program that is
+/// started for it: a server does not start its plugin (decision 0031).
+fn plugin(file: &mut Section, folder: &Path, lab: bool) -> Result<Plugin, String> {
+    let mut section = file.section("plugin")?.ok_or("plugin: is missing")?;
+    let name = section.required("name")?;
+    let timeout = section.number("timeout_seconds", DAY)?;
+    let mut process = match section.section("process")? {
+        None => None,
+        Some(mut process) => {
+            let socket = process.required("socket")?;
+            let user = process
+                .number("user_id", u32::MAX.into())?
+                .and_then(|user| u32::try_from(user).ok())
+                .ok_or_else(|| process.wrong("user_id", "is missing"))?;
+            process.end()?;
+            // It says which of the two is wrong.
+            let place = Socket::new(socket, user);
+            Some(place.map_err(|why| section.wrong("process", &why))?)
+        }
+    };
+    let program = match lab && process.is_none() && section.has("program") {
+        false => None,
+        true => {
+            let program = Program::new(&section.file("program", folder)?)?;
+            let place = Socket::new(program.socket(), program.user());
+            process = Some(place.map_err(|why| section.wrong("program", &why))?);
+            Some(program)
+        }
+    };
+    let settings = section
+        .take("settings")
+        .map_or_else(|| json(Node::Map(Vec::new())), json);
+    let settings = match &process {
+        Some(_) => crate::plugin::settings_of_a_process(&settings),
+        None => crate::plugin::settings(&name, settings, folder)
+            .map_err(|(key, why)| section.wrong(key, &why))?,
+    };
+    section.end()?;
+    Ok(Plugin {
+        name,
+        process,
+        program,
+        settings,
+        timeout: timeout.map(Duration::from_secs),
+    })
+}
+
+fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
     let mut file = Section::of(String::new(), file)?;
 
     let mut listen = file.section("listen")?.ok_or("listen: is missing")?;
@@ -259,34 +344,10 @@ fn read(file: Node, folder: &Path) -> Result<Config, String> {
     section.end()?;
 
     let mut core = core::Settings::default();
-    let mut section = file.section("plugin")?.ok_or("plugin: is missing")?;
-    let plugin = section.required("name")?;
-    if let Some(seconds) = section.number("timeout_seconds", DAY)? {
-        core.call_timeout = Duration::from_secs(seconds);
+    let plugin = plugin(&mut file, folder, lab)?;
+    if let Some(timeout) = plugin.timeout {
+        core.call_timeout = timeout;
     }
-    let plugin_process = match section.section("process")? {
-        None => None,
-        Some(mut process) => {
-            let socket = process.required("socket")?;
-            let user = process
-                .number("user_id", u32::MAX.into())?
-                .and_then(|user| u32::try_from(user).ok())
-                .ok_or_else(|| process.wrong("user_id", "is missing"))?;
-            process.end()?;
-            // It says which of the two is wrong.
-            let place = Socket::new(socket, user);
-            Some(place.map_err(|why| section.wrong("process", &why))?)
-        }
-    };
-    let settings = section
-        .take("settings")
-        .map_or_else(|| json(Node::Map(Vec::new())), json);
-    let plugin_settings = match &plugin_process {
-        Some(_) => crate::plugin::settings_of_a_process(&settings),
-        None => crate::plugin::settings(&plugin, settings, folder)
-            .map_err(|(key, why)| section.wrong(key, &why))?,
-    };
-    section.end()?;
 
     if let Some(mut journal) = file.section("journal")? {
         if let Some(seconds) = journal.number("interval_seconds", DAY)? {
@@ -356,8 +417,6 @@ fn read(file: Node, folder: &Path) -> Result<Config, String> {
         permissions,
         catalogue,
         plugin,
-        plugin_process,
-        plugin_settings,
         core,
         log_level,
     })
@@ -519,6 +578,10 @@ impl Section {
     fn take(&mut self, key: &str) -> Option<Node> {
         let at = self.fields.iter().position(|(written, _)| written == key)?;
         Some(self.fields.remove(at).1)
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.fields.iter().any(|(written, _)| written == key)
     }
 
     fn text(&mut self, key: &str) -> Result<Option<String>, String> {

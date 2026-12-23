@@ -508,6 +508,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmipkit-plugin-example"
+version = "0.1.0"
+dependencies = [
+ "kmipkit-plugin",
+ "kmipkit-plugin-check",
+ "kmipkit-plugin-process",
+ "serde_json",
+]
+
+[[package]]
 name = "kmipkit-plugin-fake"
 version = "0.1.0"
 dependencies = [
@@ -528,6 +538,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmipkit-plugin-process"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kmipkit-plugin",
+ "kmipkit-plugin-fake",
+ "kmipkit-plugin-grpc",
+ "log",
+ "prost",
+ "protox",
+ "rustix",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "kmipkit-plugin-software"
 version = "0.1.0"
 dependencies = [
@@ -539,11 +567,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmipkit-plugin-software-process"
+version = "0.1.0"
+dependencies = [
+ "kmipkit-plugin-process",
+ "kmipkit-plugin-software",
+]
+
+[[package]]
 name = "kmipkit-server"
 version = "0.1.0"
 dependencies = [
  "kmipkit",
  "kmipkit-plugin",
+ "kmipkit-plugin-check",
+ "kmipkit-plugin-fake",
+ "kmipkit-plugin-process",
  "kmipkit-plugin-software",
  "kmipkit-server-core",
  "kmipkit-server-grpc",
@@ -1389,6 +1428,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "windows-link 0.101.0",
 ]

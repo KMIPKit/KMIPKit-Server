@@ -69,11 +69,21 @@ one shape of each call is enough.
     `kmipkit` has it, with the same version, and so does every plugin.
     `deny.toml` does not change.
 
+12. **On both sides of the socket, `create_key_pair` is a call that changes
+    something, and the other four change nothing.** So the process of a
+    plugin never leaves a pair half made when it is told to stop
+    ([0031](0031-a-plugin-in-another-process-its-own-side.md)). A piece of
+    long data that is lost with its connection leaves no key, and the client
+    begins again.
+13. **The example plugin has none of the five**, and declares none. It has no
+    cryptography, on purpose: what an author copies is the fake backend.
+
 ## What was noted against 0.1
 
 [`contract-notes.md`](../contract-notes.md#contract-02) has every point, what
 went in and what did not. Nine went in, all of them words, limits or
-checks. *Revoke* naming its state did not: it is not an addition.
+checks. A token to cancel a call and a deadline for `open` did not: they can
+be added later, and no backend there is would use them. *Revoke* naming its state did not: it is not an addition.
 
 ## Alternatives
 

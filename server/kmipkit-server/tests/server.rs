@@ -1320,6 +1320,10 @@ fn a_lab_file_has_nothing_of_what_the_lab_makes() {
     for (more, why) in [
         ("clients: []\n", "clients: a lab makes its own"),
         ("plugin:\n  name: software\n", "plugin: a lab makes its own"),
+        (
+            "plugin:\n  name: acme\n  process:\n    socket: /run/a/b\n    user_id: 990\n",
+            "plugin: a lab makes its own",
+        ),
         ("colour: blue\n", "colour: is not a setting"),
     ] {
         refused(&mut folder.lab(&catalogue, more), why);
@@ -1508,6 +1512,7 @@ fn anything_else_on_the_command_line_is_how_to_use_it() {
         vec!["create-master-key"],
         vec!["lab", "lab.yaml"],
         vec!["health"],
+        vec!["check-plugin"],
     ] {
         let server = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
         let output = { server }.args(&arguments).output().unwrap();
@@ -1520,16 +1525,35 @@ fn anything_else_on_the_command_line_is_how_to_use_it() {
 
 /// Where [`plugin_process`] listens.
 const SOCKET: &str = "KMIPKIT_SERVER_TEST_SOCKET";
+/// Which plugin it is: the software one, unless this says `fake`.
+const PLUGIN: &str = "KMIPKIT_SERVER_TEST_PLUGIN";
 
-/// Not a test: the software plugin in a process of its own, for the tests
-/// below, which run this same program and ask for this alone, and for
-/// whoever wants to try the server so (`CONTRIBUTING.md`).
+/// Not a test: a plugin in a process of its own, made with the library its
+/// author would use, for the tests below, which run this same program and
+/// ask for this alone.
 #[test]
-#[ignore = "it is the plugin process of other tests, and never ends"]
+#[ignore = "it is the plugin process of other tests, and ends when it is told"]
 fn plugin_process() {
-    let socket = PathBuf::from(std::env::var_os(SOCKET).expect("the path of the socket"));
-    let plugin = std::sync::Arc::new(kmipkit_plugin_software::SoftwarePlugin);
-    kmipkit_server_grpc::testing::serve(plugin, &socket).unwrap();
+    let socket = std::env::var_os(SOCKET).expect("the path of the socket");
+    let me = rustix::process::geteuid().as_raw();
+    let place = kmipkit_plugin_process::Place::new(socket, me).unwrap();
+    match std::env::var(PLUGIN).as_deref() {
+        Ok("fake") => kmipkit_plugin_process::serve(kmipkit_plugin_fake::FakePlugin::new(), &place),
+        _ => kmipkit_plugin_process::serve(kmipkit_plugin_software::SoftwarePlugin, &place),
+    }
+    .unwrap();
+}
+
+/// The program of that process, as the lab starts one: it takes `--socket`
+/// and what follows.
+fn program(folder: &Folder, plugin: &str) {
+    let test = std::env::current_exe().unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --socket ] && [ \"$3\" = --server-user ] || exit 9\n\
+         {SOCKET}=\"$2\" {PLUGIN}={plugin} exec '{}' --ignored --exact plugin_process\n",
+        test.display()
+    );
+    folder.write(plugin, &script, 0o700);
 }
 
 /// A private folder in `/tmp`, because the path of a socket is short.
@@ -1548,11 +1572,12 @@ impl Place {
     }
 
     /// Starts the plugin, and waits until it listens.
-    fn plugin(&self) -> Running {
+    fn plugin(&self, name: &str) -> Running {
         std::fs::remove_file(self.socket()).ok();
         let plugin = Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "plugin_process"])
             .env(SOCKET, self.socket())
+            .env(PLUGIN, name)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -1598,7 +1623,7 @@ fn a_plugin_in_another_process_is_killed_and_comes_back() {
     let said = does_not_start(&folder, &configuration);
     assert!(said.contains("the plugin software:"), "{said}");
 
-    let plugin = place.plugin();
+    let plugin = place.plugin("software");
     let (server, said, mut log, port) = folder.start(&configuration);
     // The kernel gives what a process that has no core dumps is to root.
     let status = std::fs::metadata(format!("/proc/{}/environ", server.id())).unwrap();
@@ -1622,7 +1647,7 @@ fn a_plugin_in_another_process_is_killed_and_comes_back() {
     // What the catalogue answers alone, it answers.
     client.get_attributes(before.clone()).send().unwrap();
 
-    let _plugin = place.plugin();
+    let _plugin = place.plugin("software");
     let start = std::time::Instant::now();
     while create(&mut client).is_err() {
         assert!(start.elapsed().as_secs() < 40, "it does not come back");
@@ -1686,4 +1711,152 @@ fn where_a_plugin_is_can_only_be_the_path_of_a_socket() {
     ] {
         folder.refused(&place(lines), said);
     }
+}
+
+/// The whole contract through the socket: every check, and none skipped.
+#[test]
+fn a_plugin_in_another_process_passes_the_checker() {
+    let folder = Folder::new();
+    let check = |file: &str| {
+        folder.write("plugin.yaml", file, 0o644);
+        let mut check = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+        let check = check
+            .arg("check-plugin")
+            .arg(folder.path.join("plugin.yaml"));
+        let output = check.output().unwrap();
+        let said = |output| String::from_utf8(output).unwrap();
+        (
+            output.status.code(),
+            said(output.stdout),
+            said(output.stderr),
+        )
+    };
+
+    // One that runs already.
+    let place = Place::new("check");
+    let _plugin = place.plugin("fake");
+    let me = rustix::process::geteuid().as_raw();
+    let process = format!(
+        "  process:\n    socket: {}\n    user_id: {me}\n",
+        place.socket().display()
+    );
+    let (code, report, said) = check(&format!("plugin:\n  name: fake\n{process}"));
+    assert_eq!(code, Some(0), "{report}{said}");
+    assert!(report.contains(" 0 failed, 0 skipped"), "{report}");
+
+    // One it starts, which is not running afterwards.
+    program(&folder, "fake");
+    let (code, report, said) = check("plugin:\n  name: fake\n  program: fake\n");
+    assert_eq!(code, Some(0), "{report}{said}");
+    assert!(report.contains(" 0 failed, 0 skipped"), "{report}");
+    let (_, id) = said.split_once("as the process ").unwrap();
+    let (id, _) = id.split_once(':').unwrap();
+    assert!(!PathBuf::from(format!("/proc/{id}")).exists());
+
+    // What does not pass, and what does not start.
+    let (code, report, said) =
+        check("plugin:\n  name: fake\n  program: fake\n  settings:\n    color: blue\n");
+    assert_eq!(code, Some(1), "{report}{said}");
+    assert!(report.contains("\n0 passed, "), "{report}");
+    let (code, _, said) = check("plugin:\n  name: other\n  program: fake\n");
+    assert_eq!(code, Some(1));
+    assert!(
+        said.contains("the plugin that is there is \"fake\""),
+        "{said}"
+    );
+    folder.write("ends", "#!/bin/sh\nexit 3\n", 0o700);
+    let (code, _, said) = check("plugin:\n  name: fake\n  program: ends\n");
+    assert_eq!(code, Some(1));
+    assert!(said.contains("it ended before it listened"), "{said}");
+}
+
+/// The lab starts the plugin and ends it, with the master key of the lab in
+/// that process.
+#[test]
+fn a_lab_starts_the_program_of_a_plugin_and_ends_it() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    program(&folder, "software");
+    let plugin = "plugin:\n  name: software\n  program: software\n";
+    let (server, said, mut log, port) = listening(folder.lab(&catalogue, plugin));
+    let of = folder.path.join("lab/clients");
+    let tls = TlsConfig::new()
+        .ca_file(of.join("test-ca.pem"))
+        .identity_files(of.join("test-client-1.pem"), of.join("test-client-1.key"));
+    let client = Client::builder("127.0.0.1").port(port).tls(tls);
+    let mut client = client.version(Version::V2_1).connect().unwrap();
+    let key = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
+    let usage = CryptographicUsageMask::ENCRYPT;
+    let key = key.cryptographic_usage_mask(usage).send().unwrap();
+    client.get(key.unique_identifier).send().unwrap();
+    let id = server.id();
+    stop(server, said, &mut log);
+    assert!(log.contains("the plugin was started here, as the process"));
+    assert!(log.contains("connected to the plugin software"), "{log}");
+    assert!(!log.contains("ERROR"), "{log}");
+    let left = std::env::temp_dir().join(format!("kmipkit-lab-{id}"));
+    assert!(!left.exists());
+
+    // A server that is not a lab starts no plugin.
+    let configuration = folder.configuration();
+    let configuration = configuration.replace("plugin:\n", "plugin:\n  program: software\n");
+    folder.refused(&configuration, "plugin.program: is not a setting");
+}
+
+/// Each side has its own table of the calls, because they are under two
+/// licences: which change something, and which answer with data. A change that
+/// the plugin takes for a read would be cut half way when it is told to stop.
+#[test]
+fn both_sides_of_the_socket_say_the_same_of_each_call() {
+    let server = include_str!("../../kmipkit-server-grpc/src/remote.rs");
+    let plugin = include_str!("../../../contract/kmipkit-plugin-process/src/session.rs");
+    // rpc!("CreateKey", true, false)
+    let mut of_the_server: Vec<_> = server
+        .split("= rpc!(")
+        .skip(1)
+        .map(|rest| {
+            let (call, _) = rest.split_once(')').unwrap();
+            let call: Vec<_> = call.split(',').map(str::trim).collect();
+            let kind = match (call[1], call[2]) {
+                ("true", "false") => "Changes",
+                ("false", "true") => "Gives",
+                ("false", "false") => "Reads",
+                other => panic!("{other:?}"),
+            };
+            (call[0].trim_matches('"'), kind)
+        })
+        // These have no kind in the plugin: they are not about keys.
+        .filter(|(name, _)| !["Open", "Close", "Capabilities", "Health"].contains(name))
+        .collect();
+    // call!(Changes CreateKeyRequest CreateKeyReply, ...)
+    let mut of_the_plugin: Vec<_> = plugin
+        .split("call!(")
+        .skip(1)
+        .map(|rest| {
+            let mut words = rest.split_whitespace();
+            let (kind, request) = (words.next().unwrap(), words.next().unwrap());
+            (request.strip_suffix("Request").unwrap(), kind)
+        })
+        .collect();
+    of_the_server.sort();
+    of_the_plugin.sort();
+    assert!(of_the_server.len() > 10);
+    assert_eq!(of_the_server, of_the_plugin);
+}
+
+#[test]
+fn a_server_whose_log_is_on_a_full_disk_goes_on() {
+    let folder = Folder::new();
+    program(&folder, "fake");
+    folder.write(
+        "plugin.yaml",
+        "plugin:\n  name: fake\n  program: fake\n",
+        0o644,
+    );
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    let mut check = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+    let check = check
+        .arg("check-plugin")
+        .arg(folder.path.join("plugin.yaml"));
+    let output = check.stderr(full.unwrap()).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
 }
