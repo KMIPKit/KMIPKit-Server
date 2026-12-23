@@ -32,7 +32,9 @@ services:
         uid: "65532"
         gid: "65532"
         mode: 0400
-    read_only: true
+    # Its user owns no file of the image, so there is nothing of it to
+    # change. (`read_only` would say so too, and Compose writes no secret in
+    # such a container.)
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     # A core dump would hold keys.
@@ -49,7 +51,7 @@ services:
       POSTGRES_DB: kmipkit
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
       # Unless told, the image lets in whoever reaches the socket.
-      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+      POSTGRES_INITDB_ARGS: --auth=scram-sha-256
     volumes:
       - postgres-data:/var/lib/postgresql
       - postgres-socket:/var/run/postgresql

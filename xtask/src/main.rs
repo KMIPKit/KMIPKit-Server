@@ -1,4 +1,5 @@
-//! The rules of the repository: `cargo xtask check`.
+//! The rules of the repository, `cargo xtask check`, and the page of
+//! conformance, `cargo xtask conformance` ([`conformance`]).
 //!
 //! Two rules keep the licences apart (docs/decisions/0002):
 //!
@@ -14,6 +15,8 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use serde_json::Value;
+
+mod conformance;
 
 /// What the rules need to know of a package of the workspace.
 struct Package {
@@ -147,9 +150,16 @@ fn check() -> Result<(), String> {
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match arguments.as_slice() {
-        [command] if command == "check" => check(),
-        _ => Err("usage: cargo xtask check".to_owned()),
+        ["check"] => check(),
+        ["conformance", kmipkit, clients] => conformance::run(kmipkit, clients, "5696"),
+        ["conformance", kmipkit, clients, port] => conformance::run(kmipkit, clients, port),
+        _ => Err(
+            "usage: cargo xtask check\n       cargo xtask conformance <checkout of \
+                  KMIPKit> <folder of the lab's clients> [port]"
+                .to_owned(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
