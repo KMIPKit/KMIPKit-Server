@@ -1,5 +1,5 @@
-//! The two halves of an RSA and of a DSA key pair, between the formats of
-//! KMIP and a key of OpenSSL.
+//! The two halves of a key pair of RSA, of DSA or on an elliptic curve,
+//! between the formats of KMIP and a key of OpenSSL.
 //!
 //! A key is read from the format it comes in into a key of OpenSSL, and
 //! written from one in the format it is asked in. **OpenSSL does all of
@@ -12,10 +12,15 @@
 //! | RSA public | *PKCS#1*, *X.509*, *Transparent RSA Public Key* |
 //! | DSA private | *Transparent DSA Private Key*, *PKCS#8* |
 //! | DSA public | *Transparent DSA Public Key*, *X.509* |
+//! | EC private | *Transparent EC Private Key*, *PKCS#8* |
+//! | EC public | *Transparent EC Public Key*, *X.509* |
+//!
+//! The curves are P-256, P-384 and P-521 (decision 0033).
 //!
 //! The defaults are those of KMIP 2.1, section 4.26, table 81 (2.0, the
 //! same section; 3.0, section 4.29). The structures are those of sections
-//! 3.5 to 3.8 (3.0: 3.6 to 3.9), and the three versions write them alike.
+//! 3.5 to 3.8, 3.11 and 3.12 (3.0: 3.6 to 3.9, 3.12 and 3.13), and the
+//! three versions write them alike.
 //!
 //! # What is read is a key, or it is refused
 //!
@@ -28,6 +33,8 @@
 //!   4.1): `p` and `q` prime, `q` a divisor of `p - 1`, `g` of order `q`;
 //!   its private number is between 0 and `q`, and its public one is of
 //!   order `q` too. The pairs of sizes of that section are not asked for.
+//! - A key on a curve passes `EC_KEY_check_key`: its point is on the
+//!   curve, and is that of its private number.
 //! - What fails any of it is *Invalid Field*: "some data in the request
 //!   (other than an attribute value) has an invalid value" (KMIP 2.1,
 //!   section 11.46).
@@ -45,10 +52,12 @@ use kmipkit::Secret;
 use kmipkit::protocol::Enumerated;
 use kmipkit::protocol::objects::KeyMaterial;
 use kmipkit::s2c::Refusal;
-use kmipkit::spec::{CryptographicAlgorithm, KeyFormatType, ResultReason};
+use kmipkit::spec::{CryptographicAlgorithm, KeyFormatType, RecommendedCurve, ResultReason};
 use openssl::bn::{BigNum, BigNumContext, BigNumRef};
 use openssl::dsa::Dsa;
+use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
 use openssl::error::ErrorStack;
+use openssl::nid::Nid;
 use openssl::pkey::{HasPublic, Id, PKey, PKeyRef, Private, Public};
 use openssl::rsa::{Rsa, RsaPrivateKeyBuilder};
 
@@ -87,7 +96,7 @@ const FORMATS: [(
     Id,
     &[KeyFormatType],
     &[KeyFormatType],
-); 2] = [
+); 3] = [
     (
         CryptographicAlgorithm::Rsa,
         Id::RSA,
@@ -111,7 +120,43 @@ const FORMATS: [(
         ],
         &[KeyFormatType::TransparentDsaPublicKey, KeyFormatType::X509],
     ),
+    (
+        CryptographicAlgorithm::Ec,
+        Id::EC,
+        &[KeyFormatType::TransparentEcPrivateKey, KeyFormatType::Pkcs8],
+        &[KeyFormatType::TransparentEcPublicKey, KeyFormatType::X509],
+    ),
 ];
+
+/// The curves whose keys are read: those of NIST that KMIP names, from
+/// 128 bits of strength, with the bits of their order.
+const CURVES: [(RecommendedCurve, Nid, i32); 3] = [
+    (RecommendedCurve::P256, Nid::X9_62_PRIME256V1, 256),
+    (RecommendedCurve::P384, Nid::SECP384R1, 384),
+    (RecommendedCurve::P521, Nid::SECP521R1, 521),
+];
+
+/// The curve of a new key: the one it is asked with, or the one of its
+/// length; and its length. `None` if this server has no such curve, or
+/// the two do not agree.
+pub(in crate::core) fn curve_for(
+    curve: Option<Enumerated<RecommendedCurve>>,
+    length: Option<i32>,
+) -> Option<(RecommendedCurve, i32)> {
+    let known = CURVES.iter().find(|(known, _, bits)| {
+        (curve.is_some() || length.is_some())
+            && curve.is_none_or(|curve| curve == *known)
+            && length.is_none_or(|length| length == *bits)
+    });
+    known.map(|(curve, _, bits)| (*curve, *bits))
+}
+
+/// The curve of a key, if it is on one that this server reads.
+pub(super) fn curve_of<T: HasPublic>(key: &PKeyRef<T>) -> Option<RecommendedCurve> {
+    let nid = key.ec_key().ok()?.group().curve_name()?;
+    let known = CURVES.iter().find(|(_, known, _)| *known == nid);
+    known.map(|(curve, ..)| *curve)
+}
 
 /// The formats a key of this algorithm is given in, its default first.
 /// None for an algorithm whose keys this server does not read.
@@ -132,8 +177,8 @@ pub(super) fn algorithm_of<T>(key: &PKeyRef<T>) -> Option<CryptographicAlgorithm
     known.map(|(algorithm, ..)| *algorithm)
 }
 
-/// The *Cryptographic Length* of a key: the bits of its modulus (KMIP
-/// 2.1, section 3.1, table 11).
+/// The *Cryptographic Length* of a key: the bits of its modulus, or of
+/// the order of its curve (KMIP 2.1, sections 3.1, table 11, and 6.1.9).
 pub(super) fn bits_of<T: HasPublic>(key: &PKeyRef<T>) -> i32 {
     i32::try_from(key.bits()).unwrap_or(i32::MAX)
 }
@@ -430,6 +475,61 @@ fn dsa_of_numbers(material: &KeyMaterial) -> Result<Dsa<Private>, Refusal> {
     built.map_err(|_| not_a_key(what))
 }
 
+// --- Elliptic curves ----------------------------------------------------------
+
+/// The curve a transparent key names.
+fn group_of(curve: Enumerated<RecommendedCurve>) -> Result<EcGroup, Refusal> {
+    let known = CURVES.iter().find(|(known, ..)| curve == *known);
+    let (_, nid, _) = known.ok_or_else(|| {
+        let why = "this server has the curves P-256, P-384 and P-521";
+        refusal(ResultReason::FeatureNotSupported, why)
+    })?;
+    EcGroup::from_curve_name(*nid).map_err(failed)
+}
+
+/// The private key of a *Transparent EC Private Key* (KMIP 2.1, section
+/// 3.11). The format has no public point, and a key of OpenSSL needs it:
+/// it is the generator of the curve times `D`, which OpenSSL computes.
+fn ec_of_number(curve: Enumerated<RecommendedCurve>, d: &[u8]) -> Result<EcKey<Private>, Refusal> {
+    let what = "a Transparent EC Private Key";
+    let (group, mut d) = (group_of(curve)?, Number::read(d, what)?);
+    d.set_const_time();
+    let mut order = BigNum::new().map_err(failed)?;
+    let built = (|| {
+        let mut ctx = BigNumContext::new()?;
+        group.order(&mut order, &mut ctx)?;
+        if d.num_bits() == 0 || *d.0 >= *order {
+            return Ok(None);
+        }
+        let mut point = EcPoint::new(&group)?;
+        point.mul_generator2(&group, &d, &mut ctx)?;
+        EcKey::from_private_components(&group, &d, &point).map(Some)
+    })();
+    built.map_err(failed)?.ok_or_else(|| not_a_key(what))
+}
+
+/// The public point of a key, not compressed: the byte 4 and its two
+/// numbers (KMIP 2.1, section 11.24, *EC Public Key Type Uncompressed*).
+fn point_of<T: HasPublic>(ec: &EcKey<T>) -> Result<Vec<u8>, Refusal> {
+    let mut ctx = BigNumContext::new().map_err(failed)?;
+    let form = PointConversionForm::UNCOMPRESSED;
+    let point = ec.public_key().to_bytes(ec.group(), form, &mut ctx);
+    point.map_err(failed)
+}
+
+/// The public key of a *Transparent EC Public Key* (KMIP 2.1, section
+/// 3.12). OpenSSL refuses bytes that are not a point of the curve.
+fn ec_of_point(
+    curve: Enumerated<RecommendedCurve>,
+    point: &[u8],
+) -> Result<EcKey<Public>, Refusal> {
+    let group = group_of(curve)?;
+    let mut ctx = BigNumContext::new().map_err(failed)?;
+    EcPoint::from_bytes(&group, point, &mut ctx)
+        .and_then(|point| EcKey::from_public_key(&group, &point))
+        .map_err(|_| not_a_key("a Transparent EC Public Key"))
+}
+
 // --- Reading ------------------------------------------------------------------
 
 /// The bytes of a key in DER, if they are few enough to be one.
@@ -470,9 +570,20 @@ pub(super) fn private_key(
             Some(KeyFormatType::TransparentDsaPrivateKey),
             KeyMaterial::TransparentDsaPrivateKey { .. },
         ) => PKey::from_dsa(dsa_of_numbers(material)?).map_err(failed)?,
+        (
+            Some(KeyFormatType::TransparentEcPrivateKey),
+            KeyMaterial::TransparentEcPrivateKey {
+                recommended_curve,
+                d,
+            },
+        ) => PKey::from_ec_key(ec_of_number(*recommended_curve, d)?).map_err(failed)?,
         _ => return Err(not_taken(format, "a private key")),
     };
     match key.id() {
+        Id::EC if curve_of(&key).is_some() => {
+            let checked = key.ec_key().and_then(|ec| ec.check_key());
+            checked.map_err(|_| not_a_key("an EC private key"))?;
+        }
         Id::RSA => {
             let what = "an RSA private key of two primes";
             rsa_checked(&key.rsa().map_err(failed)?, what)?;
@@ -482,7 +593,8 @@ pub(super) fn private_key(
             dsa_checked(&dsa, Some(dsa.priv_key()), "a DSA private key")?;
         }
         _ => {
-            let why = "this server registers a private key of RSA or of DSA";
+            let why = "this server registers a private key of RSA, of DSA, or on the curves P-256, \
+                       P-384 and P-521";
             return Err(refusal(ResultReason::FeatureNotSupported, why));
         }
     }
@@ -503,8 +615,8 @@ pub(super) fn of_the_backend(pkcs8: &[u8]) -> Result<PKey<Private>, Refusal> {
 
 /// The public key a client registers, read from its format and checked.
 ///
-/// `None` is a key that is public and that this server does not read:
-/// one of another algorithm than RSA and DSA. It is kept as it came, and
+/// `None` is a key that is public and that this server does not read: one
+/// of another algorithm, or on another curve. It is kept as it came, and
 /// given back so.
 pub(super) fn public_key(
     format: Enumerated<KeyFormatType>,
@@ -546,6 +658,19 @@ pub(super) fn public_key(
                 (|| Dsa::from_public_components(p.give()?, q.give()?, g.give()?, y.give()?))();
             PKey::from_dsa(dsa.map_err(failed)?).map_err(failed)?
         }
+        (
+            Some(KeyFormatType::TransparentEcPublicKey),
+            KeyMaterial::TransparentEcPublicKey {
+                recommended_curve,
+                q_string,
+            },
+        ) if CURVES
+            .iter()
+            .any(|(known, ..)| *recommended_curve == *known) =>
+        {
+            let ec = ec_of_point(*recommended_curve, q_string)?;
+            PKey::from_ec_key(ec).map_err(failed)?
+        }
         // Public by their fields, and not read.
         (
             Some(KeyFormatType::TransparentDhPublicKey),
@@ -560,6 +685,18 @@ pub(super) fn public_key(
     match key.id() {
         Id::RSA => rsa_public_checked(&key.rsa().map_err(failed)?, "an RSA public key")?,
         Id::DSA => dsa_checked(&key.dsa().map_err(failed)?, None, "a DSA public key")?,
+        Id::EC => {
+            let Some(curve) = curve_of(&key) else {
+                return Ok(None);
+            };
+            let ec = key.ec_key().map_err(failed)?;
+            ec.check_key().map_err(|_| not_a_key("an EC public key"))?;
+            // Made again from its point: OpenSSL writes a key with its
+            // point compressed if it was read so, and no format this server
+            // converts to says that it is.
+            let ec = ec_of_point(curve.into(), &point_of(&ec)?)?;
+            return PKey::from_ec_key(ec).map(Some).map_err(failed);
+        }
         _ => return Ok(None),
     }
     Ok(Some(key))
@@ -571,6 +708,13 @@ pub(super) fn public_key(
 /// contract (`kmipkit_plugin::Material`).
 pub(super) fn pkcs8(key: &PKey<Private>) -> Result<Secret<Vec<u8>>, Refusal> {
     key.private_key_to_pkcs8().map(Secret::new).map_err(failed)
+}
+
+/// The public key of a pair the backend made, which is a DER
+/// *SubjectPublicKeyInfo* (`kmipkit_plugin::KeyFacts::public_key`).
+pub(super) fn made_public_key(spki: &[u8]) -> Option<PKey<Public>> {
+    let key = PKey::public_key_from_der(der(spki, "").ok()?).ok()?;
+    (algorithm_of(&key)? != CryptographicAlgorithm::Ec || curve_of(&key).is_some()).then_some(key)
 }
 
 /// A private key in one of the formats of its algorithm, as OpenSSL
@@ -585,7 +729,15 @@ pub(super) fn private_material(
             let der = rsa.private_key_to_der().map(Secret::new);
             KeyMaterial::Bytes(der.map_err(failed)?)
         }
-        (Id::RSA | Id::DSA, Some(KeyFormatType::Pkcs8)) => KeyMaterial::Bytes(pkcs8(key)?),
+        (Id::RSA | Id::DSA | Id::EC, Some(KeyFormatType::Pkcs8)) => KeyMaterial::Bytes(pkcs8(key)?),
+        (Id::EC, Some(KeyFormatType::TransparentEcPrivateKey)) => {
+            let curve = curve_of(key).ok_or_else(|| not_given(format))?;
+            let ec = key.ec_key().map_err(failed)?;
+            KeyMaterial::TransparentEcPrivateKey {
+                recommended_curve: curve.into(),
+                d: secret(ec.private_key())?,
+            }
+        }
         (Id::RSA, Some(KeyFormatType::TransparentRsaPrivateKey)) => {
             let rsa = key.rsa().map_err(failed)?;
             let of = |number: Option<&BigNumRef>| number.map(secret).transpose();
@@ -625,8 +777,15 @@ pub(super) fn public_material<T: HasPublic>(
             let rsa = key.rsa().map_err(failed)?;
             bytes(rsa.public_key_to_der_pkcs1()).map_err(failed)?
         }
-        (Id::RSA | Id::DSA, Some(KeyFormatType::X509)) => {
+        (Id::RSA | Id::DSA | Id::EC, Some(KeyFormatType::X509)) => {
             bytes(key.public_key_to_der()).map_err(failed)?
+        }
+        (Id::EC, Some(KeyFormatType::TransparentEcPublicKey)) => {
+            let curve = curve_of(key).ok_or_else(|| not_given(format))?;
+            KeyMaterial::TransparentEcPublicKey {
+                recommended_curve: curve.into(),
+                q_string: point_of(&key.ec_key().map_err(failed)?)?,
+            }
         }
         (Id::RSA, Some(KeyFormatType::TransparentRsaPublicKey)) => {
             let rsa = key.rsa().map_err(failed)?;
@@ -657,6 +816,12 @@ mod tests {
 
     const RSA: CryptographicAlgorithm = CryptographicAlgorithm::Rsa;
     const DSA: CryptographicAlgorithm = CryptographicAlgorithm::Dsa;
+    const EC: CryptographicAlgorithm = CryptographicAlgorithm::Ec;
+
+    fn ec(nid: Nid) -> PKey<Private> {
+        let group = EcGroup::from_curve_name(nid).unwrap();
+        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    }
 
     fn rsa() -> PKey<Private> {
         PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
@@ -684,7 +849,14 @@ mod tests {
     /// key it was made from.
     #[test]
     fn a_key_read_from_any_format_is_the_same_key_in_every_format() {
-        for (algorithm, key) in [(RSA, rsa()), (DSA, dsa())] {
+        let keys = [
+            (RSA, rsa()),
+            (DSA, dsa()),
+            (EC, ec(Nid::X9_62_PRIME256V1)),
+            (EC, ec(Nid::SECP384R1)),
+            (EC, ec(Nid::SECP521R1)),
+        ];
+        for (algorithm, key) in keys {
             let of_private = formats(algorithm, true);
             for came in of_private {
                 let material = private_material(&key, (*came).into()).unwrap();
@@ -728,6 +900,75 @@ mod tests {
             let refused = reason(public_material(&half, other.into()));
             assert_eq!(refused, ResultReason::KeyFormatTypeNotSupported);
         }
+    }
+
+    #[test]
+    fn a_key_on_a_curve_is_one_of_that_curve_or_it_is_refused() {
+        let p256 = RecommendedCurve::P256;
+        let private = |curve: RecommendedCurve, d: &[u8]| {
+            let material = KeyMaterial::TransparentEcPrivateKey {
+                recommended_curve: curve.into(),
+                d: Secret::new(d.to_vec()),
+            };
+            private_key(KeyFormatType::TransparentEcPrivateKey.into(), &material)
+        };
+        let public = |curve: RecommendedCurve, q_string: Vec<u8>| {
+            let material = KeyMaterial::TransparentEcPublicKey {
+                recommended_curve: curve.into(),
+                q_string,
+            };
+            public_key(KeyFormatType::TransparentEcPublicKey.into(), &material)
+        };
+        let key = ec(Nid::X9_62_PRIME256V1).ec_key().unwrap();
+        let point = point_of(&key).unwrap();
+
+        // The number of a private key is from 1 to the order less one.
+        let mut ctx = BigNumContext::new().unwrap();
+        let mut order = BigNum::new().unwrap();
+        key.group().order(&mut order, &mut ctx).unwrap();
+        for wrong in [written(&order).unwrap(), vec![0], vec![0xFF], vec![]] {
+            let refused = private(p256, &wrong);
+            assert_eq!(reason(refused), ResultReason::InvalidField, "{wrong:?}");
+        }
+        order.sub_word(1).unwrap();
+        assert!(private(p256, &written(&order).unwrap()).is_ok());
+
+        // A point of another curve, one that is on none, infinity, and
+        // nothing.
+        let mut moved = point.clone();
+        moved[64] ^= 1;
+        for (curve, wrong) in [
+            (RecommendedCurve::P384, point.clone()),
+            (p256, moved),
+            (p256, vec![0]),
+            (p256, vec![]),
+        ] {
+            assert_eq!(reason(public(curve, wrong)), ResultReason::InvalidField);
+        }
+
+        // A curve this server does not read: a public key is kept as it
+        // came, and a private key is refused.
+        let k256 = RecommendedCurve::Secp256k1;
+        assert!(public(k256, point.clone()).unwrap().is_none());
+        let refused = private(k256, &[1]);
+        assert_eq!(reason(refused), ResultReason::FeatureNotSupported);
+        let other = ec(Nid::SECP256K1);
+        let refused = private_key(
+            KeyFormatType::Pkcs8.into(),
+            &bytes(pkcs8(&other).unwrap().to_vec()),
+        );
+        assert_eq!(reason(refused), ResultReason::FeatureNotSupported);
+
+        // A compressed point is the same key, and is given whole.
+        let form = PointConversionForm::COMPRESSED;
+        let short = key.public_key().to_bytes(key.group(), form, &mut ctx);
+        let read = public(p256, short.unwrap()).unwrap().unwrap();
+        let given = public_material(&read, KeyFormatType::TransparentEcPublicKey.into());
+        let whole = KeyMaterial::TransparentEcPublicKey {
+            recommended_curve: p256.into(),
+            q_string: point,
+        };
+        assert_eq!(given.unwrap(), whole);
     }
 
     /// The numbers of an RSA key, as a client writes them.
@@ -972,12 +1213,7 @@ mod tests {
 
     #[test]
     fn a_key_of_another_algorithm_is_not_registered() {
-        use openssl::ec::{EcGroup, EcKey};
-        use openssl::nid::Nid;
-
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let on_a_curve = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-        for key in [on_a_curve, PKey::generate_ed25519().unwrap()] {
+        for key in [ec(Nid::SECP256K1), PKey::generate_ed25519().unwrap()] {
             let der = key.private_key_to_pkcs8().unwrap();
             let refused = private_key(KeyFormatType::Pkcs8.into(), &bytes(der));
             assert_eq!(reason(refused), ResultReason::FeatureNotSupported);

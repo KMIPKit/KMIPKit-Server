@@ -1,0 +1,332 @@
+//! *Create Key Pair* (KMIP 2.0 and 2.1, section 6.1.9; 3.0, section
+//! 6.1.10): one key of the backend and two objects, linked to each other
+//! (decision 0033).
+//!
+//! The private key is in the backend and never comes here. The public one
+//! is not secret: the backend says it, and the catalogue keeps it whole,
+//! as it keeps one that a client registers. Both objects are written in one
+//! transaction, the one that ends the row of the journal, so whatever cuts
+//! the operation leaves both or neither.
+
+use kmipkit::protocol::Identifier;
+use kmipkit::protocol::attributes::{Attribute as Given, Link};
+use kmipkit::protocol::operations::{CreateKeyPairRequest, CreateKeyPairResponse, Payload, Raw};
+use kmipkit::s2c::Refusal;
+use kmipkit::spec::{
+    CryptographicAlgorithm, CryptographicUsageMask, Enumeration, LinkType, ObjectType,
+    RecommendedCurve, ResultReason, Tag,
+};
+use kmipkit::ttlv::Ttlv;
+use kmipkit_plugin::{CreateKey, Created, KeyClass, KeySpec, ObjectId};
+
+use super::operations::{
+    Body, Wanted, bits, first, invalid, made_here, made_now, missing, new_id, no_dates, no_masks,
+    refusal, too_large, wanted,
+};
+use super::{Core, attributes, catalogue_refusal, journal, material};
+use crate::door::Call;
+use crate::store::{JournalKind, Object};
+
+/// What a pair is made of.
+struct Pair {
+    algorithm: CryptographicAlgorithm,
+    curve: Option<RecommendedCurve>,
+    length: i32,
+    /// The three, for the backend.
+    spec: KeySpec,
+    /// What the private key may be used for.
+    usage: CryptographicUsageMask,
+}
+
+/// What a request asks of each half, and of both.
+struct Asked {
+    private: Wanted,
+    public: Wanted,
+    pair: Pair,
+}
+
+fn value(why: impl Into<String>) -> Refusal {
+    refusal(ResultReason::InvalidAttributeValue, why)
+}
+
+/// The value of an attribute that "SHALL contain the same value for both
+/// Private and Public Key" (KMIP 2.1, table 191), of the half that says it.
+fn same<T: PartialEq>(
+    private: Option<T>,
+    public: Option<T>,
+    name: &str,
+) -> Result<Option<T>, Refusal> {
+    match (private, public) {
+        (Some(private), Some(public)) if private != public => Err(value(format!(
+            "the two keys of a pair have the same {name}"
+        ))),
+        (private, public) => Ok(private.or(public)),
+    }
+}
+
+/// What the attributes of a request say that both keys are.
+fn pair_wanted(private: &Wanted, public: &Wanted, rsa_most_bits: u32) -> Result<Pair, Refusal> {
+    let (private, public) = (&private.given, &public.given);
+    macro_rules! both {
+        ($attribute:ident, $name:literal) => {
+            same(
+                first!(private, $attribute),
+                first!(public, $attribute),
+                $name,
+            )
+        };
+    }
+    let algorithm = both!(CryptographicAlgorithm, "Cryptographic Algorithm")?;
+    let length = both!(CryptographicLength, "Cryptographic Length")?;
+    let domain = both!(
+        CryptographicDomainParameters,
+        "Cryptographic Domain Parameters"
+    )?;
+    let missing = |name| missing("a key pair", name);
+    let algorithm = algorithm.ok_or_else(|| missing("Cryptographic Algorithm"))?;
+    let usage = first!(private, CryptographicUsageMask).zip(first!(public, CryptographicUsageMask));
+    let (usage, _) = usage.ok_or_else(|| missing("Cryptographic Usage Mask, in each key,"))?;
+
+    let (algorithm, curve, length) = match algorithm.known() {
+        Some(CryptographicAlgorithm::Rsa) => {
+            if domain.is_some() {
+                let why = "an RSA key has no Cryptographic Domain Parameters";
+                return Err(value(why));
+            }
+            let length = length.ok_or_else(|| missing("Cryptographic Length"))?;
+            if bits(length)? > rsa_most_bits {
+                let why = format!("this server makes RSA keys of up to {rsa_most_bits} bits");
+                return Err(refusal(ResultReason::ServerLimitExceeded, why));
+            }
+            (CryptographicAlgorithm::Rsa, None, length)
+        }
+        Some(CryptographicAlgorithm::Ec) => {
+            if domain
+                .as_ref()
+                .is_some_and(|domain| domain.qlength.is_some())
+            {
+                return Err(value("a key on a curve has no Qlength"));
+            }
+            let named = domain.and_then(|domain| domain.recommended_curve);
+            if named.is_none() && length.is_none() {
+                return Err(missing("Cryptographic Domain Parameters"));
+            }
+            let (curve, length) = material::curve_for(named, length).ok_or_else(|| {
+                value(
+                    "this server has the curves P-256, P-384 and P-521, whose Cryptographic \
+                     Length is 256, 384 and 521",
+                )
+            })?;
+            (CryptographicAlgorithm::Ec, Some(curve), length)
+        }
+        _ => {
+            let why = "this server makes key pairs of RSA and, with a curve, of EC";
+            return Err(value(why));
+        }
+    };
+    let mut spec = KeySpec::new(KeyClass::Private, Some(algorithm.into()), bits(length)?);
+    spec.curve = curve.map(Into::into);
+    Ok(Pair {
+        algorithm,
+        curve,
+        length,
+        spec,
+        usage,
+    })
+}
+
+/// *Cryptographic Parameters* are the same for both keys (KMIP 2.1, table
+/// 191), so those of one alone are of the other too.
+fn same_parameters(private: &mut Wanted, public: &mut Wanted) -> Result<(), Refusal> {
+    let name = Tag::CryptographicParameters.name();
+    let of = |wanted: &Wanted| -> Vec<_> {
+        let rows = wanted.rows.iter().filter(|row| row.name == name);
+        rows.cloned().collect()
+    };
+    let (of_private, of_public) = (of(private), of(public));
+    match (of_private.is_empty(), of_public.is_empty()) {
+        (true, false) => private.rows.extend(of_public),
+        (false, true) => public.rows.extend(of_private),
+        _ if of_private.len() == of_public.len()
+            && of_private.iter().all(|row| of_public.contains(row)) => {}
+        _ => {
+            let why = "the two keys of a pair have the same Cryptographic Parameters";
+            return Err(value(why));
+        }
+    }
+    Ok(())
+}
+
+impl Core {
+    fn pair_asked(&self, call: &Call<'_>) -> Result<Asked, Refusal> {
+        let request =
+            CreateKeyPairRequest::decode(&call.item.payload, call.version).map_err(invalid)?;
+        if request.common_protection_storage_masks.is_some()
+            || request.private_protection_storage_masks.is_some()
+            || request.public_protection_storage_masks.is_some()
+        {
+            return Err(no_masks());
+        }
+        if request.seed.is_some() {
+            let why = "this server makes no key from a Seed";
+            return Err(refusal(ResultReason::FeatureNotSupported, why));
+        }
+        let common = request.common_attributes.unwrap_or_default();
+        let half = |own: Option<Vec<Given>>| {
+            let mut half = wanted(&attributes::merged(&common, &own.unwrap_or_default()))?;
+            made_here(&mut half)?;
+            if half.dated && self.keeps_state() {
+                return Err(no_dates());
+            }
+            let of_the_pair = |link: &Link| {
+                let known = link.link_type.known();
+                matches!(
+                    known,
+                    Some(LinkType::PublicKeyLink | LinkType::PrivateKeyLink)
+                )
+            };
+            let links = half.given.iter().filter_map(Given::as_link);
+            if links.into_iter().any(|link| of_the_pair(&link)) {
+                let why = "the server makes the links between the two keys of a pair";
+                return Err(refusal(ResultReason::AttributeReadOnly, why));
+            }
+            Ok(half)
+        };
+        let mut private = half(request.private_key_attributes)?;
+        let mut public = half(request.public_key_attributes)?;
+        let pair = pair_wanted(&private, &public, self.settings.rsa_most_bits)?;
+        same_parameters(&mut private, &mut public)?;
+        // Together: a Name in the Common Attributes would be of two objects.
+        self.names_free(call, &[&private.given[..], &public.given[..]].concat())?;
+        Ok(Asked {
+            private,
+            public,
+            pair,
+        })
+    }
+
+    /// *Create Key Pair*.
+    pub(super) fn create_key_pair(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        let ready = self.pair_asked(call).and_then(|asked| {
+            let ids = (new_id()?, new_id()?);
+            let response = CreateKeyPairResponse {
+                private_key_unique_identifier: Identifier::Id(ids.0.0.clone()),
+                public_key_unique_identifier: Identifier::Id(ids.1.0.clone()),
+                raw_ttlv: Raw::default(),
+                raw_json: Raw::default(),
+                raw_xml: Raw::default(),
+                extensions: Vec::new(),
+                unread_attributes: Vec::new(),
+            };
+            let payload = response
+                .encode(call.version)
+                .map_err(|_| catalogue_refusal("the server failed"))?;
+            // Asked before anything changes (decision 0013, point 8).
+            match call.fits(&payload) {
+                true => Ok((asked, ids, payload)),
+                false => Err(too_large()),
+            }
+        });
+        let (asked, (id, public_id), payload) = match ready {
+            Ok(ready) => ready,
+            Err(refused) => return self.refuse(call, refused),
+        };
+
+        let pair = &asked.pair;
+        let request = CreateKey::new(
+            id.clone(),
+            pair.spec.clone(),
+            pair.usage,
+            asked.private.extractable,
+        );
+        self.journal_create(
+            &journal::Asked::of(call),
+            &id,
+            JournalKind::Create,
+            |backend, context| backend.create_key_pair(context, &request),
+            |created| self.pair_made(call, &asked, (&id, &public_id), created),
+        )
+        .map_err(|mut refused| {
+            // The reason has a name for each key of a pair (KMIP 2.1, table
+            // 192).
+            if refused.reason == ResultReason::ProtectionStorageUnavailable {
+                refused.reason = ResultReason::PrivateProtectionStorageUnavailable;
+            }
+            refused
+        })?;
+        // "The ID Placeholder value SHALL be set to the Unique Identifier
+        // of the Private Key."
+        *call.placeholder = Some(id.0);
+        Ok(payload)
+    }
+
+    /// The two objects of a pair the backend made. If it did not say a
+    /// public key that is the one asked for, there is no pair to keep.
+    fn pair_made(
+        &self,
+        call: &Call<'_>,
+        asked: &Asked,
+        (id, public_id): (&ObjectId, &ObjectId),
+        created: &Created,
+    ) -> Result<Vec<Object>, &'static str> {
+        let facts = &created.facts;
+        let pair = &asked.pair;
+        let is = |what: Given| move |said: &Given| *said == what;
+        let algorithm = pair.algorithm.into();
+        let brought = facts
+            .public_key
+            .as_deref()
+            .and_then(material::made_public_key)
+            .filter(|brought| {
+                let said = &brought.said;
+                said.iter()
+                    .any(is(Given::CryptographicAlgorithm(algorithm)))
+                    && said.iter().any(is(Given::CryptographicLength(pair.length)))
+                    && pair
+                        .curve
+                        .is_none_or(|curve| said.iter().any(is(material::on_curve(curve))))
+            })
+            .ok_or("it made a pair and did not say the public key that was asked for")?;
+        let (shell, format) =
+            material::shell_of_a_new_key(KeyClass::Private, algorithm, pair.length)
+                .ok_or("the private key of the pair cannot be written")?;
+
+        let now = attributes::now();
+        let link = |link_type, id: &ObjectId| Given::Link(Link::new(link_type, id.0.as_str()));
+        let mut of_private = vec![
+            Given::CryptographicAlgorithm(algorithm),
+            Given::CryptographicLength(pair.length),
+            Given::KeyFormatType(format.into()),
+        ];
+        of_private.extend(pair.curve.map(material::on_curve));
+        // The server never sees the private key, so its Digest is the one
+        // the backend gives, if it does (KMIP 2.1, section 4.21).
+        of_private.extend(facts.digests.iter().cloned().map(Given::Digest));
+        let mut of_public = brought.said;
+        for (made, other) in [
+            (&mut of_private, link(LinkType::PublicKeyLink, public_id)),
+            (&mut of_public, link(LinkType::PrivateKeyLink, id)),
+        ] {
+            made.extend(made_now(now));
+            made.push(other);
+        }
+        let private = Body {
+            object_type: ObjectType::PrivateKey,
+            key: Some(created.key.clone()),
+            class: Some(KeyClass::Private),
+            format: Some(format.into()),
+            shell: Some(shell),
+        };
+        let public = Body {
+            object_type: ObjectType::PublicKey,
+            key: None,
+            class: None,
+            format: brought.format,
+            shell: Some(brought.shell),
+        };
+        let leaves = facts.extractable;
+        let private = self.new_object(call, id, now, &asked.private, leaves, of_private, private);
+        let public = self.new_object(call, public_id, now, &asked.public, true, of_public, public);
+        Ok(vec![private, public])
+    }
+}

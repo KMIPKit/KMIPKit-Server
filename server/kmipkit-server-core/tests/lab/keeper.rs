@@ -13,7 +13,7 @@ use kmipkit::spec::Tag;
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, Capabilities, Context, CreateKey, Created, Crypt,
     Crypted, Cursor, Destroyed, ErrorKind, Found, Health, ImportKey, KeyFacts, KeyPage, KeyRef,
-    Material, ObjectId, StateChange,
+    Mac, Maced, Material, ObjectId, Sign, Signed, StateChange, Verified, Verify, VerifyMac,
 };
 
 /// The descriptions the backend has, by the identifier of the object:
@@ -128,6 +128,44 @@ impl Backend for Keeper {
         req: &Crypt<'_>,
     ) -> Result<Crypted, BackendError> {
         self.inner.crypt(ctx, id, key, req)
+    }
+
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        self.inner.create_key_pair(ctx, req)
+    }
+
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        self.inner.sign(ctx, id, key, req)
+    }
+
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        self.inner.verify(ctx, req)
+    }
+
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        self.inner.mac(ctx, id, key, req)
+    }
+
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        self.inner.verify_mac(ctx, id, key, req)
     }
 
     fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {

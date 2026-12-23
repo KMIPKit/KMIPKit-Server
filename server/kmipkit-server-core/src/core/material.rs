@@ -20,9 +20,9 @@
 //!
 //! - a symmetric key as *Raw* or as *Transparent Symmetric Key*, which are
 //!   the same bytes;
-//! - an RSA and a DSA key, private or public, in any of the formats of
-//!   its algorithm: the module [`keys`] has the table, and OpenSSL does
-//!   the conversion.
+//! - a key of RSA, of DSA or on a curve, private or public, in any of the
+//!   formats of its algorithm: the module [`keys`] has the table, and
+//!   OpenSSL does the conversion.
 //!
 //! A private key is kept as the PKCS#8 OpenSSL writes of it, whatever it
 //! came in, so what comes back is the same key and not always the same
@@ -30,12 +30,12 @@
 
 use kmipkit::protocol::Enumerated;
 use kmipkit::protocol::attributes::Attribute as Given;
-use kmipkit::protocol::attributes::Digest;
+use kmipkit::protocol::attributes::{CryptographicDomainParameters, Digest};
 use kmipkit::protocol::objects::{KeyBlock, KeyMaterial, KeyValue, ManagedObject};
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{
     CertificateType, CryptographicAlgorithm, DigitalSignatureAlgorithm, HashingAlgorithm,
-    KeyCompressionType, KeyFormatType, ObjectType, ResultReason, Tag,
+    KeyCompressionType, KeyFormatType, ObjectType, RecommendedCurve, ResultReason, Tag,
 };
 use kmipkit::ttlv::{self, Ttlv, Value};
 use kmipkit::{Secret, Version};
@@ -48,6 +48,8 @@ use super::catalogue_refusal;
 use super::operations::refusal;
 
 mod keys;
+
+pub(super) use keys::curve_for;
 
 /// What a *Register* brings, taken apart.
 pub(super) struct Brought {
@@ -181,6 +183,11 @@ fn said_by(block: &KeyBlock) -> Vec<Given> {
     );
     said.extend(block.cryptographic_length.map(Given::CryptographicLength));
     said
+}
+
+/// The attribute that says the curve of a key (KMIP 2.1, section 4.14).
+pub(super) fn on_curve(curve: RecommendedCurve) -> Given {
+    Given::CryptographicDomainParameters(CryptographicDomainParameters::curve(curve))
 }
 
 /// The same key block, without its key: nothing of the key is copied.
@@ -332,6 +339,11 @@ pub(super) fn brought(object: &ManagedObject) -> Result<Brought, Refusal> {
                 default = (*formats.first().ok_or_else(failed)?).into();
             }
             said = said_by(&says);
+            said.extend(
+                key.as_ref()
+                    .and_then(|key| keys::curve_of(key))
+                    .map(on_curve),
+            );
             // As it came, in its own format; as OpenSSL writes it, in
             // another.
             let in_format = |asked: Enumerated<KeyFormatType>| match &key {
@@ -366,6 +378,7 @@ pub(super) fn brought(object: &ManagedObject) -> Result<Brought, Refusal> {
             shell.cryptographic_algorithm = Some(algorithm.into());
             shell.cryptographic_length = Some(keys::bits_of(&key));
             said = said_by(&shell);
+            said.extend(keys::curve_of(&key).map(on_curve));
             let in_format = |asked: Enumerated<KeyFormatType>| {
                 let material = keys::private_material(&key, asked)?;
                 Ok(ManagedObject::PrivateKey(filled(&shell, asked, material)))
@@ -504,21 +517,61 @@ fn said_by_certificate(der: &[u8]) -> Result<Vec<Given>, Refusal> {
     Ok(said)
 }
 
-/// The shell of a symmetric key the server made: *Create* keeps what
-/// *Register* would, so that *Get* reads one form.
+/// The shell of a key the server made, symmetric or private, and its
+/// format, the default of its algorithm (KMIP 2.1, section 4.26, table
+/// 81): *Create* and *Create Key Pair* keep what *Register* would, so that
+/// *Get* reads one form.
 pub(super) fn shell_of_a_new_key(
-    algorithm: Enumerated<kmipkit::spec::CryptographicAlgorithm>,
+    class: KeyClass,
+    algorithm: Enumerated<CryptographicAlgorithm>,
     bits: i32,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, KeyFormatType)> {
+    let (format, object): (_, fn(KeyBlock) -> ManagedObject) = match class {
+        KeyClass::Private => {
+            let formats = keys::formats(algorithm.known()?, true);
+            (*formats.first()?, ManagedObject::PrivateKey)
+        }
+        _ => (KeyFormatType::Raw, ManagedObject::SymmetricKey),
+    };
     let block = KeyBlock {
-        key_format_type: KeyFormatType::Raw.into(),
+        key_format_type: format.into(),
         key_compression_type: None,
         key_value: None,
         cryptographic_algorithm: Some(algorithm),
         cryptographic_length: Some(bits),
         key_wrapping_data: None,
     };
-    shell_of(&ManagedObject::SymmetricKey(block)).ok()
+    Some((shell_of(&object(block)).ok()?, format))
+}
+
+/// The public key of a pair the backend made, as a *Register* of it in the
+/// default format of its algorithm would bring it. `None` if it is no key
+/// that this server reads.
+pub(super) fn made_public_key(spki: &[u8]) -> Option<Brought> {
+    let key = keys::made_public_key(spki)?;
+    let algorithm = keys::algorithm_of(&key)?;
+    let format = Enumerated::Known(*keys::formats(algorithm, false).first()?);
+    let block = KeyBlock {
+        key_format_type: format,
+        key_compression_type: None,
+        key_value: None,
+        cryptographic_algorithm: Some(algorithm.into()),
+        cryptographic_length: Some(keys::bits_of(&key)),
+        key_wrapping_data: None,
+    };
+    let material = keys::public_material(&key, format).ok()?;
+    brought(&ManagedObject::PublicKey(filled(&block, format, material))).ok()
+}
+
+/// The public key of an object that the catalogue keeps, for the backend
+/// to verify with: a DER *SubjectPublicKeyInfo*. `None` for a key this
+/// server does not read, or an object that is not a public key.
+pub(super) fn public_key_of(shell: &[u8]) -> Option<Vec<u8>> {
+    let ManagedObject::PublicKey(block) = opened(shell)? else {
+        return None;
+    };
+    let key = keys::public_key(block.key_format_type, plain(&block).ok()?).ok()??;
+    key.public_key_to_der().ok()
 }
 
 /// A *Get* that may be answered: the object of the catalogue, and the
@@ -544,9 +597,9 @@ pub(super) fn asked(
     if let Some(asked) = compression {
         // KMIP 2.1, section 6.1.19: it "determines the compression method
         // for elliptic curve public keys", and the three versions say the
-        // same. This server converts no key on a curve: one is given in
-        // the compression its Key Block says it came in (section 3.1),
-        // and in no other.
+        // same. This server compresses no point: a key is given in the
+        // compression its Key Block says it came in (section 3.1), and in
+        // no other.
         let has = match &object {
             ManagedObject::PublicKey(block) => block.key_compression_type,
             _ => None,
@@ -588,6 +641,8 @@ pub(super) fn asked(
                     let key = plain(block).and_then(|material| keys::public_key(has, material));
                     let key = key.ok().flatten().ok_or_else(|| keys::not_given(asked))?;
                     *block = filled(block, asked, keys::public_material(&key, asked)?);
+                    // The point of a key on a curve is written whole.
+                    block.key_compression_type = None;
                     true
                 }
                 _ => false,

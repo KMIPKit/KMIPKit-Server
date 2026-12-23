@@ -7,7 +7,7 @@ use kmipkit::Secret;
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, Capabilities, Context, CreateKey, Created, Crypt,
     Crypted, Cursor, Destroyed, ErrorKind, Found, Health, ImportKey, KeyFacts, KeyPage, KeyRef,
-    Material, ObjectId, StateChange,
+    Mac, Maced, Material, ObjectId, Sign, Signed, StateChange, Verified, Verify, VerifyMac,
 };
 
 /// How a call to the backend is cut.
@@ -197,6 +197,44 @@ impl Backend for FailingBackend {
         req: &Crypt<'_>,
     ) -> Result<Crypted, BackendError> {
         self.cut("crypt", || self.inner.crypt(ctx, id, key, req))
+    }
+
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        self.cut("create_key_pair", || self.inner.create_key_pair(ctx, req))
+    }
+
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        self.cut("sign", || self.inner.sign(ctx, id, key, req))
+    }
+
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        self.cut("verify", || self.inner.verify(ctx, req))
+    }
+
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        self.cut("mac", || self.inner.mac(ctx, id, key, req))
+    }
+
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        self.cut("verify_mac", || self.inner.verify_mac(ctx, id, key, req))
     }
 
     fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {

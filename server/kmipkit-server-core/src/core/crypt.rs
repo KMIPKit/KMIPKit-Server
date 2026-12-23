@@ -4,7 +4,9 @@
 //!
 //! The backend computes, with the key it holds: the key never comes here.
 //! The core says whether the key may be used, and keeps what KMIP asks
-//! between the requests of long data.
+//! between the requests of long data. What does not depend on the
+//! operation, [`Core::using`] and what it calls, is of every use of a key:
+//! the module `signing` has the others.
 //!
 //! Nothing here writes what is encrypted or decrypted, an IV, additional
 //! data or a tag anywhere but in the call to the backend and in the
@@ -24,7 +26,7 @@ use kmipkit::protocol::operations::{
 };
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{
-    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, Mask, ObjectType,
+    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, Enumeration, Mask, ObjectType,
     ResultReason, State, UsageLimitsUnit,
 };
 use kmipkit::ttlv::Ttlv;
@@ -37,7 +39,56 @@ use crate::store::Object;
 
 /// The *Correlation Value* of long data: bytes of the system's random
 /// source, so that nobody guesses that of another.
-type Correlation = [u8; 16];
+pub(super) type Correlation = [u8; 16];
+
+/// What is done with a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Use {
+    Encrypt,
+    Decrypt,
+    Sign,
+    Verify,
+}
+
+impl Use {
+    /// Whether it protects data, or processes data that is protected
+    /// (decision 0028).
+    fn protects(self) -> bool {
+        match self {
+            Use::Encrypt | Use::Sign => true,
+            Use::Decrypt | Use::Verify => false,
+        }
+    }
+
+    /// What the *Cryptographic Usage Mask* of the key must have.
+    fn needs(self) -> CryptographicUsageMask {
+        match self {
+            Use::Encrypt => CryptographicUsageMask::ENCRYPT,
+            Use::Decrypt => CryptographicUsageMask::DECRYPT,
+            Use::Sign => CryptographicUsageMask::SIGN,
+            Use::Verify => CryptographicUsageMask::VERIFY,
+        }
+    }
+
+    fn of(direction: Direction) -> Use {
+        match direction {
+            Direction::Decrypt => Use::Decrypt,
+            // What is not known to process is held to the rule of what
+            // protects.
+            _ => Use::Encrypt,
+        }
+    }
+}
+
+/// The part of the data a request brings, and what is done with it.
+#[derive(Clone, Copy)]
+pub(super) struct Piece<'a> {
+    pub id: &'a ObjectId,
+    pub what: Use,
+    pub part: &'a Part,
+    /// How much data it is.
+    pub bytes: usize,
+}
 
 /// The long data between two of their requests.
 pub(super) type Streams = HashMap<Correlation, Stream>;
@@ -48,15 +99,16 @@ pub(super) struct Stream {
     client: String,
     /// The object whose key it began with, and what is done with it.
     object: ObjectId,
-    direction: Direction,
+    what: Use,
     /// The parameters it began with, which are those of every piece.
-    parameters: CryptographicParameters,
+    pub(super) parameters: CryptographicParameters,
     /// Where the backend has it.
-    backend: StreamRef,
-    /// The tag to verify at the end. KMIP gives it with the first request
-    /// (2.1, table 196: "this data MUST be supplied on the initial Decrypt
-    /// request"), and the contract with the last piece.
-    tag: Option<Vec<u8>>,
+    pub(super) backend: StreamRef,
+    /// The tag or the signature to verify at the end. KMIP gives a tag
+    /// with the first request (2.1, table 196: "this data MUST be supplied
+    /// on the initial Decrypt request"), and the contract with the last
+    /// piece.
+    pub(super) proof: Option<Vec<u8>>,
     /// The clear data the client is not given until the tag verifies, one
     /// buffer for each piece: one that grew would leave copies behind.
     /// `None` when there is no tag to wait for.
@@ -67,12 +119,55 @@ pub(super) struct Stream {
     touched: Instant,
 }
 
+impl Stream {
+    /// Long data that begins, before the backend has any of it.
+    pub(super) fn new(
+        call: &Call<'_>,
+        piece: Piece<'_>,
+        parameters: CryptographicParameters,
+        proof: Option<Vec<u8>>,
+    ) -> Stream {
+        Stream {
+            client: call.client.to_owned(),
+            object: piece.id.clone(),
+            what: piece.what,
+            parameters,
+            backend: StreamRef(Vec::new()),
+            proof,
+            held: None,
+            bytes: 0,
+            touched: Instant::now(),
+        }
+    }
+
+    /// The backend took a piece, and says where it goes on.
+    pub(super) fn went_on(
+        &mut self,
+        backend: Option<StreamRef>,
+        bytes: usize,
+    ) -> Result<(), Refusal> {
+        self.backend = backend.ok_or_else(|| catalogue_refusal("the server failed"))?;
+        self.bytes += bytes;
+        self.touched = Instant::now();
+        Ok(())
+    }
+}
+
+/// The name of long data: the one it has, or a new one.
+pub(super) fn name_of(begun: Option<Correlation>) -> Result<Correlation, Refusal> {
+    let mut name = begun.unwrap_or_default();
+    if begun.is_none() {
+        openssl::rand::rand_bytes(&mut name).map_err(|_| catalogue_refusal("the server failed"))?;
+    }
+    Ok(name)
+}
+
 /// The long data a request leaves half way, if it does, and its name.
-type GoesOn = Option<(Correlation, Stream)>;
+pub(super) type GoesOn = Option<(Correlation, Stream)>;
 
 /// Which part of the data a request brings.
 #[derive(Debug, PartialEq, Eq)]
-enum Part {
+pub(super) enum Part {
     Whole,
     First,
     Next(Vec<u8>),
@@ -81,7 +176,7 @@ enum Part {
 
 impl Part {
     /// As the three fields of the request say it.
-    fn of(
+    pub(super) fn of(
         correlation: Option<Vec<u8>>,
         init: Option<bool>,
         last: Option<bool>,
@@ -154,8 +249,8 @@ impl Asked {
 }
 
 /// The data of a request: "Yes for single-part. No for multi-part" (KMIP
-/// 2.1, tables 196 and 214).
-fn given(data: Option<Data>, part: &Part) -> Result<Secret<Vec<u8>>, Refusal> {
+/// 2.1, tables 196, 214 and 334).
+pub(super) fn given(data: Option<Data>, part: &Part) -> Result<Secret<Vec<u8>>, Refusal> {
     match data {
         Some(Data::Bytes(bytes)) => Ok(bytes),
         None if *part == Part::Whole => Err(refusal(
@@ -246,8 +341,8 @@ fn begins_well(
 }
 
 /// Whether a key in `state` may be used, which is decision 0028: the rule
-/// is of protecting (*Encrypt*) and of processing what is protected
-/// (*Decrypt*), and not of each operation. Answers the state if the use
+/// is of protecting (*Encrypt*, *Sign*) and of processing what is protected
+/// (*Decrypt*, *Signature Verify*), and not of each operation. Answers the state if the use
 /// needs the special permission of the client, for its audit line.
 ///
 /// NIST SP 800-57 Part 1 Rev. 5, sections 7.1 to 7.6, and KMIP 2.1, section
@@ -291,70 +386,79 @@ fn state_allows(
     Ok(Some(special))
 }
 
-/// What the use of a key needs of its object.
-struct Usable {
-    /// The key in the backend.
-    key: KeyRef,
-    kept: Vec<Given>,
-    /// The state whose special permission the use needed, if it did.
-    special: Option<State>,
+/// Whether the object is a key of the kind this use takes.
+fn fits_the_use(object: &Object, what: Use) -> Result<(), Refusal> {
+    let object_type = object.object_type.known();
+    let (takes, why) = match what {
+        Use::Encrypt | Use::Decrypt => (ObjectType::SymmetricKey, "encrypts and decrypts with"),
+        Use::Sign => (ObjectType::PrivateKey, "signs with"),
+        Use::Verify => (ObjectType::PublicKey, "verifies a signature with"),
+    };
+    if object_type == Some(takes) {
+        return Ok(());
+    }
+    // The specification has it, and this server does not yet.
+    let not_yet = matches!(what, Use::Encrypt | Use::Decrypt)
+        && matches!(
+            object_type,
+            Some(ObjectType::PublicKey | ObjectType::PrivateKey)
+        );
+    let reason = match not_yet {
+        true => ResultReason::FeatureNotSupported,
+        false => ResultReason::InvalidObjectType,
+    };
+    let why = format!("this server {why} a {}", takes.name());
+    Err(refusal(reason, why))
 }
 
-/// Whether the key of an object may be used now, by the client that asks.
-fn usable(call: &Call<'_>, object: &Object, direction: Direction) -> Result<Usable, Refusal> {
-    match object.object_type.known() {
-        Some(ObjectType::SymmetricKey) => {}
-        Some(ObjectType::PublicKey | ObjectType::PrivateKey) => {
-            let why = "this server encrypts and decrypts with symmetric keys";
-            return Err(refusal(ResultReason::FeatureNotSupported, why));
-        }
-        _ => {
-            let why = "the object is not a key to encrypt or decrypt with";
-            return Err(refusal(ResultReason::InvalidObjectType, why));
-        }
-    }
+/// Whether the key of an object may be used now, by the client that asks:
+/// its attributes, and the state whose special permission the use needed,
+/// if it did.
+fn usable(
+    call: &Call<'_>,
+    object: &Object,
+    what: Use,
+) -> Result<(Vec<Given>, Option<State>), Refusal> {
+    fits_the_use(object, what)?;
     let (kept, now) = (attributes::read_all(object)?, attributes::now());
     let state = attributes::state_at(object.state.known(), &kept, call.version, now);
-    // What is not known to process is held to the rule of what protects.
-    let special = state_allows(call, state, &kept, direction != Direction::Decrypt)?;
+    let special = state_allows(call, state, &kept, what.protects())?;
     // Section 4.40: before the Process Start Date nothing is processed.
     // Section 4.41: from the Protect Stop Date nothing is protected.
-    let (needed, out_of_time) = match direction {
-        Direction::Encrypt => (
-            CryptographicUsageMask::ENCRYPT,
-            first!(kept, ProtectStopDate)
-                .is_some_and(|date| date <= now)
-                .then_some("the Protect Stop Date of the key has been reached"),
-        ),
-        Direction::Decrypt => (
-            CryptographicUsageMask::DECRYPT,
-            first!(kept, ProcessStartDate)
-                .is_some_and(|date| date > now)
-                .then_some("the Process Start Date of the key has not been reached"),
-        ),
+    let out_of_time = match what.protects() {
+        true => first!(kept, ProtectStopDate)
+            .is_some_and(|date| date <= now)
+            .then_some("the Protect Stop Date of the key has been reached"),
+        false => first!(kept, ProcessStartDate)
+            .is_some_and(|date| date > now)
+            .then_some("the Process Start Date of the key has not been reached"),
     };
     if let Some(why) = out_of_time {
         return Err(refusal(ResultReason::WrongKeyLifecycleState, why));
     }
-    if !first!(kept, CryptographicUsageMask).is_some_and(|mask| mask.contains(needed)) {
+    if !first!(kept, CryptographicUsageMask).is_some_and(|mask| mask.contains(what.needs())) {
         let why = "the Cryptographic Usage Mask of the key does not allow it";
         let reason = ResultReason::IncompatibleCryptographicUsageMask;
         return Err(refusal(reason, why));
     }
-    let key = object.key.clone().ok_or_else(|| {
-        let why = "the backend has no key of this object";
-        refusal(ResultReason::KeyValueNotPresent, why)
-    })?;
-    Ok(Usable { key, kept, special })
+    Ok((kept, special))
 }
 
-/// How many units of its *Usage Limits* an encryption takes (KMIP 2.1,
-/// section 4.59): its bytes, or one for the whole of the data, however
-/// many requests it comes in.
-fn units(limits: &UsageLimits, asked: &Asked) -> Result<i64, Refusal> {
+/// The key of an object in the backend.
+pub(super) fn key_of(object: &Object) -> Result<KeyRef, Refusal> {
+    object.key.clone().ok_or_else(|| {
+        let why = "the backend has no key of this object";
+        refusal(ResultReason::KeyValueNotPresent, why)
+    })
+}
+
+/// How many units of its *Usage Limits* a use takes (KMIP 2.1, section
+/// 4.59): its bytes, or one for the whole of the data, however many
+/// requests it comes in.
+fn units(limits: &UsageLimits, piece: Piece<'_>) -> Result<i64, Refusal> {
     match limits.unit.known() {
-        Some(UsageLimitsUnit::Byte) => Ok(i64::try_from(asked.data.len()).unwrap_or(i64::MAX)),
-        Some(UsageLimitsUnit::Object) => Ok(asked.part.begins().into()),
+        Some(UsageLimitsUnit::Byte) => Ok(i64::try_from(piece.bytes).unwrap_or(i64::MAX)),
+        Some(UsageLimitsUnit::Object) => Ok(piece.part.begins().into()),
         _ => {
             let why = "this server does not count the unit of the Usage Limits of the key";
             Err(refusal(ResultReason::FeatureNotSupported, why))
@@ -366,13 +470,17 @@ fn units(limits: &UsageLimits, asked: &Asked) -> Result<i64, Refusal> {
 /// not say why: it was never given, it is of another client, of another
 /// key or of the other operation, its data ended, it waited too long, or
 /// another request is using it.
-fn no_such_stream() -> Refusal {
+pub(super) fn no_such_stream() -> Refusal {
     let why = "no data of this client and this key goes on with this Correlation Value";
     refusal(ResultReason::InvalidCorrelationValue, why)
 }
 
 fn server_limit(why: &str) -> Refusal {
     refusal(ResultReason::ServerLimitExceeded, why)
+}
+
+fn too_much() -> Refusal {
+    server_limit("the data is more than the server takes in parts")
 }
 
 impl Core {
@@ -396,28 +504,57 @@ impl Core {
             Ok(asked) => asked,
             Err(refused) => return self.refuse(call, refused),
         };
+        let piece = Piece {
+            id: &asked.id,
+            what: Use::of(direction),
+            part: &asked.part,
+            bytes: asked.data.len(),
+        };
+        self.using(
+            call,
+            piece,
+            |object, kept| {
+                let key = key_of(object)?;
+                Ok((key, self.work(call, direction, &asked, piece, kept)?))
+            },
+            |(key, work)| self.run_part(call, direction, &asked, piece, &key, work),
+        )
+    }
+
+    /// One request that uses a key: whether it may, its *Usage Limits*, the
+    /// call to the backend, its line of the audit trail and the long data
+    /// it leaves half way.
+    ///
+    /// `ready` is given the object and its attributes, and answers what
+    /// `run` needs to call the backend.
+    pub(super) fn using<W>(
+        &self,
+        call: &Call<'_>,
+        piece: Piece<'_>,
+        ready: impl FnOnce(&Object, &[Given]) -> Result<W, Refusal>,
+        run: impl FnOnce(W) -> Result<(Vec<Ttlv>, GoesOn), Refusal>,
+    ) -> Result<Vec<Ttlv>, Refusal> {
         // Read again for each request of long data: a key that was
         // revoked in between is not used for the rest of it, unless the
         // client has the permission its new state asks for.
-        let ready = self.look(call, &asked.id).and_then(|stored| {
-            let key = usable(call, &stored.object, direction)?;
-            let work = self.work(call, direction, &asked, &key.kept)?;
+        let ready = self.look(call, piece.id).and_then(|stored| {
+            let (kept, special) = usable(call, &stored.object, piece.what)?;
+            let work = ready(&stored.object, &kept)?;
             // Only what protects is limited (section 4.59).
-            let units = match first!(key.kept, UsageLimits) {
-                Some(limits) if direction == Direction::Encrypt => units(&limits, &asked)?,
+            let units = match first!(kept, UsageLimits) {
+                Some(limits) if piece.what.protects() => units(&limits, piece)?,
                 _ => 0,
             };
-            Ok((key, work, units))
+            Ok((work, special, units))
         });
-        let (Usable { key, special, .. }, work, units) = match ready {
+        let (work, special, units) = match ready {
             Ok(ready) => ready,
-            Err(refused) => return self.answer(call, &asked.id, Err(refused)),
+            Err(refused) => return self.answer(call, piece.id, Err(refused)),
         };
         if units > 0 {
-            self.allocate(call, &asked, units)?;
+            self.allocate(call, piece, units)?;
         }
-        let done = self.run_part(call, direction, &asked, &key, work);
-        let (done, goes_on) = match done {
+        let (done, goes_on) = match run(work) {
             Ok((payload, goes_on)) => (Ok(payload), goes_on),
             Err(refused) => (Err(refused), None),
         };
@@ -427,7 +564,7 @@ impl Core {
         if let Some(state) = special {
             said.push_str(&format!(" ({state:?} key)"));
         }
-        let payload = self.answer_said(call, &asked.id, said, done)?;
+        let payload = self.answer_said(call, piece.id, said, done)?;
         // Only now: a client that is refused, because its answer does not
         // fit or its line was not written, may send the piece again, and
         // the backend has had it once.
@@ -437,19 +574,55 @@ impl Core {
         Ok(payload)
     }
 
+    /// Whether long data may begin with this piece.
+    pub(super) fn may_begin(&self, call: &Call<'_>, piece: Piece<'_>) -> Result<(), Refusal> {
+        if *piece.part != Part::First {
+            return Ok(());
+        }
+        if piece.bytes > self.settings.stream_max_bytes {
+            return Err(too_much());
+        }
+        let streams = self.streams();
+        let of_the_client = |stream: &&Stream| stream.client == call.client;
+        if streams.values().filter(of_the_client).count() >= self.settings.streams_per_client {
+            let why = "the client has as much data half way as the server allows";
+            return Err(server_limit(why));
+        }
+        Ok(())
+    }
+
+    /// The long data a request goes on with, which it takes out of the
+    /// table: `None` if it begins. It is put back if the request ends well:
+    /// a request that fails from here on ends the long data, and two at
+    /// once do not both use it.
+    pub(super) fn take_stream(&self, call: &Call<'_>, piece: Piece<'_>) -> Result<GoesOn, Refusal> {
+        let (Part::Next(value) | Part::Last(value)) = piece.part else {
+            return Ok(None);
+        };
+        let name = Correlation::try_from(value.as_slice()).map_err(|_| no_such_stream())?;
+        let mut streams = self.streams();
+        let good = streams.get(&name).is_some_and(|stream| {
+            stream.client == call.client && stream.object == *piece.id && stream.what == piece.what
+        });
+        let stream = good.then(|| streams.remove(&name)).flatten();
+        let stream = stream.ok_or_else(no_such_stream)?;
+        if piece.bytes > self.settings.stream_max_bytes.saturating_sub(stream.bytes) {
+            return Err(too_much());
+        }
+        Ok(Some((name, stream)))
+    }
+
     /// What a request goes on with: the parameters of new data, or the
-    /// long data it names, which it takes out of the table. It is put back
-    /// if the request ends well: a request that fails from here on ends
-    /// the long data, and two at once do not both use it.
+    /// long data it names ([`Core::take_stream`]).
     fn work(
         &self,
         call: &Call<'_>,
         direction: Direction,
         asked: &Asked,
+        piece: Piece<'_>,
         kept: &[Given],
     ) -> Result<Work, Refusal> {
-        let most = self.settings.stream_max_bytes;
-        let (Part::Next(value) | Part::Last(value)) = &asked.part else {
+        let Some((name, stream)) = self.take_stream(call, piece)? else {
             // Those of the request, whole, or else those of the key: "if
             // there are no Cryptographic Parameters associated with the
             // Managed Cryptographic Object and the algorithm requires
@@ -460,34 +633,10 @@ impl Core {
             let parameters = parameters.unwrap_or_default();
             let algorithm = first!(kept, CryptographicAlgorithm).and_then(|known| known.known());
             begins_well(direction, asked, &parameters, algorithm)?;
-            if asked.part == Part::First {
-                if asked.data.len() > most {
-                    return Err(server_limit(
-                        "the data is more than the server takes in parts",
-                    ));
-                }
-                let streams = self.streams();
-                let of_the_client = |stream: &&Stream| stream.client == call.client;
-                if streams.values().filter(of_the_client).count()
-                    >= self.settings.streams_per_client
-                {
-                    let why = "the client has as much data half way as the server allows";
-                    return Err(server_limit(why));
-                }
-            }
+            self.may_begin(call, piece)?;
             let (_, no_tag) = takes_iv_and_no_tag(&parameters, algorithm);
             return Ok(Work::New { parameters, no_tag });
         };
-        let mut streams = self.streams();
-        let name = Correlation::try_from(value.as_slice()).map_err(|_| no_such_stream())?;
-        let good = streams.get(&name).is_some_and(|stream| {
-            stream.client == call.client
-                && stream.object == asked.id
-                && stream.direction == direction
-        });
-        let stream = good.then(|| streams.remove(&name)).flatten();
-        let stream = stream.ok_or_else(no_such_stream)?;
-        drop(streams);
         // A client may say the parameters again (CS-BC-M-GCM-3 does), and
         // not others.
         if asked
@@ -502,25 +651,20 @@ impl Core {
                        request that began";
             return Err(refusal(ResultReason::InvalidField, why));
         }
-        if asked.data.len() > most.saturating_sub(stream.bytes) {
-            return Err(server_limit(
-                "the data is more than the server takes in parts",
-            ));
-        }
         Ok(Work::Begun(name, stream))
     }
 
-    /// Takes from the *Usage Limits* of a key what an encryption is going
-    /// to use: "the server SHALL obtain an allocation from the current
-    /// Usage Limits value prior to performing the encryption operation"
-    /// (KMIP 2.1, section 6.1.17). What was taken is not given back if the
-    /// encryption then fails. It is a change of the object, so its
+    /// Takes from the *Usage Limits* of a key what a use is going to take:
+    /// "the server SHALL obtain an allocation from the current Usage Limits
+    /// value prior to performing the encryption operation" (KMIP 2.1,
+    /// section 6.1.17; 6.1.55 says it of a signature). What was taken is
+    /// not given back if the use then fails. It is a change of the object, so its
     /// transaction has the line of the intention, as the journal's do; the
     /// line of the result comes after.
-    fn allocate(&self, call: &Call<'_>, asked: &Asked, units: i64) -> Result<(), Refusal> {
-        self.alter_said(call, &asked.id, None, |stored| {
+    fn allocate(&self, call: &Call<'_>, piece: Piece<'_>, units: i64) -> Result<(), Refusal> {
+        self.alter_said(call, piece.id, None, |stored| {
             let mut object = visible(call, stored)?.clone();
-            let kept = usable(call, &object, Direction::Encrypt)?.kept;
+            let (kept, _) = usable(call, &object, piece.what)?;
             let Some(mut limits) = first!(kept, UsageLimits) else {
                 return Ok(Some(object));
             };
@@ -549,6 +693,7 @@ impl Core {
         call: &Call<'_>,
         direction: Direction,
         asked: &Asked,
+        piece: Piece<'_>,
         key: &KeyRef,
         work: Work,
     ) -> Result<(Vec<Ttlv>, GoesOn), Refusal> {
@@ -566,7 +711,7 @@ impl Core {
             (Part::Next(_), Some(stream)) => request.step = Step::Continue(stream.backend.clone()),
             (Part::Last(_), Some(stream)) => {
                 request.step = Step::Finish(stream.backend.clone());
-                request.tag = stream.tag.as_deref();
+                request.tag = stream.proof.as_deref();
             }
             _ => request.tag = asked.tag.as_deref(),
         }
@@ -604,24 +749,13 @@ impl Core {
         let (data, goes_on) = match &asked.part {
             Part::Whole => (Some(data), None),
             Part::First | Part::Next(_) => {
-                let lost = || catalogue_refusal("the server failed");
-                let mut stream = match stream {
-                    Some(stream) => stream,
-                    None => Stream {
-                        client: call.client.to_owned(),
-                        object: asked.id.clone(),
-                        direction,
-                        parameters: parameters.clone(),
-                        backend: StreamRef(Vec::new()),
-                        tag: asked.tag.clone(),
-                        held: (direction == Direction::Decrypt && !no_tag).then(Vec::new),
-                        bytes: 0,
-                        touched: Instant::now(),
-                    },
-                };
-                stream.backend = backend.ok_or_else(lost)?;
-                stream.bytes += asked.data.len();
-                stream.touched = Instant::now();
+                let mut stream = stream.unwrap_or_else(|| {
+                    let tag = asked.tag.clone();
+                    let mut stream = Stream::new(call, piece, parameters.clone(), tag);
+                    stream.held = (direction == Direction::Decrypt && !no_tag).then(Vec::new);
+                    stream
+                });
+                stream.went_on(backend, asked.data.len())?;
                 let data = match &mut stream.held {
                     None => Some(data),
                     Some(held) => {
@@ -631,15 +765,7 @@ impl Core {
                         None
                     }
                 };
-                let name = match name {
-                    Some(name) => name,
-                    None => {
-                        let mut name = Correlation::default();
-                        openssl::rand::rand_bytes(&mut name).map_err(|_| lost())?;
-                        name
-                    }
-                };
-                (data, Some((name, stream)))
+                (data, Some((name_of(name)?, stream)))
             }
             Part::Last(_) => match stream.and_then(|stream| stream.held) {
                 None => (Some(data), None),

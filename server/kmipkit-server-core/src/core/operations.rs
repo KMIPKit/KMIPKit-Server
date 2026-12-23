@@ -33,16 +33,16 @@ pub(super) fn invalid(error: Unreadable) -> Refusal {
 }
 
 /// What the attributes of a request say of a new object.
-struct Wanted {
+pub(super) struct Wanted {
     /// All of them, by the rules ([`attributes::given`]).
-    given: Vec<Given>,
-    extractable: bool,
+    pub given: Vec<Given>,
+    pub extractable: bool,
     sensitive: bool,
     fresh: bool,
     /// Those the catalogue keeps as the client gave them.
-    rows: Vec<Attribute>,
+    pub rows: Vec<Attribute>,
     /// Whether one of them is a date that moves the state by itself.
-    dated: bool,
+    pub dated: bool,
 }
 
 /// The first value of an attribute among those a client gave.
@@ -58,7 +58,7 @@ pub(super) use first;
 
 /// Reads the attributes of a *Create* or of a *Register*
 /// ([`attributes::given`]).
-fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
+pub(super) fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
     let given = attributes::given(attributes)?;
     // These the server writes itself, with what was made or what came.
     let written = |attribute: &&Given| {
@@ -89,18 +89,62 @@ fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
     })
 }
 
-fn missing(what: &str, name: &str) -> Refusal {
+pub(super) fn missing(what: &str, name: &str) -> Refusal {
     let why = format!("{what} needs the attribute {name}");
     refusal(ResultReason::InvalidField, why)
 }
 
 /// The size of a key, of an attribute a client gave.
-fn bits(length: i32) -> Result<u32, Refusal> {
+pub(super) fn bits(length: i32) -> Result<u32, Refusal> {
     let bits = u32::try_from(length).ok().filter(|bits| *bits > 0);
     bits.ok_or_else(|| {
         let why = "the Cryptographic Length is not a number of bits";
         refusal(ResultReason::InvalidAttributeValue, why)
     })
+}
+
+/// What a client cannot ask of a key this server makes, whichever it is.
+pub(super) fn made_here(wanted: &mut Wanted) -> Result<(), Refusal> {
+    // KMIP 2.1, section 4.38: of a key the server makes, "the Original
+    // Creation Date SHALL be set by the server".
+    if first!(wanted.given, OriginalCreationDate).is_some() {
+        let why = "the Original Creation Date of a key this server makes is its own";
+        return Err(refusal(ResultReason::AttributeReadOnly, why));
+    }
+    // Section 4.46: with one in a Create "the server SHALL use a random
+    // number generator that matches", or "fail the request". Which one the
+    // backend uses is not known here, so only the one that says nothing
+    // matches; it is the one the server writes ([`made_now`]).
+    let generator = first!(wanted.given, RandomNumberGenerator);
+    if generator.is_some_and(|asked| asked != attributes::unknown_generator()) {
+        let why = "this server does not choose the random number generator of its backend";
+        return Err(refusal(ResultReason::FeatureNotSupported, why));
+    }
+    let generator = Tag::RandomNumberGenerator.name();
+    wanted.rows.retain(|row| row.name != generator);
+    Ok(())
+}
+
+/// The attributes the server gives a key it made at `now`, besides those of
+/// every object ([`attributes::born`]).
+pub(super) fn made_now(now: i64) -> [Given; 2] {
+    [
+        // KMIP 2.1, section 4.38: the server made it, so it is when the
+        // object was first created.
+        Given::OriginalCreationDate(now),
+        Given::RandomNumberGenerator(attributes::unknown_generator()),
+    ]
+}
+
+/// What a new object is, besides its attributes ([`Core::new_object`]).
+pub(super) struct Body {
+    pub object_type: ObjectType,
+    /// Its key in the backend, if it has one there.
+    pub key: Option<KeyRef>,
+    pub class: Option<KeyClass>,
+    pub format: Option<Enumerated<KeyFormatType>>,
+    /// What the catalogue keeps of it ([`material`]).
+    pub shell: Option<Vec<u8>>,
 }
 
 /// The three attributes a symmetric key cannot be made without.
@@ -115,6 +159,10 @@ fn key_wanted(
             let why = "unknown Cryptographic Algorithm";
             refusal(ResultReason::InvalidAttributeValue, why)
         })?;
+    if first!(given, CryptographicDomainParameters).is_some() {
+        let why = "a symmetric key has no Cryptographic Domain Parameters";
+        return Err(refusal(ResultReason::InvalidAttribute, why));
+    }
     let length =
         first!(given, CryptographicLength).ok_or_else(|| missing("Cryptographic Length"))?;
     let usage =
@@ -134,7 +182,7 @@ pub(super) fn no_dates() -> Refusal {
     refusal(ResultReason::FeatureNotSupported, why)
 }
 
-fn no_masks() -> Refusal {
+pub(super) fn no_masks() -> Refusal {
     let why = "this server does not choose where a key is protected";
     refusal(ResultReason::FeatureNotSupported, why)
 }
@@ -178,7 +226,7 @@ pub(super) fn named(call: &Call<'_>, id: Option<Identifier>) -> Result<ObjectId,
 }
 
 /// A new *Unique Identifier*: a random UUID (RFC 9562, version 4).
-fn new_id() -> Result<ObjectId, Refusal> {
+pub(super) fn new_id() -> Result<ObjectId, Refusal> {
     let mut bytes = [0_u8; 16];
     openssl::rand::rand_bytes(&mut bytes)
         .map_err(|_| catalogue_refusal("the server has no random numbers"))?;
@@ -227,24 +275,9 @@ impl Core {
                 if request.protection_storage_masks.is_some() {
                     return Err(no_masks());
                 }
-                let wanted = wanted(&request.attributes)?;
+                let mut wanted = wanted(&request.attributes)?;
                 let key = key_wanted(&wanted.given)?;
-                // KMIP 2.1, section 4.38: of a key the server makes, "the
-                // Original Creation Date SHALL be set by the server".
-                if first!(wanted.given, OriginalCreationDate).is_some() {
-                    let why = "the Original Creation Date of a key this server makes is its own";
-                    return Err(refusal(ResultReason::AttributeReadOnly, why));
-                }
-                // Section 4.46: with one in a Create "the server SHALL use
-                // a random number generator that matches", or "fail the
-                // request". Which one the backend uses is not known here,
-                // so only the one that says nothing matches.
-                let generator = first!(wanted.given, RandomNumberGenerator);
-                if generator.is_some_and(|asked| asked != attributes::unknown_generator()) {
-                    let why = "this server does not choose the random number generator of its \
-                               backend";
-                    return Err(refusal(ResultReason::FeatureNotSupported, why));
-                }
+                made_here(&mut wanted)?;
                 if wanted.dated && self.keeps_state() {
                     return Err(no_dates());
                 }
@@ -275,9 +308,7 @@ impl Core {
 
         let spec = KeySpec::new(KeyClass::Symmetric, Some(algorithm.into()), bits);
         let request = CreateKey::new(id.clone(), spec, usage, wanted.extractable);
-        let owner = call.client.to_owned();
         let now = attributes::now();
-        let generator = Tag::RandomNumberGenerator.name();
         let object = |created: &Created| {
             // What the backend made, which is what it was asked for
             // (`checked` sees to it).
@@ -289,50 +320,24 @@ impl Core {
                 Given::CryptographicLength(length),
                 // KMIP 2.1, section 4.26: the default of a symmetric key.
                 Given::KeyFormatType(KeyFormatType::Raw.into()),
-                // Section 4.38: the server made it, so it is when the
-                // object was first created.
-                Given::OriginalCreationDate(now),
-                Given::RandomNumberGenerator(attributes::unknown_generator()),
             ];
+            made.extend(made_now(now));
             // Section 4.21: the server has a Digest if the backend gives
             // it one (the contract, `KeyFacts::digests`).
             made.extend(facts.digests.iter().cloned().map(Given::Digest));
-            made.extend(attributes::born(&attributes::Born {
-                id: &id,
-                now,
-                // A key the backend would not give is not extractable,
-                // whatever was asked.
-                extractable: wanted.extractable && facts.extractable,
-                sensitive: wanted.sensitive,
-                fresh: wanted.fresh,
-                lease: self.settings.lease_time,
-                protection: self.gate.capabilities().protection,
-            }));
-            // Values of fixed types, and a Digest of the plugin: a row
-            // that cannot be written is an attribute less, not a key lost.
-            let made = made.iter().filter_map(|made| attributes::kept(made).ok());
-            Object {
-                id: id.clone(),
-                object_type: ObjectType::SymmetricKey.into(),
-                state: State::PreActive.into(),
-                owner: owner.clone(),
+            // What a Register of the same key would keep, for Get.
+            let shell = material::shell_of_a_new_key(KeyClass::Symmetric, algorithm, length);
+            let body = Body {
+                object_type: ObjectType::SymmetricKey,
                 key: Some(created.key.clone()),
                 class: Some(KeyClass::Symmetric),
                 format: None,
-                // What a Register of the same key would keep, for Get.
-                public: material::shell_of_a_new_key(algorithm, length),
-                // The generator is the one written above, which is the
-                // only one a client could ask for.
-                attributes: made
-                    .chain(
-                        wanted
-                            .rows
-                            .iter()
-                            .filter(|row| row.name != generator)
-                            .cloned(),
-                    )
-                    .collect(),
-            }
+                shell: shell.map(|(shell, _)| shell),
+            };
+            let leaves = facts.extractable;
+            Ok(vec![
+                self.new_object(call, &id, now, &wanted, leaves, made, body),
+            ])
         };
         self.journal_create(
             &journal::Asked::of(call),
@@ -345,11 +350,55 @@ impl Core {
         Ok(payload)
     }
 
+    /// A new object of the client that asks, with the attributes it gave,
+    /// those of its key (`made`) and those of every object.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_object(
+        &self,
+        call: &Call<'_>,
+        id: &ObjectId,
+        now: i64,
+        wanted: &Wanted,
+        leaves: bool,
+        mut made: Vec<Given>,
+        body: Body,
+    ) -> Object {
+        made.extend(attributes::born(&attributes::Born {
+            id,
+            now,
+            // A key the backend would not give (`leaves`) is not
+            // extractable, whatever was asked.
+            extractable: wanted.extractable && leaves,
+            sensitive: wanted.sensitive,
+            fresh: wanted.fresh,
+            lease: self.settings.lease_time,
+            // What the catalogue keeps whole, it keeps in software.
+            protection: match body.key {
+                Some(_) => self.gate.capabilities().protection,
+                None => ProtectionStorageMask::SOFTWARE,
+            },
+        }));
+        // Values of fixed types, and a Digest of the plugin: a row that
+        // cannot be written is an attribute less, not a key lost.
+        let made = made.iter().filter_map(|made| attributes::kept(made).ok());
+        Object {
+            id: id.clone(),
+            object_type: body.object_type.into(),
+            state: State::PreActive.into(),
+            owner: call.client.to_owned(),
+            key: body.key,
+            class: body.class,
+            format: body.format,
+            public: body.shell,
+            attributes: made.chain(wanted.rows.iter().cloned()).collect(),
+        }
+    }
+
     /// Refuses the names another object has, before anything is made for
     /// an object that could not be kept. A look and no more: it is the
     /// catalogue that decides, when the object is written (`store`, rule
     /// 7), and what was made for an object that loses there is undone.
-    fn names_free(&self, call: &Call<'_>, given: &[Given]) -> Result<(), Refusal> {
+    pub(super) fn names_free(&self, call: &Call<'_>, given: &[Given]) -> Result<(), Refusal> {
         let mut names = Vec::new();
         for attribute in given {
             if let Given::Name(name) = attribute {
@@ -639,37 +688,16 @@ impl Core {
         } = registered;
         let secret = brought.secret.take().zip(spec);
         let class = secret.as_ref().map(|(secret, _)| secret.class);
-        let owner = call.client.to_owned();
         let now = attributes::now();
-        let object = |key: Option<KeyRef>, extractable: bool| {
-            let mut made = made.clone();
-            made.extend(attributes::born(&attributes::Born {
-                id: &id,
-                now,
-                extractable,
-                sensitive: wanted.sensitive,
-                fresh: wanted.fresh,
-                lease: self.settings.lease_time,
-                // What the catalogue keeps whole, it keeps in software.
-                protection: match key {
-                    Some(_) => self.gate.capabilities().protection,
-                    None => ProtectionStorageMask::SOFTWARE,
-                },
-            }));
-            // As in a Create: a row that cannot be written is an
-            // attribute less, not an object lost.
-            let made = made.iter().filter_map(|made| attributes::kept(made).ok());
-            Object {
-                id: id.clone(),
-                object_type: brought.object_type.into(),
-                state: State::PreActive.into(),
-                owner: owner.clone(),
+        let object = |key: Option<KeyRef>, leaves: bool| {
+            let body = Body {
+                object_type: brought.object_type,
                 key,
                 class,
                 format: brought.format,
-                public: Some(brought.shell.clone()),
-                attributes: made.chain(wanted.rows.iter().cloned()).collect(),
-            }
+                shell: Some(brought.shell.clone()),
+            };
+            self.new_object(call, &id, now, &wanted, leaves, made.clone(), body)
         };
         match secret {
             Some((secret, (spec, usage))) => {
@@ -679,15 +707,13 @@ impl Core {
                     &id,
                     JournalKind::Import,
                     |backend, context| backend.import_key(context, &request),
-                    // A key the backend would not give is not extractable,
-                    // whatever was asked.
                     |created: &Created| {
-                        let extractable = wanted.extractable && created.facts.extractable;
-                        object(Some(created.key.clone()), extractable)
+                        let key = Some(created.key.clone());
+                        Ok(vec![object(key, created.facts.extractable)])
                     },
                 )?;
             }
-            None => self.keep(call, &object(None, wanted.extractable))?,
+            None => self.keep(call, &object(None, true))?,
         }
         *call.placeholder = Some(id.0);
         Ok(payload)
@@ -784,7 +810,9 @@ impl Core {
                         (None, size.ok_or_else(too_long)?)
                     }
                 };
-                let spec = KeySpec::new(secret.class, algorithm, size);
+                let mut spec = KeySpec::new(secret.class, algorithm, size);
+                spec.curve = first!(said, CryptographicDomainParameters)
+                    .and_then(|parameters| parameters.recommended_curve);
                 Some((spec, usage.unwrap_or_default()))
             }
         };

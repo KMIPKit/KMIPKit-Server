@@ -147,11 +147,13 @@ impl Core {
     // --- A request that creates ------------------------------------------------
 
     /// Creates a key in the backend and its object in the catalogue, or
-    /// leaves neither.
+    /// leaves neither. Of a key pair it is two objects, and the same holds:
+    /// one key in the backend, the private one, and both objects or none.
     ///
-    /// `id` is new: the server made it for this object. `make` is the call
-    /// to the backend, and `object` what the catalogue keeps of what it
-    /// made. The kind is [`JournalKind::Create`], or
+    /// `id` is new: the server made it for the object that has the key.
+    /// `make` is the call to the backend, and `objects` what the catalogue
+    /// keeps of what it made; or why it can keep nothing of it, and then the
+    /// key is undone. The kind is [`JournalKind::Create`], or
     /// [`JournalKind::Import`] for a key that comes from outside.
     pub(super) fn journal_create(
         &self,
@@ -159,7 +161,7 @@ impl Core {
         id: &ObjectId,
         kind: JournalKind,
         make: impl FnOnce(&dyn Backend, &Context<'_>) -> Result<Created, BackendError>,
-        object: impl FnOnce(&Created) -> Object,
+        objects: impl FnOnce(&Created) -> Result<Vec<Object>, &'static str>,
     ) -> Result<(), Refusal> {
         let deadline = self.deadline();
         let _working = self.work_on(id);
@@ -194,12 +196,25 @@ impl Core {
         };
 
         // 3. The object, the result and the end of the row, together.
-        let object = object(&created);
-        let line = asked.line(id, Some(outcome(None)));
+        let objects = match objects(&created) {
+            Ok(objects) => objects,
+            Err(why) => {
+                log::error!("request {}: the backend: {why}", asked.correlation);
+                let why = StoreError::Invalid(why.to_owned());
+                self.undo_now(asked, id, row, &created.key, &why);
+                return Err(catalogue_refusal("the backend made what is not kept"));
+            }
+        };
+        let lines: Vec<_> = objects
+            .iter()
+            .map(|object| asked.line(&object.id, Some(outcome(None))))
+            .collect();
         let saved = self.save(
             |tx| {
-                tx.insert_object(TENANT, &object)?;
-                tx.audit(TENANT, std::slice::from_ref(&line))?;
+                for object in &objects {
+                    tx.insert_object(TENANT, object)?;
+                }
+                tx.audit(TENANT, &lines)?;
                 tx.journal_close(TENANT, row, JournalEnd::Done, None)
             },
             |tx, ()| self.hold(tx, row),
