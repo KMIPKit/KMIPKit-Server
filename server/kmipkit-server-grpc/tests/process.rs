@@ -229,7 +229,6 @@ fn an_answer_that_comes_late_is_nobodys() {
 fn an_answer_that_is_not_one_is_not_believed() {
     let place = Place::new();
     let served = place.serve(&Arc::new(FakePlugin::new()));
-    let backend = place.open();
     let facts = || KeyFacts::new(aes("").spec, true);
     let destroyed = proto::HealthReply::new(Health::Ok).unwrap().encode_to_vec();
     let garbage = [
@@ -246,6 +245,8 @@ fn an_answer_that_is_not_one_is_not_believed() {
         Fault::Status,
     ];
     for (number, fault) in garbage.into_iter().enumerate() {
+        // Of its own: one that is lost again and again waits longer each time.
+        let backend = place.open();
         let name = format!("garbage-{number}");
         served.next("DescribeKey", fault.clone());
         let described = backend.describe_key(&ctx(), &id(&name), &KeyRef(vec![1]));
@@ -265,6 +266,7 @@ fn an_answer_that_is_not_one_is_not_believed() {
     }
 
     // What can be read, and is not an answer to what was asked.
+    let backend = place.open();
     let answers = |message: Vec<u8>| Fault::Answers(message);
     let short = proto::RandomReply::new(Ok(vec![0; 15].into())).unwrap();
     served.next("Random", answers(short.encode_to_vec()));
@@ -482,6 +484,25 @@ fn a_plugin_that_is_wrong_every_time_is_not_asked_without_end() {
     // At 0 s, after 0.5 to 1 s, after 1 to 2 s more, and after 2 to 4.
     let greeted = served.calls().len();
     assert!((3..=4).contains(&greeted), "{greeted}");
+}
+
+#[test]
+fn a_plugin_that_opens_and_falls_at_once_is_not_opened_without_end() {
+    let place = Place::new();
+    let served = place.serve(&Arc::new(FakePlugin::new()));
+    let backend = place.open();
+    served.calls();
+    let start = Instant::now();
+    while start.elapsed() < 4 * SECOND {
+        // It answers whatever a connection begins with, and nothing after.
+        served.next("Health", Fault::Cuts);
+        let health = backend.health(Instant::now() + SECOND);
+        assert!(matches!(health, Health::Down(_)), "{health:?}");
+    }
+    // At 0 s, after 0.5 to 1 s, after 1 to 2 s more, and after 2 to 4.
+    let calls = served.calls();
+    let opened = calls.iter().filter(|call| *call == "Open").count();
+    assert!((3..=4).contains(&opened), "{opened}");
 }
 
 #[test]

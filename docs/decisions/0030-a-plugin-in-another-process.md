@@ -102,8 +102,9 @@ which the task of the core asks:
 1. The first `health` says the backend is down, and does not connect. So
    the gate closes **before** there is another connection.
 2. A later one connects, once the calls that were on the old connection
-   have ended. If it cannot, the next waits: 1 second, then twice as long
-   each time up to 30, less up to a half by chance.
+   have ended. If it cannot, or if the new connection is lost within 30
+   seconds, the next waits: 1 second, then twice as long each time up to 30,
+   less up to a half by chance.
 3. The core settles the journal, and then opens the gate.
 
 No call is sent twice. A plugin that answers `BadSettings` to the `Open`

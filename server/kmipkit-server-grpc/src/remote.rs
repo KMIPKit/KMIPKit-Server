@@ -24,8 +24,9 @@
 //!    the core opens it again only when the journal has had its pass.
 //! 3. The `health` after that connects again, once no call is left on the
 //!    old connection: greets, closes the backend, which a plugin that did
-//!    not fall may have open, and opens it. If it cannot, the one that
-//!    comes after a wait tries again; the wait is longer each time.
+//!    not fall may have open, and opens it. If it cannot, or if the new
+//!    connection is lost soon, the one that comes after a wait tries again;
+//!    the wait is longer each time.
 //!
 //! Nothing but `health` connects, and the core asks it at its own pace. No
 //! call is ever sent twice.
@@ -103,8 +104,16 @@ pub(crate) struct Remote {
 }
 
 enum Link {
-    Up(Arc<Connection>),
+    Up(Up),
     Down(Down),
+}
+
+struct Up {
+    connection: Arc<Connection>,
+    since: Instant,
+    /// How long to wait for another if this one is lost soon: a plugin that
+    /// opens and falls at once is not opened without end either.
+    wait: Duration,
 }
 
 struct Down {
@@ -123,12 +132,17 @@ impl Remote {
     pub(crate) fn open(end: End, name: String, config: Config) -> Result<Remote, BackendError> {
         let deadline = Instant::now() + end.timeout;
         let (connection, capabilities) = connect(&end, 1, &name, &config, deadline)?;
+        let up = Up {
+            connection: Arc::new(connection),
+            since: Instant::now(),
+            wait: Duration::ZERO,
+        };
         Ok(Remote {
             end,
             name,
             config,
             capabilities,
-            link: Mutex::new(Link::Up(Arc::new(connection))),
+            link: Mutex::new(Link::Up(up)),
         })
     }
 
@@ -139,7 +153,7 @@ impl Remote {
     /// The connection, if there is one.
     fn connection(&self) -> Result<Arc<Connection>, BackendError> {
         match &*self.link() {
-            Link::Up(connection) => Ok(Arc::clone(connection)),
+            Link::Up(up) => Ok(Arc::clone(&up.connection)),
             Link::Down(down) => Err(unavailable(format!(
                 "there is no connection with the plugin: {}",
                 down.why
@@ -151,24 +165,30 @@ impl Remote {
     /// `health`, which says so.
     fn lose(&self, connection: &Arc<Connection>, why: &str, said: bool) {
         let mut link = self.link();
-        // Another call may have found out first.
-        if matches!(&*link, Link::Up(up) if Arc::ptr_eq(up, connection)) {
-            log::error!("the connection with the plugin is lost: {why}");
-            *link = Link::Down(Down {
-                why: why.to_owned(),
-                said,
-                old: Arc::downgrade(connection),
-                number: connection.number + 1,
-                again: Some((Instant::now(), FIRST_WAIT)),
-            });
-        }
+        let up = match &*link {
+            Link::Up(up) if Arc::ptr_eq(&up.connection, connection) => up,
+            // Another call found out first.
+            _ => return,
+        };
+        log::error!("the connection with the plugin is lost: {why}");
+        let wait = match up.since.elapsed() > LONGEST_WAIT {
+            true => Duration::ZERO,
+            false => up.wait,
+        };
+        *link = Link::Down(Down {
+            why: why.to_owned(),
+            said,
+            old: Arc::downgrade(connection),
+            number: connection.number + 1,
+            again: Some((Instant::now() + shorter(wait), longer(wait))),
+        });
     }
 
     /// The connection `health` asks on: the one there is, or a new one if
     /// it is time. Or why the backend is down.
     fn connection_or_new(&self, deadline: Instant) -> Result<Arc<Connection>, String> {
         let (number, wait) = match &mut *self.link() {
-            Link::Up(connection) => return Ok(Arc::clone(connection)),
+            Link::Up(up) => return Ok(Arc::clone(&up.connection)),
             Link::Down(down) => {
                 let Some((at, wait)) = down.again.filter(|_| down.said) else {
                     down.said = true;
@@ -198,7 +218,11 @@ impl Remote {
         match made {
             Ok(connection) => {
                 let connection = Arc::new(connection);
-                *link = Link::Up(Arc::clone(&connection));
+                *link = Link::Up(Up {
+                    connection: Arc::clone(&connection),
+                    since: Instant::now(),
+                    wait,
+                });
                 Ok(connection)
             }
             Err(error) => {
@@ -411,7 +435,7 @@ fn shorter(wait: Duration) -> Duration {
 }
 
 fn longer(wait: Duration) -> Duration {
-    (wait * 2).min(LONGEST_WAIT)
+    (wait * 2).clamp(FIRST_WAIT, LONGEST_WAIT)
 }
 
 /// The number of the connection long data began on, before the reference of

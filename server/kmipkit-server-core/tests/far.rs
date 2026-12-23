@@ -75,8 +75,13 @@ fn nothing_new_is_sent_before_what_was_left_open_is_settled() {
     refused();
     assert_eq!(served.calls(), Vec::<String>::new());
 
-    // And back again.
-    assert_eq!(lab.core.pass(), Health::Ok);
+    // And back again, after a wait: it fell as soon as it was back.
+    let start = Instant::now();
+    while lab.core.pass() != Health::Ok {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        refused();
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(lab.core.gate().is_open());
     let settled = [&AGAIN[..], &["FindKey", "DestroyKey"]].concat();
     assert_eq!(served.calls(), settled);
@@ -112,7 +117,7 @@ fn a_plugin_that_falls_again_and_again_leaves_nothing_behind() {
             })
             .collect();
         let mut served = Some(served);
-        for _ in 0..4 {
+        for _ in 0..3 {
             std::thread::sleep(Duration::from_millis(300));
             drop(served.take());
             std::thread::sleep(Duration::from_millis(50));
