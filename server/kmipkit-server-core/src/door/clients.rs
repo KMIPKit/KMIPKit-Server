@@ -7,7 +7,7 @@
 //! (`docs/decisions/0014-a-client-is-an-enrolled-certificate.md`).
 
 use kmipkit::s2c::Refusal;
-use kmipkit::spec::{Operation, ResultReason};
+use kmipkit::spec::{Operation, ResultReason, State};
 use kmipkit_plugin::Client;
 use openssl::hash::MessageDigest;
 use openssl::pkey::{PKey, Public};
@@ -140,6 +140,11 @@ pub trait Permissions: Send + Sync {
     /// Whether the client may ask for the operation at all.
     fn may(&self, client: &str, operation: Operation) -> bool;
 
+    /// Whether the client has the special permission to process, and never
+    /// to protect, with its keys in this state (decision 0028). It is asked
+    /// of *Deactivated* and *Compromised* alone: no answer opens another.
+    fn processes_with(&self, client: &str, state: State) -> bool;
+
     /// Whether the client may know that an object of `owner` exists.
     fn sees(&self, client: &str, owner: &str) -> bool;
 
@@ -151,21 +156,35 @@ pub trait Permissions: Send + Sync {
 }
 
 /// The permissions written in the configuration file: for each client, the
-/// operations it may ask for. A client sees the objects it owns.
+/// operations it may ask for, and the states other than *Active* whose keys
+/// it may process with. A client sees the objects it owns.
 #[derive(Default)]
-pub struct WrittenPermissions(Vec<(String, Vec<Operation>)>);
+pub struct WrittenPermissions {
+    operations: Vec<(String, Vec<Operation>)>,
+    states: Vec<(String, Vec<State>)>,
+}
 
 impl WrittenPermissions {
     /// Lets the client ask for these operations.
     pub fn allow(&mut self, client: impl Into<String>, operations: Vec<Operation>) {
-        self.0.push((client.into(), operations));
+        self.operations.push((client.into(), operations));
+    }
+
+    /// Lets the client process with its keys in these states.
+    pub fn allow_processing_with(&mut self, client: impl Into<String>, states: Vec<State>) {
+        self.states.push((client.into(), states));
     }
 }
 
 impl Permissions for WrittenPermissions {
     fn may(&self, client: &str, operation: Operation) -> bool {
-        let mut written = self.0.iter().filter(|(name, _)| name == client);
+        let mut written = self.operations.iter().filter(|(name, _)| name == client);
         written.any(|(_, operations)| operations.contains(&operation))
+    }
+
+    fn processes_with(&self, client: &str, state: State) -> bool {
+        let mut written = self.states.iter().filter(|(name, _)| name == client);
+        written.any(|(_, states)| states.contains(&state))
     }
 
     fn sees(&self, client: &str, owner: &str) -> bool {
@@ -226,6 +245,13 @@ mod tests {
         assert!(!permissions.may("lab", Operation::Log));
         assert!(!permissions.may("other", Operation::Query));
         assert!(!permissions.may("", Operation::Query));
+        // An operation brings no state, and one state not the other.
+        permissions.allow("lab", vec![Operation::Decrypt]);
+        assert!(!permissions.processes_with("lab", State::Deactivated));
+        permissions.allow_processing_with("lab", vec![State::Deactivated]);
+        assert!(permissions.processes_with("lab", State::Deactivated));
+        assert!(!permissions.processes_with("lab", State::Compromised));
+        assert!(!permissions.processes_with("other", State::Deactivated));
         assert!(permissions.sees("lab", "lab"));
         assert!(!permissions.sees("lab", "other"));
         // A search is of the same owners: one answer, said two ways.

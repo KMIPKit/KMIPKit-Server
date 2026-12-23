@@ -1,6 +1,6 @@
 //! *Encrypt* and *Decrypt* (KMIP 2.0 and 2.1, sections 6.1.17 and 6.1.11;
 //! 3.0, sections 6.1.23 and 6.1.16) with a symmetric key the backend
-//! keeps (decision 0026).
+//! keeps (decisions 0026 and 0028).
 //!
 //! The backend computes, with the key it holds: the key never comes here.
 //! The core says whether the key may be used, and keeps what KMIP asks
@@ -17,7 +17,6 @@ use std::sync::{MutexGuard, PoisonError};
 use std::time::Instant;
 
 use kmipkit::Secret;
-use kmipkit::Version;
 use kmipkit::protocol::Identifier;
 use kmipkit::protocol::attributes::{Attribute as Given, CryptographicParameters, UsageLimits};
 use kmipkit::protocol::operations::{
@@ -32,7 +31,7 @@ use kmipkit::ttlv::Ttlv;
 use kmipkit_plugin::{Crypt, Crypted, Direction, ErrorKind, KeyRef, ObjectId, Step, StreamRef};
 
 use super::operations::{first, invalid, named, refusal, too_large, visible};
-use super::{Core, attributes, backend_refusal, catalogue_refusal, journal};
+use super::{Core, attributes, backend_refusal, catalogue_refusal, journal, outcome};
 use crate::door::Call;
 use crate::store::Object;
 
@@ -246,13 +245,63 @@ fn begins_well(
     }
 }
 
-/// Whether the key of an object may be used now, and what of the object
-/// its use needs: the key in the backend, and the attributes.
-fn usable(
-    object: &Object,
-    direction: Direction,
-    version: Version,
-) -> Result<(KeyRef, Vec<Given>), Refusal> {
+/// Whether a key in `state` may be used, which is decision 0028: the rule
+/// is of protecting (*Encrypt*) and of processing what is protected
+/// (*Decrypt*), and not of each operation. Answers the state if the use
+/// needs the special permission of the client, for its audit line.
+///
+/// NIST SP 800-57 Part 1 Rev. 5, sections 7.1 to 7.6, and KMIP 2.1, section
+/// 4.57. Only an Active key protects, and no permission changes that. A
+/// Deactivated key processes "when special permission is granted", and a
+/// Compromised one "in a client that is trusted to use managed objects that
+/// have been compromised".
+fn state_allows(
+    call: &Call<'_>,
+    state: Option<State>,
+    kept: &[Given],
+    protects: bool,
+) -> Result<Option<State>, Refusal> {
+    let special = match state {
+        Some(State::Active) => return Ok(None),
+        Some(state @ (State::Deactivated | State::Compromised)) if !protects => state,
+        _ => {
+            let state = state.map_or("of an unknown state".to_owned(), |state| {
+                format!("{state:?}")
+            });
+            let what = if protects {
+                "protects nothing"
+            } else {
+                "is not used"
+            };
+            let why = format!("a key that is {state} {what}");
+            return Err(refusal(ResultReason::WrongKeyLifecycleState, why));
+        }
+    };
+    // "The object SHALL be transitioned to the Active state prior to being
+    // used for any cryptographic purpose": a key can be compromised before.
+    let compromised = first!(kept, CompromiseDate).unwrap_or(i64::MAX);
+    if !first!(kept, ActivationDate).is_some_and(|date| date <= compromised) {
+        let why = format!("a key that is {special:?} and never was Active is not used");
+        return Err(refusal(ResultReason::WrongKeyLifecycleState, why));
+    }
+    if !call.permissions.processes_with(call.client, special) {
+        let why = format!("the client has no permission to use a key that is {special:?}");
+        return Err(refusal(ResultReason::WrongKeyLifecycleState, why));
+    }
+    Ok(Some(special))
+}
+
+/// What the use of a key needs of its object.
+struct Usable {
+    /// The key in the backend.
+    key: KeyRef,
+    kept: Vec<Given>,
+    /// The state whose special permission the use needed, if it did.
+    special: Option<State>,
+}
+
+/// Whether the key of an object may be used now, by the client that asks.
+fn usable(call: &Call<'_>, object: &Object, direction: Direction) -> Result<Usable, Refusal> {
     match object.object_type.known() {
         Some(ObjectType::SymmetricKey) => {}
         Some(ObjectType::PublicKey | ObjectType::PrivateKey) => {
@@ -265,18 +314,8 @@ fn usable(
         }
     }
     let (kept, now) = (attributes::read_all(object)?, attributes::now());
-    let state = attributes::state_at(object.state.known(), &kept, version, now);
-    // KMIP 2.1, section 4.57. A deactivated or compromised object "SHOULD
-    // only be used to process cryptographically-protected information ...
-    // under extraordinary circumstances and when special permission is
-    // granted": this server has no such permission to grant.
-    if state != Some(State::Active) {
-        let state = state.map_or("of an unknown state".to_owned(), |state| {
-            format!("{state:?}")
-        });
-        let why = format!("a key that is {state} is not used");
-        return Err(refusal(ResultReason::WrongKeyLifecycleState, why));
-    }
+    let state = attributes::state_at(object.state.known(), &kept, call.version, now);
+    let special = state_allows(call, state, &kept, direction == Direction::Encrypt)?;
     // Section 4.40: before the Process Start Date nothing is processed.
     // Section 4.41: from the Protect Stop Date nothing is protected.
     let (needed, out_of_time) = match direction {
@@ -305,7 +344,7 @@ fn usable(
         let why = "the backend has no key of this object";
         refusal(ResultReason::KeyValueNotPresent, why)
     })?;
-    Ok((key, kept))
+    Ok(Usable { key, kept, special })
 }
 
 /// How many units of its *Usage Limits* an encryption takes (KMIP 2.1,
@@ -357,18 +396,19 @@ impl Core {
             Err(refused) => return self.refuse(call, refused),
         };
         // Read again for each request of long data: a key that was
-        // revoked in between is not used for the rest of it.
+        // revoked in between is not used for the rest of it, unless the
+        // client has the permission its new state asks for.
         let ready = self.look(call, &asked.id).and_then(|stored| {
-            let (key, kept) = usable(&stored.object, direction, call.version)?;
-            let work = self.work(call, direction, &asked, &kept)?;
+            let key = usable(call, &stored.object, direction)?;
+            let work = self.work(call, direction, &asked, &key.kept)?;
             // Only what protects is limited (section 4.59).
-            let units = match first!(kept, UsageLimits) {
+            let units = match first!(key.kept, UsageLimits) {
                 Some(limits) if direction == Direction::Encrypt => units(&limits, &asked)?,
                 _ => 0,
             };
             Ok((key, work, units))
         });
-        let (key, work, units) = match ready {
+        let (Usable { key, special, .. }, work, units) = match ready {
             Ok(ready) => ready,
             Err(refused) => return self.answer(call, &asked.id, Err(refused)),
         };
@@ -380,7 +420,13 @@ impl Core {
             Ok((payload, goes_on)) => (Ok(payload), goes_on),
             Err(refused) => (Err(refused), None),
         };
-        let payload = self.answer(call, &asked.id, done)?;
+        // The audit trail tells a use that needed a special permission from
+        // an ordinary one, also when the backend then failed.
+        let mut said = outcome(done.as_ref().err());
+        if let Some(state) = special {
+            said.push_str(&format!(" ({state:?} key)"));
+        }
+        let payload = self.answer_said(call, &asked.id, said, done)?;
         // Only now: a client that is refused, because its answer does not
         // fit or its line was not written, may send the piece again, and
         // the backend has had it once.
@@ -473,7 +519,7 @@ impl Core {
     fn allocate(&self, call: &Call<'_>, asked: &Asked, units: i64) -> Result<(), Refusal> {
         self.alter_said(call, &asked.id, None, |stored| {
             let mut object = visible(call, stored)?.clone();
-            let (_, kept) = usable(&object, Direction::Encrypt, call.version)?;
+            let kept = usable(call, &object, Direction::Encrypt)?.kept;
             let Some(mut limits) = first!(kept, UsageLimits) else {
                 return Ok(Some(object));
             };

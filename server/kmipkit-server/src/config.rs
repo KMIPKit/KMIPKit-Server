@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use kmipkit::spec::{Enumeration, Operation};
+use kmipkit::spec::{Enumeration, Operation, State};
 use kmipkit_server_core::core;
 use kmipkit_server_core::door::{Clients, Enrolment, Limits, Settings, WrittenPermissions};
 use kmipkit_server_postgres::PostgresConfig;
@@ -215,9 +215,21 @@ fn read(file: Node, folder: &Path) -> Result<Config, String> {
             let unknown = "not an operation of KMIP, written as in JSON and XML: DiscoverVersions";
             operations.push(known.ok_or_else(|| client.wrong("operations", unknown))?);
         }
+        let mut states = Vec::new();
+        for state in client.list("process_with_keys")? {
+            // No other state ever processes, so no other can be written.
+            let known = match &state {
+                Node::Text(name, _) => State::from_wire_name(name),
+                _ => None,
+            };
+            let known = known.filter(|s| matches!(s, State::Deactivated | State::Compromised));
+            let unknown = "one of Deactivated and Compromised";
+            states.push(known.ok_or_else(|| client.wrong("process_with_keys", unknown))?);
+        }
         client.end()?;
         clients.enrol(&name, enrolment);
         permissions.allow(&name, operations);
+        permissions.allow_processing_with(&name, states);
         seen.extend([name, certificate]);
     }
 

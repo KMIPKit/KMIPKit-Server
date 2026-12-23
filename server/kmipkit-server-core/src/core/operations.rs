@@ -399,12 +399,24 @@ impl Core {
         id: &ObjectId,
         found: Result<T, Refusal>,
     ) -> Result<T, Refusal> {
+        let said = outcome(found.as_ref().err());
+        self.answer_said(call, id, said, found)
+    }
+
+    /// [`answer`](Core::answer), with what the line says of how it went.
+    pub(super) fn answer_said<T>(
+        &self,
+        call: &Call<'_>,
+        id: &ObjectId,
+        said: String,
+        found: Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
         self.audit_line(&AuditLine {
             request: call.request,
             client: Some(call.client.to_owned()),
             operation: call.item.operation.to_string(),
             object: Some(id.clone()),
-            outcome: Some(outcome(found.as_ref().err())),
+            outcome: Some(said),
         })?;
         found
     }
