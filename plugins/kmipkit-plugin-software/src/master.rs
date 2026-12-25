@@ -122,7 +122,9 @@ fn read(path: &Path) -> Result<Secret<Vec<u8>>, String> {
 /// It is the one way the plugin makes a master key, and something asks for
 /// it by name: a command of the server, or a test. [`open`](crate::open)
 /// never calls it. A file that is there already is left as it is, and the
-/// answer is an error: a key is never written over.
+/// answer is an error: a key is never written over. The file and its folder
+/// are on the disk when it answers; if either cannot be, the answer is an
+/// error and no file is left.
 ///
 /// The file holds one line: the key, 32 random bytes of OpenSSL, as 64
 /// hexadecimal digits. An operator can make the same file by hand
@@ -148,8 +150,19 @@ pub fn create_master_key_file(path: &Path) -> std::io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(&line)?;
-    file.sync_all()
+    // The folder too: without it a machine that loses its power may come
+    // back with the keys sealed with this one, and without its file.
+    let folder = path.parent().filter(|folder| *folder != Path::new(""));
+    let written = file
+        .write_all(&line)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| File::open(folder.unwrap_or(Path::new(".")))?.sync_all());
+    // shortcut: a power cut before this line may leave an empty file, which
+    // `open` refuses; a second name and a link would close that too.
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 #[cfg(test)]
