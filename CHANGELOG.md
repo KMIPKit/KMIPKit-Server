@@ -545,3 +545,7 @@ released yet.
     undo of a *Create Key Pair* was cut after the public object was destroyed,
     the private key stayed in the other server for ever, and nothing looked
     for it again. The journal finds it by its name and destroys it.
+  - **One machine with no certificate can no longer keep every client out.** 256
+    connections that said nothing took every place. The TLS handshakes under way
+    of one address (of one /64 in IPv6) are half of `limits.max_connections` at
+    most. Several machines at once are for a firewall.

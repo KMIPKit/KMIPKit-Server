@@ -190,6 +190,19 @@ Each is a whole number, 1 or more.
 A client that keeps a connection open and silent for longer than
 `idle_timeout_seconds` finds it closed, and connects again.
 
+Whoever reaches the port takes a place before it shows a certificate, until its
+TLS handshake ends or `handshake_timeout_seconds` pass. So that one machine
+cannot keep the clients out, **the handshakes under way of one address are half
+of `max_connections` at most**; one more is closed, before TLS. An IPv6 address
+counts by its /64. This does not stop:
+
+- **Several machines at once.** Together they take every place, and no new client
+  gets in while they go on. The clients that are connected stay. That is for a
+  firewall.
+- **What comes through a proxy or a balancer that hides the address of the
+  client.** All of it counts as one address, so one machine can use up the half
+  that is for all.
+
 ## `clients`: who gets in, and what each may do
 
 A client is a certificate that was enrolled. A list of them; without the
