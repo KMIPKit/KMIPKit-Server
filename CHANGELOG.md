@@ -364,3 +364,9 @@ released yet.
 - The fake backend no longer loses the long data of a key to a call about
   another key that uses its reference, and takes as an EC key on P-256 only
   a key on that curve.
+- **The KMIP bridge says `KeyNotFound` of a key that is gone, whatever the
+  other server said first.** A server may say of a destroyed key that it
+  does not leave, or that it is not in the state for it. After such a
+  refusal the bridge looks at the key. A client that encrypts with a key
+  the other server destroyed is answered *Key Value Not Present*, and no
+  longer *Wrong Key Lifecycle State*. The new check 5 found it.
