@@ -53,7 +53,7 @@ token says and nothing more. This is what it can ask for:
 | Makes and verifies MACs | HMAC, with the key of that MAC | `CKM_SHA224_HMAC` and the others |
 | Decrypts with a private key | RSA-OAEP. No client gets to it yet: the server decrypts with symmetric keys only | `CKM_RSA_PKCS_OAEP` |
 | Verifies signatures | With OpenSSL, as [the software plugin](plugin-software.md#what-it-signs-with) | None |
-| Gives random bytes | Of the token, if it has a generator, and of OpenSSL if not | `C_GenerateRandom` |
+| Gives random bytes | Of the token. One with no generator does not offer them; what the plugin needs itself, for a `CKA_ID` and an IV, it then takes from OpenSSL | `C_GenerateRandom` |
 
 A key that is not in this table, or that the token said it does not make or
 cannot use, is refused (`UnsupportedParameters`), and the token is not asked: a pair of
@@ -236,7 +236,7 @@ goes in `sudo systemctl edit kmipkit-plugin-pkcs11`, and only what it needs:
 | A card in the machine | `PrivateDevices=no`, `DevicePolicy=closed`, `DeviceAllow=/dev/the-card rw`, and `SupplementaryGroups=` if the device has a group |
 | An HSM in the network | `PrivateNetwork=no`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `IPAddressAllow=` with its address |
 | A library with a configuration file | `Environment=` with the variable that names it |
-| A library that writes files (SoftHSM) | `StateDirectory=kmipkit-plugin-pkcs11` |
+| A library that writes files (SoftHSM) | `StateDirectory=kmipkit-plugin-pkcs11` and `StateDirectoryMode=0700`: without the second, systemd makes the folder open to every user of the machine to list |
 | A library that writes code while it runs | `MemoryDenyWriteExecute=no`. Ask the vendor why |
 
 Only the last but one was tried.
@@ -296,7 +296,7 @@ plugin:
 | The token is taken out | *Protection Storage Unavailable* if it creates, *General Failure* if not. What only the catalogue answers goes on | The backend is down. No key is said to be gone, and none is said to be destroyed |
 | It is put in again | | The next call finds it by its serial number, and logs in. Long data that was half way is lost: its sessions are closed before any is opened, and its places among `max_streams` are free |
 | A session dies, or somebody ends the login | Nothing: the call opens another. One that had found its key and not yet used it is answered as with the token out, and the next one finds it | It says so in its log |
-| The PIN is changed while it runs | Nothing, until the login is lost. Then as with the token out | It tries the new one of the file. If it is the old one: once, and never again until the server starts |
+| The PIN is changed while it runs | Nothing, until the login is lost. Then as with the token out | It reads the PIN again. `pin_file` has the new one. A credential of systemd is a copy made when the plugin started: it has the old one until the plugin is started again. An old one is tried once, and never again until the server starts |
 | The token locks its PIN while the plugin runs | Nothing, while the login lasts. Then as with the token out | Its health says so (`Degraded`), before the login is lost |
 | The device fails, or the session is closed, while it creates or destroys | *Protection Storage Unavailable*, or *General Failure* | Nobody knows. The journal looks for the key by its label, and undoes or finishes ([`journal.md`](journal.md)). Of a pair that was cut between its two objects it finds the one that is left, the public one too ([decision 0050](decisions/0050-what-is-left-of-a-pair-in-a-token.md)) |
 | A key is destroyed with another tool | *Encrypt* and the others are *Key Value Not Present*, and *Destroy* works | The catalogue has its object until somebody destroys it |
