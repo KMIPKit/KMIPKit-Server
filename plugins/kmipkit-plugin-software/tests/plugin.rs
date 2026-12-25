@@ -1391,6 +1391,16 @@ fn what_a_request_cannot_ask() {
         Bad,
         "another length of IV",
     );
+    // One the plugin does not make is refused, and the text says whose the
+    // IV is.
+    let longer = gcm.clone().iv_length(128);
+    let own = Ask::encrypt(&longer, &data).of(&*backend, object, aes_key);
+    let own = own.unwrap_err();
+    assert_eq!(own.kind, Bad);
+    assert!(
+        own.detail.contains("the plugin makes an IV of 96 bits"),
+        "{own}"
+    );
     refused(
         "AES-ECB",
         Ask::encrypt(&ecb.clone().iv_length(128), &data),
