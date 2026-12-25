@@ -19,7 +19,7 @@ use kmipkit_plugin::{
     VerifyMac,
 };
 use kmipkit_plugin_check::{Outcome, check};
-use kmipkit_plugin_fake::FakePlugin;
+use kmipkit_plugin_fake::{FakePlugin, Fault as Fake};
 use kmipkit_plugin_grpc::{MOST_ENTRIES, largest_message, proto};
 use kmipkit_server_grpc::testing::{Fault, Served, serve};
 use kmipkit_server_grpc::{PluginProcess, Socket};
@@ -377,6 +377,27 @@ fn long_data_does_not_go_on_in_another_connection() {
     verify_mac.step = verify.step.clone();
     let verified = backend.verify_mac(&ctx(), &id("long"), &key, &verify_mac);
     fails(verified, ErrorKind::BadParameters, "went with it");
+}
+
+/// The core keeps the reference of each long data of each client.
+#[test]
+fn a_reference_of_long_data_that_is_too_long_is_not_kept() {
+    let place = Place::new();
+    let fake = FakePlugin::new().with_fault(Fake::HugeStreamReference);
+    let _served = place.serve(&Arc::new(fake));
+    let backend = place.open();
+    let key = backend.create_key(&ctx(), &aes("long")).unwrap().key;
+    backend
+        .set_state(&ctx(), &id("long"), &key, &StateChange::Activate)
+        .unwrap();
+    let parameters = CryptographicParameters {
+        block_cipher_mode: Some(BlockCipherMode::Gcm.into()),
+        ..Default::default()
+    };
+    let mut request = Crypt::new(Direction::Encrypt, &parameters, &[1; 16]);
+    request.step = Step::Begin;
+    let began = backend.crypt(&ctx(), &id("long"), &key, &request);
+    fails(began, ErrorKind::Unavailable, "too long");
 }
 
 /// Two keys in one call: nobody can say whether they were made. A signature

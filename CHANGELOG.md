@@ -513,3 +513,13 @@ released yet.
   - The guide of systemd closes `/etc/kmipkit-server` to other users, and puts
     the user of the server in the group of the plugin, which `check-plugin`
     needs by hand.
+  - `run` and `validate` warn if any user of the machine can read the
+    configuration file: the `settings` of a plugin may have a secret.
+- **What an outside review found in the contract and in a plugin in a process of
+  its own.**
+  - `checked` answers `Internal` when a backend gives more or fewer random
+    bytes than it was asked for.
+  - A plugin that is told to stop no longer serves the connection that waited
+    for its turn.
+  - The server does not take a reference of long data of more than 4 KiB from a
+    plugin in another process. It kept up to 20 MiB for each.

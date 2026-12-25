@@ -54,7 +54,15 @@ pub struct Plugin {
 
 /// Reads the file. An error says the file, the key and what is wrong.
 pub fn load(path: &Path) -> Result<Config, String> {
-    load_with(path, |file, folder| read(file, folder, false))
+    let config = load_with(path, |file, folder| read(file, folder, false))?;
+    if std::fs::metadata(path).is_ok_and(|file| file.permissions().mode() & 0o004 != 0) {
+        eprintln!(
+            "{}: any user of this machine can read it, and the settings of a plugin may have a \
+             secret: chmod 600, unless yours have none",
+            path.display()
+        );
+    }
+    Ok(config)
 }
 
 /// Reads the block `plugin` of a file, and nothing else of it. It may be of
