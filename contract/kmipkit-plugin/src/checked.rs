@@ -47,6 +47,12 @@ use crate::types::{
 /// valid, and any other has the reference to go on. And so are random bytes
 /// that are not as many as were asked for.
 ///
+/// Two answers to a question about keys are turned into
+/// [`Unavailable`](ErrorKind::Unavailable), because they say nothing of what
+/// the backend has: a page of `list_keys` with more keys than its limit, and
+/// **a key with another label from `find_key`**, which the server would
+/// destroy.
+///
 /// A plugin returns its backend wrapped from
 /// [`open`](crate::Plugin::open). The capabilities are read once, here.
 /// Wrapping twice does no harm.
@@ -380,12 +386,26 @@ impl Backend for Checked {
         limit: u32,
     ) -> Result<KeyPage, BackendError> {
         self.declared(ctx, Call::ListKeys, "list_keys")?;
-        self.backend.list_keys(ctx, after, limit)
+        let page = self.backend.list_keys(ctx, after, limit)?;
+        if page.keys.len() > limit as usize {
+            let why = format!(
+                "list_keys was asked for {limit} keys and gave {}",
+                page.keys.len()
+            );
+            return Err(BackendError::new(ErrorKind::Unavailable, why));
+        }
+        Ok(page)
     }
 
     fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
         self.declared(ctx, Call::FindKey, "find_key")?;
-        self.backend.find_key(ctx, id)
+        let found = self.backend.find_key(ctx, id)?;
+        // Not `Internal`: the journal would take it for the last word.
+        if found.iter().any(|key| key.id.as_ref() != Some(id)) {
+            let why = "find_key gave a key with another label";
+            return Err(BackendError::new(ErrorKind::Unavailable, why));
+        }
+        Ok(found)
     }
 
     fn refresh_ref(
@@ -426,6 +446,12 @@ mod tests {
         fn called<T>(&self, answer: T) -> Result<T, BackendError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(answer)
+        }
+
+        /// A key with the label the tests ask for.
+        fn found(&self) -> Found {
+            let id = ObjectId("id".to_owned());
+            Found::new(KeyRef(vec![1]), Some(id), KeyFacts::new(spec(), true))
         }
 
         /// The answer to a step: the end result, or how to go on.
@@ -558,10 +584,11 @@ mod tests {
             _: Option<&Cursor>,
             _: u32,
         ) -> Result<KeyPage, BackendError> {
-            self.called(KeyPage::new(Vec::new(), None))
+            let keys = vec![self.found(); 3];
+            self.called(KeyPage::new(keys, None))
         }
         fn find_key(&self, _: &Context<'_>, _: &ObjectId) -> Result<Vec<Found>, BackendError> {
-            self.called(Vec::new())
+            self.called(vec![self.found()])
         }
         fn refresh_ref(
             &self,
@@ -737,6 +764,20 @@ mod tests {
             assert_eq!(passed, 3, "{declared:?}");
             assert_eq!(calls.load(Ordering::Relaxed), 3, "{declared:?}");
         }
+    }
+
+    #[test]
+    fn keys_that_were_not_asked_for_are_not_given() {
+        let (backend, _) = wrap(everything_declared(), 8);
+        let ctx = context(&[]);
+        let page = backend.list_keys(&ctx, None, 3).unwrap();
+        assert_eq!(page.keys.len(), 3);
+        let more = backend.list_keys(&ctx, None, 2).unwrap_err();
+        assert_eq!(more.kind, ErrorKind::Unavailable);
+
+        let find = |id: &str| backend.find_key(&ctx, &ObjectId(id.to_owned()));
+        assert_eq!(find("id").unwrap().len(), 1);
+        assert_eq!(find("another").unwrap_err().kind, ErrorKind::Unavailable);
     }
 
     #[test]

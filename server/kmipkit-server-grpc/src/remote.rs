@@ -728,36 +728,11 @@ impl Backend for Remote {
         after: Option<&Cursor>,
         limit: u32,
     ) -> Result<KeyPage, BackendError> {
-        let request = proto::ListKeysRequest::new(ctx, after, limit);
-        self.ask(
-            &LIST_KEYS,
-            ctx.deadline,
-            request,
-            |reply: proto::ListKeysReply| match text(reply.read())? {
-                Ok(page) if page.keys.len() > limit as usize => {
-                    Err(format!("{} keys and not {limit}", page.keys.len()))
-                }
-                answer => Ok(answer),
-            },
-        )
+        ask!(self.LIST_KEYS(ctx, after, limit) ListKeysRequest ListKeysReply)
     }
 
     fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
-        let request = proto::FindKeyRequest::new(ctx, id);
-        self.ask(
-            &FIND_KEY,
-            ctx.deadline,
-            request,
-            |reply: proto::FindKeyReply| {
-                match text(reply.read())? {
-                    // The journal destroys what this answers.
-                    Ok(found) if found.iter().any(|key| key.id.as_ref() != Some(id)) => {
-                        Err("a key with another label".to_owned())
-                    }
-                    answer => Ok(answer),
-                }
-            },
-        )
+        ask!(self.FIND_KEY(ctx, id) FindKeyRequest FindKeyReply)
     }
 
     fn refresh_ref(

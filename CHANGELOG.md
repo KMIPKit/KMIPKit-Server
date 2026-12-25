@@ -568,3 +568,6 @@ released yet.
     seconds**, and nothing of its change is saved. A new setting,
     `catalogue.statement_timeout_seconds`. There was no limit. A commit and the
     changes of the schema have none.
+  - `checked` refuses a key with another label from `find_key`, and a page of
+    `list_keys` with more keys than were asked for. Only a plugin in a process
+    of its own was held to it. The server destroys what `find_key` gives.
