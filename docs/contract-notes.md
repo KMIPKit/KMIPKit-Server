@@ -572,8 +572,8 @@ The contract is closed, so none of this changed it.
 - **Nothing tells the backend that a date has come.** The contract has
   `Activate` and `Deactivate`, which is enough; what is missing is in the
   server, a task that finds the dates that are due. Until it exists a
-  server whose plugin keeps *State* refuses the dates
-  ([`objects.md`](objects.md)).
+  server whose plugin keeps *State* refuses the dates, but for an *Activation
+  Date* that has come when the key is made ([`objects.md`](objects.md)).
 - **`describe_key` is how a change whose outcome nobody knows is
   settled**: the catalogue follows the backend. So it is called by the
   task with `client` empty, as the other calls of the task are.
@@ -980,6 +980,10 @@ They are for the next version.
   with an *Activation Date* that has come, and a KMIP server at the other side
   could do it too. `CreateKey` and `ImportKey` have no state, so it takes two
   calls, and between them there is a key that is not what the client asked for.
+  The journal carries the second as a step of its own, and has to undo a key
+  that may be Active or not ([decision
+  0037](decisions/0037-a-key-that-is-born-active.md)). A state in the two
+  requests would take the step away.
 - **To give the tag of a decryption in pieces with the first one.** The
   contract has it with the last piece (`Step::Finish`), and KMIP with the first.
   So the bridge refuses to decrypt in pieces with GCM.

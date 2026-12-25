@@ -334,9 +334,18 @@ released yet.
   the other server is always checked. Every signature is verified before it is
   given. An answer that is lost is an outcome nobody knows only if something may
   have changed, and the journal settles it. The number of each request goes in
-  its *Client Correlation Value*. **It was tried with Cosmian KMS 5.30.0.** A key
-  cannot be created with an *Activation Date* through it yet: create it, and then
-  *Activate* it. [`docs/conformance-kmip.md`](docs/conformance-kmip.md) has the
-  OASIS cases. A lab takes `name: kmip` too.
+  its *Client Correlation Value*. **It was tried with Cosmian KMS 5.30.0.**
+  [`docs/conformance-kmip.md`](docs/conformance-kmip.md) has the OASIS cases. A
+  lab takes `name: kmip` too.
+- **A key with an *Activation Date* that has come, in a backend that keeps the
+  state of its keys** (decision 0037): *Create*, *Create Key Pair* and *Register*
+  make it and activate it there. The client gets a key that is *Active*, or none.
+  A key that is undone there is revoked first if it is *Active*. A date that is
+  still to come, a *Deactivation Date* and a *Protect Stop Date* are refused as
+  before.
+- With two servers on one catalogue, a creation that took longer than its time in
+  one could be saved with a key that the other had just destroyed, if the other
+  fell at that moment. The journal says now that it takes a creation before it
+  undoes it.
 - `cargo xtask conformance` takes the plugin as a fourth argument, and writes
   the page of each.

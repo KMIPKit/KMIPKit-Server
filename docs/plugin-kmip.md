@@ -48,7 +48,7 @@ It does not open if the other server does not list *Get Attributes*, *Locate*,
 
 | What | Why |
 |---|---|
-| **A key that is created or registered with an *Activation Date***, or with another date that moves its state | This server cannot take a date to a backend that has states of its own yet, and answers *Feature Not Supported* ([decision 0019](decisions/0019-a-change-of-state-and-the-backend.md)). Create the key, and then *Activate* it |
+| **A date that will move the state of a key later**: an *Activation Date* that is still to come, a *Deactivation Date*, a *Protect Stop Date* | Nothing tells the other server when a date comes, and this one answers *Feature Not Supported* ([decision 0037](decisions/0037-a-key-that-is-born-active.md)). An *Activation Date* that has already come is taken when the key is made |
 | Undoing *Activate* or *Revoke* in a batch | KMIP has no operation for it |
 | The *Digest* of a key, with Cosmian KMS | The one it gives is not of the key |
 | DSA, Ed25519 and other private keys | The contract signs with RSA and the curves |
@@ -66,6 +66,12 @@ attributes, its owner and its state too. The *Name* of the key there is the
   server refuses, the client is told, and nothing changes here. A compromise is
   the exception: it is written here first, and the other server is told until
   it hears.
+- **A key that is made with an *Activation Date* that has come takes two
+  requests there**, the creation and an *Activate*. The client gets a key that is
+  *Active* in both, or none. The date here is the one the client gave. There it
+  is the moment it was activated.
+- **A key that is undone is revoked first if it is *Active* there**, with the
+  reason *Cessation of Operation*, and then destroyed.
 - **Both apply their rules, and it takes two to say yes.** A key that is
   *Active* here and *Deactivated* there does not encrypt.
 - **This server is not told of what is done there.** It finds out when the key
