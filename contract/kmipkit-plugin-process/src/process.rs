@@ -755,6 +755,48 @@ fn a_creation_is_waited_for_however_long_it_takes() {
     assert_eq!(lab.events(), ["open", "creating", "created slow", "closed"]);
 }
 
+/// A creation that waits for its place goes with its connection, and does not
+/// begin when the place comes: it would keep the backend open.
+#[test]
+fn a_creation_that_has_not_begun_does_not_keep_the_backend_open() {
+    let lab = Lab::new();
+    let mut process = lab.start();
+    let server = Server::open_for(&lab, 1);
+    let slow = whole(random_bytes(SLOW, 60 * SECOND));
+    server.runtime.spawn(server.send("Random", slow));
+    lab.until("1 inside");
+    let body = whole(frame(&create("queued", 60 * SECOND).encode_to_vec()));
+    server.runtime.spawn(server.send("CreateKey", body));
+    // The random bytes come 4 seconds after they were asked for: between 3
+    // seconds after the stop, when no change begins any more, and 4, when
+    // the process gives up.
+    sleep(500 * MILLISECOND);
+    process.tell_to_stop();
+    assert_eq!(process.0.wait().unwrap().code(), Some(0), "{}", lab.log());
+    assert_eq!(lab.events(), ["open", "1 inside", "closed"]);
+}
+
+/// The server that waits for its turn while the process is told to stop does
+/// not get it: nothing is opened again.
+#[test]
+fn who_waits_for_its_turn_is_not_served_by_a_process_that_stops() {
+    let lab = Lab::new();
+    let mut process = lab.start();
+    let first = Server::open(&lab);
+    let body = whole(frame(&create("last", 5 * SECOND).encode_to_vec()));
+    first.runtime.spawn(first.send("CreateKey", body));
+    lab.until("creating");
+    let second = Server::connect(&lab.socket());
+    let greeting = proto::GreetRequest::new().unwrap().encode_to_vec();
+    let greeted = second.send("Greet", whole(frame(&greeting)));
+    let greeted = second.runtime.spawn(greeted);
+    sleep(200 * MILLISECOND);
+    process.tell_to_stop();
+    assert_eq!(second.runtime.block_on(greeted).unwrap(), None);
+    assert_eq!(process.0.wait().unwrap().code(), Some(0), "{}", lab.log());
+    assert_eq!(lab.events(), ["open", "creating", "created last", "closed"]);
+}
+
 #[test]
 fn a_call_that_changes_nothing_and_hangs_is_left_and_it_is_an_error() {
     let lab = Lab::new();

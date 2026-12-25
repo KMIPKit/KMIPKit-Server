@@ -103,8 +103,10 @@ answers, so this one matters. They are answers that cannot be read.
 
 It is lost when it is cut, when `health` has no answer, and when a call
 that changes something has none, though the socket is open. Then nothing
-more is sent on it, and the socket is shut, though the plugin has stopped
-reading: what was left to send is not sent later. What comes after is made
+more is sent on it. The calls of others that were on it end first, each by its
+own deadline, because one that is slow does not spoil them. Then the socket is
+shut, though the plugin has stopped reading: what was left to send is not sent
+later. What comes after is made
 by `health` and nothing else, which the task of the core asks:
 
 1. The first `health` says the backend is down, and does not connect. So
