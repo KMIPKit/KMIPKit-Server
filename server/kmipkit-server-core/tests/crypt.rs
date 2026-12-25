@@ -9,7 +9,7 @@ use kmipkit::protocol::objects::ManagedObject;
 use kmipkit::protocol::operations::{
     DecryptRequest, DecryptResponse, EncryptRequest, EncryptResponse,
 };
-use kmipkit::spec::{BlockCipherMode, UsageLimitsUnit};
+use kmipkit::spec::{BatchErrorContinuationOption, BlockCipherMode, UsageLimitsUnit};
 
 mod lab;
 use lab::*;
@@ -781,6 +781,33 @@ fn usage_limits_are_taken_before_and_only_by_what_protects() {
 
 /// KMIP 2.1, section 4.59: the total "SHALL NOT be changed once the object
 /// begins to be used for applying cryptographic protection".
+/// "What was taken is not given back": by a batch that is undone neither
+/// (decision 0024, the last item is never undone).
+#[test]
+fn usage_limits_a_failed_use_took_are_not_given_back_by_an_undo() {
+    let lab = lab();
+    let other = lab.create_with(V, vec![]).unwrap();
+    let id = lab.key(vec![limits(10, UsageLimitsUnit::Byte)]);
+    // The backend refuses it, after the allocation: nothing names a mode.
+    let silent = EncryptRequest {
+        cryptographic_parameters: None,
+        ..encrypt(&id, b"123456")
+    };
+    let last = RequestBatchItem::new(Operation::Encrypt, silent.encode(V).unwrap());
+    let mut request = batch(V, vec![activate_item(V, Some(&other)), last]);
+    request.header.batch_error_continuation_option =
+        Some(BatchErrorContinuationOption::Undo.into());
+    let response = lab.ask_as("lab", &request);
+    let statuses = response.batch_items.iter();
+    let statuses: Vec<_> = statuses.map(|item| item.result_status.known().unwrap()).collect();
+    let expected = [ResultStatus::OperationUndone, ResultStatus::OperationFailed];
+    assert_eq!(statuses, expected);
+    assert_eq!(lab.state(&other), State::PreActive);
+    assert_eq!(lab.count_left(&id), Some(4));
+    let undone = lab.texts("SELECT operation FROM audit WHERE operation LIKE 'undo:%'");
+    assert_eq!(undone, [vec![Some("undo: Activate".to_owned())]]);
+}
+
 #[test]
 fn usage_limits_are_not_changed_once_they_are_used() {
     let lab = lab();

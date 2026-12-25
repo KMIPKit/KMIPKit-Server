@@ -689,7 +689,15 @@ impl Core {
                 attributes::set(&mut object.attributes, &changed)?;
             }
             Ok(Some(object))
-        })
+        })?;
+        // What was taken is not given back, by a batch that is undone
+        // either (decision 0024: the last item is never undone, and no
+        // other is a use of a key). `alter_said` has just left one step:
+        // the change above always answers an object.
+        if let Some(steps) = call.undo {
+            steps.borrow_mut().pop();
+        }
+        Ok(())
     }
 
     /// The call to the backend, and the answer. No lock is held and no
