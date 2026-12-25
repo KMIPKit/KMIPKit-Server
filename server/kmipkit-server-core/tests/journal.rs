@@ -522,6 +522,132 @@ fn the_task_destroys_no_key_that_a_request_of_another_node_saves_meanwhile() {
     lab.settled();
 }
 
+/// Waits until the backend has the key a request makes and, if it is to be
+/// Active, the row says that its activation was sent.
+fn until_the_last_call(lab: &Lab, active: bool) {
+    let start = Instant::now();
+    while lab.keys().is_empty() || active && !lab.rows()[0].2.contains("activation sent") {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Two nodes of the server on one catalogue and one backend. The backend
+/// makes the key and is slow to say so, and meanwhile the row comes due: the
+/// task of the other node is told how to go, and has its pass.
+fn taken_by_another_node(
+    lab: &Lab,
+    active: bool,
+    told: impl FnOnce(&FailingStore, &Cuts),
+) -> Answer<String> {
+    let (store, cuts, other, _desk) = started(&lab.catalogue, lab.truth.clone(), &lab.settings);
+    told(&store, &cuts);
+    // The call that comes before the object is saved.
+    let last = if active { "set_state" } else { "create_key" };
+    lab.cuts.next(last, Cut::Slow(Duration::from_millis(2000)));
+    let dates = active.then_some(Attribute::ActivationDate(5));
+    std::thread::scope(|scope| {
+        let create = scope.spawn(|| lab.create_with(Version::V2_1, dates.into_iter().collect()));
+        until_the_last_call(lab, active);
+        lab.later(120);
+        other.pass();
+        assert!(
+            !create.is_finished(),
+            "the task was too late to try anything"
+        );
+        create.join().unwrap()
+    })
+}
+
+#[test]
+fn a_request_does_not_save_what_a_task_of_another_node_undid() {
+    for active in [false, true] {
+        let lab = Lab::new();
+        let refused = taken_by_another_node(&lab, active, |_, _| ());
+        assert_eq!(refused, Err(ResultReason::GeneralFailure));
+        assert!(lab.objects().is_empty() && lab.keys().is_empty());
+        assert_eq!(lab.phases(), ["undone"]);
+        lab.settled();
+    }
+}
+
+/// The node that took the row does not end: it falls before it destroys, or
+/// the backend does not destroy. The request saves nothing all the same, and
+/// leaves the row to the next pass of whoever has one.
+#[test]
+fn a_row_a_task_took_and_did_not_end_is_ended_by_a_later_pass() {
+    for active in [false, true] {
+        for falls in [false, true] {
+            let lab = Lab::new();
+            let refused = taken_by_another_node(&lab, active, |store, cuts| {
+                cuts.next("destroy_key", Cut::Refused(ErrorKind::Unavailable));
+                if falls {
+                    // The commits of the two looks, and then the row it takes
+                    // and its commit. Nothing it writes afterwards is saved.
+                    store.fail_at(5);
+                    store.and_go_away();
+                }
+            });
+            assert_eq!(refused, Err(ResultReason::GeneralFailure));
+            assert!(lab.objects().is_empty());
+            assert_eq!((lab.keys().len(), lab.phases()), (1, vec!["open".into()]));
+            assert_eq!(lab.rows()[0].2 == "undoing", falls);
+            lab.pass();
+            assert!(lab.keys().is_empty());
+            assert_eq!(lab.phases(), ["undone"]);
+            lab.settled();
+        }
+    }
+}
+
+/// The task of another node looked for the key, found it, and is slow. The
+/// request saves its object first, and the task destroys nothing.
+#[test]
+fn a_task_of_another_node_does_not_undo_what_the_request_saved_first() {
+    for active in [false, true] {
+        let lab = Lab::new();
+        let id = std::thread::scope(|scope| {
+            let (_store, cuts, other, _desk) =
+                started(&lab.catalogue, lab.truth.clone(), &lab.settings);
+            let slow = |milliseconds| Cut::Slow(Duration::from_millis(milliseconds));
+            cuts.next("find_key", slow(1200));
+            lab.cuts
+                .next(if active { "set_state" } else { "create_key" }, slow(600));
+            let dates = active.then_some(Attribute::ActivationDate(5));
+            let lab = &lab;
+            let create =
+                scope.spawn(move || lab.create_with(Version::V2_1, dates.into_iter().collect()));
+            until_the_last_call(lab, active);
+            lab.later(120);
+            other.pass();
+            create.join().unwrap().unwrap()
+        });
+        assert_eq!(lab.keys(), [Some(id.clone())]);
+        assert!(lab.objects()[0].2);
+        assert_eq!(lab.phases(), ["done"]);
+        lab.settled();
+    }
+}
+
+/// And the task says that it takes the row before it destroys anything,
+/// not when it has.
+#[test]
+fn the_task_takes_the_row_before_it_destroys() {
+    let lab = Lab::new();
+    lab.cuts.next("create_key", Cut::AnswerLost);
+    lab.create().unwrap_err();
+    let slow = Cut::Slow(Duration::from_millis(500));
+    lab.cuts.next("destroy_key", slow);
+    lab.later(120);
+    std::thread::scope(|scope| {
+        scope.spawn(|| lab.core.pass());
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(lab.rows()[0].2, "undoing");
+    });
+    assert_eq!(lab.phases(), ["undone"]);
+    lab.settled();
+}
+
 /// What the core relies on to know what became of a commit that was cut
 /// half way: a write on a row of the journal is answered only when every
 /// transaction in flight that wrote that row is over. Reading would answer

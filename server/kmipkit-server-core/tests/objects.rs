@@ -329,12 +329,16 @@ fn the_protect_stop_date_deactivates_in_3_0_alone() {
 fn a_backend_with_states_of_its_own_gets_no_date_that_moves_them() {
     // The fake keeps State, and nothing tells it that a date has come.
     let lab = Lab::new();
-    for date in [
-        Attribute::ActivationDate(5),
-        Attribute::DeactivationDate(5),
-        Attribute::ProtectStopDate(5),
+    // An Activation Date that has come is told with the creation, and with
+    // it these are refused all the same (`tests/states.rs`).
+    let come = Attribute::ActivationDate(5);
+    for dates in [
+        vec![Attribute::ActivationDate(now() + 3600)],
+        vec![come.clone(), Attribute::DeactivationDate(5)],
+        vec![come.clone(), Attribute::DeactivationDate(now() + 3600)],
+        vec![come, Attribute::ProtectStopDate(5)],
     ] {
-        let refused = lab.create_with(Version::V2_1, vec![date]);
+        let refused = lab.create_with(Version::V2_1, dates);
         assert_eq!(refused, Err(ResultReason::FeatureNotSupported));
     }
     assert!(lab.keys().is_empty() && lab.rows().is_empty());
