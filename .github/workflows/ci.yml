@@ -359,14 +359,16 @@ jobs:
         if: failure()
         run: docker logs cosmian-kms 2>&1 | tail -200
 
-  # The PKCS#11 spike against SoftHSM: the package of the distribution, and
+  # The PKCS#11 plugin against SoftHSM: the package of the distribution, and
   # a token made for the job in a folder of its own. SoftHSM is installed
   # here and nowhere else, so the tests that need it run only here. Only
   # those run: the job `checks` runs the others.
   softhsm:
-    name: spike PKCS#11 / SoftHSM
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    name: PKCS#11 plugin / SoftHSM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -379,17 +381,83 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends softhsm2
-          dpkg-query --show softhsm2 libsofthsm2
-          mkdir -p "$RUNNER_TEMP/softhsm/tokens"
-          conf="$RUNNER_TEMP/softhsm/softhsm2.conf"
-          printf 'directories.tokendir = %s\nobjectstore.backend = file\n' "$RUNNER_TEMP/softhsm/tokens" > "$conf"
-          echo "SOFTHSM2_CONF=$conf" >> "$GITHUB_ENV"
-          SOFTHSM2_CONF="$conf" softhsm2-util --init-token --free --label kmipkit --so-pin 12345678 --pin 1234
+          dpkg-query --show softhsm2 libsofthsm2 libssl3t64
+          cd "$RUNNER_TEMP"
+          mkdir tokens
+          printf 'directories.tokendir = %s\nobjectstore.backend = file\n' "$PWD/tokens" > softhsm2.conf
+          echo "SOFTHSM2_CONF=$PWD/softhsm2.conf" >> "$GITHUB_ENV"
+          SOFTHSM2_CONF="$PWD/softhsm2.conf" softhsm2-util --init-token --free --label kmipkit --so-pin 12345678 --pin 1234
+          (umask 077; echo 1234 > pin)
+          library="$(dpkg -L libsofthsm2 | grep '/libsofthsm2\.so$' | head -1)"
+          echo "SOFTHSM=$library" >> "$GITHUB_ENV"
       - name: The checker of the contract, and the tests of the plugin
         run: |
-          library="$(dpkg -L libsofthsm2 | grep '/libsofthsm2\.so$' | head -1)"
-          export KMIPKIT_PKCS11_SETTINGS="{\"library\": \"$library\", \"token\": \"kmipkit\", \"pin\": \"1234\"}"
-          cargo test -p spike-softhsm --locked --test token -- --ignored --nocapture --test-threads=1
+          export KMIPKIT_PKCS11_SETTINGS="{\"library\": \"$SOFTHSM\", \"token\": \"kmipkit\", \"pin_file\": \"$RUNNER_TEMP/pin\", \"import\": true}"
+          cargo test -p kmipkit-plugin-pkcs11 --locked --test token -- --ignored --nocapture --test-threads=1
+      # Installed as docs/plugin-pkcs11.md says, with a real user for each
+      # side and the PIN as a credential.
+      - name: The unit of systemd
+        run: |
+          sudo groupadd --system kmipkit-plugin
+          sudo useradd --system --user-group --shell /usr/sbin/nologin kmipkit-server
+          sudo useradd --system --gid kmipkit-plugin --shell /usr/sbin/nologin kmipkit-plugin-pkcs11
+          cargo build --locked -p kmipkit-server -p kmipkit-plugin-pkcs11
+          sudo install target/debug/kmipkit-server target/debug/kmipkit-plugin-pkcs11 /usr/local/bin
+          unit=plugins/kmipkit-plugin-pkcs11/systemd/kmipkit-plugin-pkcs11.service
+          sudo install --mode 644 "$unit" /etc/systemd/system
+          echo "SERVER_USER=$(id -u kmipkit-server)" | sudo tee /etc/kmipkit-plugin.env
+          sudo install --directory --mode 700 /etc/kmipkit-plugin-pkcs11
+          echo 1234 | sudo install --mode 600 /dev/stdin /etc/kmipkit-plugin-pkcs11/pin
+          # SoftHSM keeps its tokens in files: what the unit has no place for.
+          sudo install --directory --owner kmipkit-plugin-pkcs11 --group kmipkit-plugin --mode 700 /var/lib/kmipkit-plugin-pkcs11
+          echo 'directories.tokendir = /var/lib/kmipkit-plugin-pkcs11' | sudo tee /etc/kmipkit-plugin-pkcs11.softhsm2.conf
+          sudo mkdir /etc/systemd/system/kmipkit-plugin-pkcs11.service.d
+          printf '[Service]\nEnvironment=SOFTHSM2_CONF=/etc/kmipkit-plugin-pkcs11.softhsm2.conf\nStateDirectory=kmipkit-plugin-pkcs11\nStateDirectoryMode=0700\n' |
+            sudo tee /etc/systemd/system/kmipkit-plugin-pkcs11.service.d/softhsm.conf
+          sudo setpriv --reuid kmipkit-plugin-pkcs11 --regid kmipkit-plugin --clear-groups \
+            env SOFTHSM2_CONF=/etc/kmipkit-plugin-pkcs11.softhsm2.conf \
+            softhsm2-util --init-token --free --label kmipkit --so-pin 12345678 --pin 1234
+          systemd-analyze verify "$unit"
+          systemd-analyze security --offline=yes --threshold=15 "$unit"
+          sudo systemctl enable --now kmipkit-plugin-pkcs11
+          cat > check.yaml <<END
+          plugin:
+            name: pkcs11
+            process:
+              socket: /run/kmipkit-plugin-pkcs11/plugin.sock
+              user_id: $(id -u kmipkit-plugin-pkcs11)
+            settings:
+              library: $SOFTHSM
+              token: kmipkit
+              pin_credential: pin
+              import: true
+          END
+          check() {
+            sudo setpriv --reuid kmipkit-server --regid kmipkit-server --groups "$(getent group kmipkit-plugin | cut -d: -f3)" \
+              kmipkit-server check-plugin /etc/kmipkit-server.yaml
+          }
+          sudo install --owner kmipkit-server --mode 600 check.yaml /etc/kmipkit-server.yaml
+          check
+          # Nobody but root and the plugin reads the PIN, and it is nowhere else.
+          if sudo -u nobody cat /run/credentials/kmipkit-plugin-pkcs11.service/pin; then exit 1; fi
+          process="$(systemctl show --property MainPID --value kmipkit-plugin-pkcs11)"
+          if sudo grep --text --quiet 1234 "/proc/$process/cmdline" "/proc/$process/environ"; then exit 1; fi
+          # A PIN that is wrong: it says so, and which one it was is not said.
+          echo 98761234 | sudo tee /etc/kmipkit-plugin-pkcs11/pin > /dev/null
+          sudo systemctl restart kmipkit-plugin-pkcs11
+          if check > said 2>&1; then exit 1; fi
+          grep --max-count 1 'the token refuses the PIN' said
+          # The checker opens it once for each check, and the token was asked once.
+          pid="$(systemctl show --property MainPID --value kmipkit-plugin-pkcs11)"
+          test "$(sudo journalctl "_PID=$pid" | grep --count 'the backend does not open')" = 1
+          if check > said 2>&1; then exit 1; fi
+          grep --max-count 1 'the token refused this PIN before' said
+          if sudo journalctl --unit kmipkit-plugin-pkcs11 | grep 98761234; then exit 1; fi
+          sudo systemctl stop kmipkit-plugin-pkcs11
+          test "$(systemctl show --property Result --value kmipkit-plugin-pkcs11)" = success
+      - name: The logs
+        if: failure()
+        run: sudo journalctl --no-pager --unit kmipkit-plugin-pkcs11 | tail -200
 
   # One check that stands for every job above: the one a ruleset of `main`
   # can require, so that a job added or renamed needs no change there. A
