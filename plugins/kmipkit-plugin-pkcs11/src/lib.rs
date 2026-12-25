@@ -372,7 +372,10 @@ impl Pkcs11Backend {
                 }
                 keys::see(session, objects[0])?
                     .filter(|key| key.facts.spec == *spec)
-                    .filter(|key| kind != Kind::Ec || key.facts.public_key.is_some())
+                    // Of a pair the contract promises the public key.
+                    .filter(|key| {
+                        kind.class() != ObjectClass::PRIVATE_KEY || key.facts.public_key.is_some()
+                    })
                     .ok_or_else(|| {
                         unsupported("the token does not say of the key it made that it is the one")
                     })

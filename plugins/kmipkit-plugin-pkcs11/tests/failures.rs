@@ -513,6 +513,38 @@ fn a_key_that_could_leave_is_not_kept() {
     drop_and_look(&*backend, &name);
 }
 
+/// A pair whose public key the token does not say is not kept: the contract
+/// promises it, of RSA as of a curve.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_pair_with_no_public_key_is_not_kept() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let name = id("no-public");
+    orders.are("no-exponent");
+    let refused = backend.create_key_pair(&ctx(), &pair(&name, rsa(2048)));
+    println!("pkcs11: a pair with no public key: {}", said(&refused));
+    assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
+    orders.are("");
+    drop_and_look(&*backend, &name);
+}
+
+/// A token that has locked its PIN goes on while its login does, and says
+/// that it is not well before the login is lost.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_token_that_locked_its_pin_is_not_well() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    // CKF_USER_PIN_LOCKED.
+    orders.are("flags 0x40000");
+    let health = backend.health(deadline());
+    println!("pkcs11: {health:?}");
+    assert!(matches!(health, Health::Degraded(_)), "{health:?}");
+    orders.are("");
+    assert_eq!(backend.health(deadline()), Health::Ok);
+}
+
 #[test]
 #[ignore = "needs the library that fails on purpose: see the head of the file"]
 fn a_token_that_chooses_its_iv() {
@@ -573,6 +605,11 @@ fn a_token_with_less() {
     assert_eq!(refused.kind, ErrorKind::BadSettings);
     let mut few = settings();
     (few["sessions"], few["max_streams"]) = (4.into(), 5.into());
+    drop(open(&few));
+    // The sessions it has in all count too, and not only those that write.
+    orders.are("all-sessions 10");
+    let refused = Pkcs11Plugin::default().open(&config(&settings())).err();
+    assert_eq!(refused.unwrap().kind, ErrorKind::BadSettings);
     drop(open(&few));
 }
 

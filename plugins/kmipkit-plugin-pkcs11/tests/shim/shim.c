@@ -11,7 +11,10 @@
  *     removed                the token is out: its sessions die, and with them
  *                            the login
  *     flags N                these flags of the token are on, besides its own
- *     sessions N             the token has this many sessions
+ *     sessions N             the token has this many sessions that write
+ *     all-sessions N         the token has this many sessions in all
+ *     no-exponent            the token does not say the public exponent of an
+ *                            RSA key, of its private object or of its public one
  *     own-iv                 the token writes an IV of its own over that of GCM
  *     extractable            the token says that its keys may leave it
  *     logout                 the login ends when a search has found something:
@@ -42,7 +45,9 @@ static atomic_int is_out;
 
 static void note(const char *what, unsigned long number) {
     char path[4096];
-    snprintf(path, sizeof path, "%s.log", getenv("KMIPKIT_SHIM_CONTROL"));
+    const char *control = getenv("KMIPKIT_SHIM_CONTROL");
+    if (!control) return;
+    snprintf(path, sizeof path, "%s.log", control);
     FILE *file = fopen(path, "a");
     if (file) {
         fprintf(file, "%s 0x%lx\n", what, number);
@@ -55,7 +60,8 @@ static void note(const char *what, unsigned long number) {
 static int ordered(const char *order, const char *name, unsigned long *number) {
     char line[256], first[64], second[64], third[64];
     int found = 0;
-    FILE *file = fopen(getenv("KMIPKIT_SHIM_CONTROL"), "r");
+    const char *control = getenv("KMIPKIT_SHIM_CONTROL");
+    FILE *file = control ? fopen(control, "r") : NULL;
     if (!file) return 0;
     while (!found && fgets(line, sizeof line, file)) {
         int words = sscanf(line, "%63s %63s %63s", first, second, third);
@@ -123,12 +129,16 @@ PASS(C_EncryptUpdate, GONE, (S, IN(a), OUT(b)), (s, a, a_len, b, b_len))
 PASS(C_EncryptFinal, GONE, (S, OUT(b)), (s, b, b_len))
 PASS(C_DecryptInit, GONE, (S, M, O), (s, m, o))
 PASS(C_Decrypt, GONE, (S, IN(a), OUT(b)), (s, a, a_len, b, b_len))
+PASS(C_DecryptUpdate, GONE, (S, IN(a), OUT(b)), (s, a, a_len, b, b_len))
+PASS(C_DecryptFinal, GONE, (S, OUT(b)), (s, b, b_len))
 PASS(C_SignInit, GONE, (S, M, O), (s, m, o))
 PASS(C_Sign, GONE, (S, IN(a), OUT(b)), (s, a, a_len, b, b_len))
 PASS(C_SignUpdate, GONE, (S, IN(a)), (s, a, a_len))
 PASS(C_SignFinal, GONE, (S, OUT(b)), (s, b, b_len))
 PASS(C_VerifyInit, GONE, (S, M, O), (s, m, o))
+PASS(C_VerifyUpdate, GONE, (S, IN(a)), (s, a, a_len))
 PASS(C_VerifyFinal, GONE, (S, IN(a)), (s, a, a_len))
+PASS(C_GetSlotInfo, 0, (CK_SLOT_ID i, CK_SLOT_INFO_PTR p), (i, p))
 PASS(C_GenerateKey, GONE, (S, M, CK_ATTRIBUTE_PTR t, CK_ULONG n, CK_OBJECT_HANDLE_PTR o),
      (s, m, t, n, o))
 PASS(C_GenerateKeyPair, GONE,
@@ -175,8 +185,11 @@ CK_RV C_GetTokenInfo(CK_SLOT_ID slot, CK_TOKEN_INFO_PTR info) {
     unsigned long number;
     if (!enter("C_GetTokenInfo", CKR_TOKEN_NOT_PRESENT, &answer)) return answer;
     answer = real->C_GetTokenInfo(slot, info);
-    if (ordered("flags", NULL, &number)) info->flags |= number;
-    if (ordered("sessions", NULL, &number)) info->ulMaxRwSessionCount = number;
+    if (answer == CKR_OK) {
+        if (ordered("flags", NULL, &number)) info->flags |= number;
+        if (ordered("sessions", NULL, &number)) info->ulMaxRwSessionCount = number;
+        if (ordered("all-sessions", NULL, &number)) info->ulMaxSessionCount = number;
+    }
     return leave("C_GetTokenInfo", answer);
 }
 
@@ -200,6 +213,10 @@ CK_RV C_Login(S, CK_USER_TYPE user, IN(pin)) {
 CK_RV C_GetAttributeValue(S, O, CK_ATTRIBUTE_PTR t, CK_ULONG n) {
     CK_RV answer;
     if (!enter("C_GetAttributeValue", GONE, &answer)) return answer;
+    if (n == 1 && t[0].type == CKA_PUBLIC_EXPONENT && ordered("no-exponent", NULL, NULL)) {
+        t[0].ulValueLen = CK_UNAVAILABLE_INFORMATION;
+        return leave("C_GetAttributeValue", CKR_ATTRIBUTE_TYPE_INVALID);
+    }
     answer = real->C_GetAttributeValue(s, o, t, n);
     if (ordered("extractable", NULL, NULL))
         for (CK_ULONG i = 0; i < n; i++)
@@ -241,7 +258,8 @@ CK_RV C_EncryptInit(S, M, O) {
 /* Of PKCS#11 2.40 and no more: there is no C_GetInterface. */
 CK_RV C_GetFunctionList(CK_FUNCTION_LIST_PTR_PTR list) {
     if (!real) {
-        void *library = dlopen(getenv("KMIPKIT_SHIM_REAL"), RTLD_NOW | RTLD_LOCAL);
+        const char *behind = getenv("KMIPKIT_SHIM_REAL");
+        void *library = behind ? dlopen(behind, RTLD_NOW | RTLD_LOCAL) : NULL;
         CK_C_GetFunctionList get;
         if (!library) return CKR_GENERAL_ERROR;
         *(void **)&get = dlsym(library, "C_GetFunctionList");
@@ -256,7 +274,8 @@ CK_RV C_GetFunctionList(CK_FUNCTION_LIST_PTR_PTR list) {
         TAKE(C_EncryptFinal), TAKE(C_DecryptInit), TAKE(C_Decrypt), TAKE(C_SignInit);
         TAKE(C_Sign), TAKE(C_SignUpdate), TAKE(C_SignFinal), TAKE(C_VerifyInit);
         TAKE(C_VerifyFinal), TAKE(C_GenerateKey), TAKE(C_GenerateKeyPair);
-        TAKE(C_GenerateRandom);
+        TAKE(C_GenerateRandom), TAKE(C_DecryptUpdate), TAKE(C_DecryptFinal);
+        TAKE(C_VerifyUpdate), TAKE(C_GetSlotInfo);
     }
     *list = &mine;
     return CKR_OK;

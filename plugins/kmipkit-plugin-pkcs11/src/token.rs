@@ -327,6 +327,10 @@ impl Token {
             Ok(about) if about.error_state() => {
                 Health::Degraded("the token says that it is in an error state".to_owned())
             }
+            // The login that is there goes on. The next one will be refused.
+            Ok(about) if about.user_pin_locked() => {
+                Health::Degraded("the token has locked its PIN".to_owned())
+            }
             Ok(_) => Health::Ok,
         }
     }
@@ -406,7 +410,10 @@ fn find(
 /// from it.
 fn enough_sessions(settings: &Settings, about: &TokenInfo) -> Result<(), BackendError> {
     let needed = u64::from(settings.sessions) + u64::from(settings.max_streams) + 1;
-    match Option::<u64>::from(about.max_rw_session_count()) {
+    // It says how many sessions it has in all, and how many that write: the
+    // plugin's all write, and either number may be the one that is short.
+    let limits = [about.max_session_count(), about.max_rw_session_count()];
+    match limits.into_iter().filter_map(Option::<u64>::from).min() {
         Some(most) if most < needed => Err(wrong(format!(
             "\"sessions\" and \"max_streams\" need {needed} sessions of the token, and it has \
              {most}"
