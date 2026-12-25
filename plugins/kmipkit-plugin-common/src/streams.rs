@@ -80,7 +80,8 @@ impl<W> Streams<W> {
     }
 
     /// Takes long data out of the table, to go on with it. It is put back
-    /// if its piece ends well: a piece that is refused ends the long data.
+    /// if its piece ends well: a piece that is refused ends the long data,
+    /// but not one about another key, which has nothing to do with it.
     /// Its caller looks at what was being done with it ([`other_use`]).
     pub fn take(&self, stream: &StreamRef, of: &[u8]) -> Result<(Name, W), BackendError> {
         let gone = || {
@@ -91,6 +92,9 @@ impl<W> Streams<W> {
         };
         let name = <[u8; NAME]>::try_from(stream.0.as_slice()).map_err(|_| gone())?;
         let mut table = self.table();
+        if table.get(&name).ok_or_else(gone)?.of != of {
+            return Err(other_use());
+        }
         let stream = table.remove(&name).ok_or_else(gone)?;
         self.out.fetch_add(1, Ordering::SeqCst);
         let name = Name {
@@ -98,10 +102,7 @@ impl<W> Streams<W> {
             out: Arc::clone(&self.out),
         };
         drop(table);
-        match stream.of == of {
-            true => Ok((name, stream.work)),
-            false => Err(other_use()),
-        }
+        Ok((name, stream.work))
     }
 
     /// Puts long data in the table, under a new name if it has none.
@@ -160,12 +161,12 @@ mod tests {
         assert!(streams.take(&first, b"key").is_err(), "it was taken");
         assert_eq!(streams.put(Some(name), b"key", 3).unwrap(), first);
 
-        // Of another key: refused, and it ends there.
+        // Of another key: refused, and the long data is still there.
         assert_eq!(
             streams.take(&first, b"other").unwrap_err().kind,
             ErrorKind::BadParameters
         );
-        assert!(streams.take(&first, b"key").is_err());
+        assert_eq!(streams.take(&first, b"key").unwrap().1, 3);
 
         let idle = streams.put(None, b"key", 4).unwrap();
         std::thread::sleep(Duration::from_millis(80));
@@ -194,8 +195,9 @@ mod tests {
             "2 long data are half way already, the most the settings allow"
         );
 
-        // A piece of another key ends the long data, and frees its place.
+        // A piece of another key is refused, and the long data keeps its place.
         assert!(streams.take(&first, b"other").is_err());
-        streams.put(None, b"key", 4).unwrap();
+        let full = streams.put(None, b"key", 4).unwrap_err();
+        assert_eq!(full.kind, ErrorKind::NoSpace);
     }
 }

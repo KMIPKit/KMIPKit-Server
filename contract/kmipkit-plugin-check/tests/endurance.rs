@@ -1,0 +1,156 @@
+//! The endurance part of the checker, checks 15 to 19, against the fake
+//! backend and its faults. In a file of its own: it measures this process,
+//! which must do nothing else meanwhile.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use kmipkit_plugin::Config;
+use kmipkit_plugin_check::{Options, Outcome, Process, Report, Switch, check_with};
+use kmipkit_plugin_fake::{FakePlugin, Fault};
+
+/// One test at a time.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The options of an author who has a second to give, and a way to turn the
+/// fake off.
+fn options(plugin: &FakePlugin) -> Options {
+    let device = plugin.clone();
+    let mut options = Options::default();
+    options.endurance = Some(Duration::from_secs(1));
+    options.switch = Some(Switch::new(move |there| {
+        device.set_away(!there);
+        Ok(())
+    }));
+    options
+}
+
+fn run(plugin: &FakePlugin, options: &Options) -> Report {
+    check_with(plugin, &Config::new("{}"), options)
+}
+
+fn failed(report: &Report) -> Vec<u8> {
+    let failed = |outcome: &Outcome| matches!(outcome, Outcome::Failed(_));
+    let checks = report.checks.iter();
+    let failed = checks.filter(|check| failed(&check.outcome));
+    failed.map(|check| check.number).collect()
+}
+
+/// What each fault of this part must be caught for.
+const FAULTS: [(Fault, u8, &str); 17] = [
+    (Fault::MixesCalls, 15, "wrong answers"),
+    (Fault::StaysFull, 15, "after 17 calls at the same time"),
+    (Fault::SlowWhenShort, 16, "a creation with a deadline of"),
+    (Fault::CreatesWhenShort, 16, "and left a key"),
+    (Fault::FarIsPast, 16, "with a deadline in a year"),
+    (Fault::CrossesStreams, 17, "going on with the long data of"),
+    (
+        Fault::LosesCrossedStream,
+        17,
+        "after a call about another key used its reference",
+    ),
+    (Fault::OneStream, 17, "a piece of each in turn"),
+    (Fault::StreamsTakePlaces, 17, "that nobody ends take"),
+    (Fault::NotFoundWhenAway, 18, "was away answered KeyNotFound"),
+    (Fault::CreatesWhenAway, 18, "left a key in the backend"),
+    (Fault::SlowWhenAway, 18, "after its deadline"),
+    (Fault::WellWhenAway, 18, "health says Ok"),
+    (Fault::StaysAway, 18, "opened again it works"),
+    (
+        Fault::ForgetsWhenAway,
+        18,
+        "for this reference when it came back",
+    ),
+    (Fault::LeaksMemory, 19, "has more KiB of memory"),
+    (Fault::LeaksFiles, 19, "has more open files"),
+];
+
+#[test]
+fn the_fake_passes_the_endurance_part_and_the_report_says_what_was_measured() {
+    let _alone = alone();
+    let plugin = FakePlugin::new();
+    let report = run(&plugin, &options(&plugin));
+    let text = report.to_string();
+    assert!(
+        text.ends_with("19 passed, 0 failed, 0 not declared, 0 not tried"),
+        "{text}"
+    );
+    for (check, said) in [
+        (15, "which is over max_concurrent"),
+        (16, "after its deadline"),
+        (17, "long data were left half way"),
+        (18, "after the backend came back"),
+        (19, "KiB of memory"),
+    ] {
+        let notes = &report.checks[check - 1].notes;
+        assert!(notes.iter().any(|note| note.contains(said)), "{text}");
+    }
+}
+
+/// Each way of being wrong is caught by its check, and by no other.
+#[test]
+fn each_fault_fails_its_check() {
+    let _alone = alone();
+    let mut wrong = Vec::new();
+    for fault in Fault::ENDURANCE {
+        let (_, number, why) = FAULTS.iter().find(|(one, ..)| *one == fault).unwrap();
+        let plugin = FakePlugin::new().with_fault(fault);
+        let report = run(&plugin, &options(&plugin));
+        let outcome = &report.checks[usize::from(*number) - 1].outcome;
+        let said = matches!(outcome, Outcome::Failed(reason) if reason.contains(why));
+        if failed(&report) != [*number] || !said {
+            wrong.push(format!("{fault:?}, expected in {number}:\n{report}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// What was not asked for, or cannot be seen, is not tried: never passed.
+#[test]
+fn what_the_author_does_not_give_is_not_tried() {
+    let _alone = alone();
+    let plugin = FakePlugin::new();
+    let not_tried = |options: &Options, check: usize, why: &str| {
+        let report = run(&plugin, options);
+        let outcome = &report.checks[check - 1].outcome;
+        assert!(
+            matches!(outcome, Outcome::NotTried(said) if said.contains(why)),
+            "{report}"
+        );
+    };
+    for check in 15..=19 {
+        not_tried(&Options::default(), check, "was not asked for");
+    }
+    let mut some = options(&plugin);
+    some.switch = None;
+    some.process = Process::Unknown;
+    not_tried(&some, 18, "Options::switch");
+    not_tried(&some, 19, "Options::process");
+    // One that takes nothing away, and one that cannot.
+    some.switch = Some(Switch::new(|_| Ok(())));
+    some.process = Process::Other(u32::MAX);
+    not_tried(&some, 18, "it was not away");
+    not_tried(&some, 19, "cannot be read");
+    some.switch = Some(Switch::new(|_| Err("the cable is glued".to_owned())));
+    not_tried(&some, 18, "the cable is glued");
+}
+
+/// The page of the promises names every fault, with the check that sees it.
+#[test]
+fn the_page_of_the_promises_names_every_fault() {
+    let page = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/contract-checks.md");
+    let page = std::fs::read_to_string(page).unwrap();
+    for (fault, number, _) in FAULTS {
+        let named = page.lines().any(|line| {
+            let mut cells = line.split('|').skip(2);
+            cells
+                .next()
+                .is_some_and(|cell| cell.trim() == number.to_string())
+                && cells.any(|cell| cell.contains(&format!("`{fault:?}`")))
+        });
+        assert!(named, "{fault:?}, {number}");
+    }
+}

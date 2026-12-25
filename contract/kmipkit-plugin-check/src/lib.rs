@@ -1,7 +1,7 @@
 //! The checker a plugin of KMIPKit-Server must pass.
 //!
 //! [`check`] takes a plugin and its configuration, calls its backend as the
-//! server would, and returns a [`Report`]: fourteen checks, each passed,
+//! server would, and returns a [`Report`]: nineteen checks, each passed,
 //! failed, not declared or not tried. A check is not declared when the
 //! backend does not say it does what the check is about, and not tried when
 //! it says so and the checker does not know how to try it. The report says
@@ -90,22 +90,49 @@
 //!     of a call, nor a secret of the settings ([`Options::secrets`]):
 //!     as it is, in hexadecimal, in base64 or as a list of numbers.
 //!
+//! The other five are the endurance part. They are tried when the author
+//! says how long they may take ([`Options::endurance`]). A slow machine
+//! fails none of them: what is slow is said in a note.
+//!
+//! 15. Uses of one key come together, as many as `max_concurrent`, again
+//!     and again, and each answer is right. Over that number a call may be
+//!     refused, and never answered wrong; afterwards all are taken again.
+//! 16. A call with a deadline of 1 to 250 ms answers by it, and not five
+//!     seconds later: what was asked, `Unavailable` or `OutcomeUnknown`. A
+//!     creation that answers `Unavailable` left no key. A deadline in a
+//!     year is a deadline.
+//! 17. Long data of a key is not gone on with by another key, and is not
+//!     lost for it. Two of one key, a piece of each in turn, are both
+//!     right. Many that nobody ends do not take the place of other calls
+//!     for good.
+//! 18. While the backend is away ([`Options::switch`]) a call answers
+//!     `Unavailable` or `OutcomeUnknown`, in time, and never `KeyNotFound`;
+//!     and `health` does not say that all is well. When it is back the keys
+//!     are used again without opening the backend again, and what was
+//!     refused was not done.
+//! 19. After many keys that were made, used and destroyed, the process of
+//!     the plugin ([`Options::process`]) has no more memory, open files nor
+//!     threads. It is seen on Linux.
+//!
 //! [`docs/contract-checks.md`]: https://github.com/garaguv/KMIPKit-Server/blob/main/docs/contract-checks.md
 //!
 //! # What it does not check
 //!
 //! It encrypts with AES only, in GCM and in CBC. It signs with RSA of 2048
 //! bits, on P-256 and with Ed25519, and hashes with SHA-256 alone. It cannot
-//! see whether a reference survives a restart of the machine, whether a key
+//! see whether a reference survives a restart it was not given
+//! ([`Options::switch`]), whether a key
 //! that must not leave is really kept in, whether two MACs are compared in
-//! constant time, what a plugin writes in its own log, or how a backend
-//! behaves when it is down.
+//! constant time, or what a plugin writes in its own log.
 
 mod checks;
 mod report;
 mod watch;
 
+use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+use std::time::Duration;
 
 use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::{CONTRACT, Config, ContractVersion, Plugin, PluginInfo};
@@ -133,7 +160,7 @@ pub struct Report {
     pub date: String,
     /// The libraries of others the backend said it loaded.
     pub libraries: Vec<Library>,
-    /// The fourteen checks, in order.
+    /// The nineteen checks, in order.
     pub checks: Vec<Check>,
 }
 
@@ -147,12 +174,60 @@ pub struct Options {
     /// error and every answer of the backend (check 14). One of four digits
     /// may be found by chance, in a number that is not it.
     pub secrets: Vec<Secret<String>>,
+    /// How long the endurance part, checks 15 to 19, may take in all: a few
+    /// seconds see something, and some minutes more. It is a measure and
+    /// not a limit: each thing is tried once at least, and a backend that
+    /// answers late takes longer. With `None` it is not tried.
+    pub endurance: Option<Duration>,
+    /// How to take the backend away and bring it back, for check 18.
+    /// Without it, that check is not tried.
+    pub switch: Option<Switch>,
+    /// Where the plugin runs, for check 19.
+    pub process: Process,
+}
+
+/// Takes the backend away and brings it back: what the author does to the
+/// device, or to the other server, while the plugin has it open. Stopping it
+/// and starting it again tries a restart too.
+#[derive(Clone)]
+pub struct Switch(Arc<Turn>);
+
+type Turn = dyn Fn(bool) -> Result<(), String> + Send + Sync;
+
+impl Switch {
+    /// `turn(false)` takes the backend away and returns when it is, and
+    /// `turn(true)` brings it back. An error says why it could not.
+    pub fn new(turn: impl Fn(bool) -> Result<(), String> + Send + Sync + 'static) -> Switch {
+        Switch(Arc::new(turn))
+    }
+
+    pub(crate) fn turn(&self, there: bool) -> Result<(), String> {
+        (self.0)(there)
+    }
+}
+
+impl fmt::Debug for Switch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Switch")
+    }
+}
+
+/// The process that is measured in check 19.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Process {
+    /// This one: the plugin runs inside.
+    #[default]
+    This,
+    /// The one with this number, on this machine.
+    Other(u32),
+    /// Another, and nobody knows which: check 19 is not tried.
+    Unknown,
 }
 
 /// One check of a [`Report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
-    /// Its number, from 1 to 14.
+    /// Its number, from 1 to 19.
     pub number: u8,
     /// What it checks.
     pub name: &'static str,

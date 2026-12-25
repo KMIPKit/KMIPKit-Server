@@ -215,10 +215,10 @@ the only place where a key is.
   refused: `UnsupportedParameters`.
 - **Long data in pieces** takes its parameters, its IV and its additional
   data with the first piece. The tag to check comes with the last. A piece
-  that is refused ends the long data. To decrypt in pieces with GCM or
-  ChaCha20-Poly1305 gives each piece back before the tag is checked. The
-  server keeps those pieces, and a client gets none of them until the tag
-  has verified ([`crypt.md`](crypt.md)).
+  that is refused ends the long data, unless it is about another key. To
+  decrypt in pieces with GCM or ChaCha20-Poly1305 gives each piece back
+  before the tag is checked. The server keeps those pieces, and a client
+  gets none of them until the tag has verified ([`crypt.md`](crypt.md)).
 
 ## What it signs with
 

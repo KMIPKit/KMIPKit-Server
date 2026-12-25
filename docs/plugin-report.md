@@ -57,7 +57,7 @@ Each check has one of four ends.
 | `passed` | The backend did what the contract asks, in what the check tried |
 | `FAILED` | It did not. The line below says what was asked and what came |
 | `not declared` | The plugin does not say it does this, so the server will not ask for it. The line below says what is not declared |
-| `not tried` | The plugin declares it, and the checker did not try it: it does not know the cipher or the key, or it was not asked to. The line below says why |
+| `not tried` | The plugin declares it, and the checker did not try it: it does not know the cipher or the key, or it was not asked to or given what it needs. The line below says why |
 
 A `note` under a check is something it could not look at, or something it
 measured. The last line counts the four.
@@ -73,6 +73,48 @@ and takes out what the checker itself made or was given.
 **A report with no `FAILED` does not say that the plugin does everything.**
 Read what is not declared and what was not tried: a plugin that declares
 nothing but `create_key` passes too.
+
+## The endurance part
+
+Checks 1 to 14 take a few seconds. Checks 15 to 19 are tried when they are
+given a time, and are `not tried` without it:
+
+```rust
+use std::time::Duration;
+
+use kmipkit_plugin::Config;
+use kmipkit_plugin_check::{Options, Switch, check_with};
+use kmipkit_plugin_fake::FakePlugin; // your plugin here
+
+let plugin = FakePlugin::new();
+let device = plugin.clone(); // what you have to turn your backend off
+let mut options = Options::default();
+options.endurance = Some(Duration::from_secs(2)); // give it minutes
+options.switch = Some(Switch::new(move |there| {
+    device.set_away(!there);
+    Ok(())
+}));
+let report = check_with(&plugin, &Config::new("{}"), &options);
+assert!(report.passed(), "{report}");
+```
+
+```bash
+kmipkit-server check-plugin plugin.yaml --endurance 300
+```
+
+| Check | It needs | It says in a note |
+|---|---|---|
+| 15. Many uses of one key at the same time, up to `max_concurrent` and over it | | How many were answered, and refused over it |
+| 16. Short deadlines, and a far one | | How many calls were done, and how late the latest was |
+| 17. Long data that are crossed, and left half way | | How many were left, and how long a whole call waited |
+| 18. The backend goes away and comes back | `Options::switch`: a function that stops the backend and starts it. The command has none | How long it took to use a key again |
+| 19. What grows | Linux, and the process of the plugin, `Options::process`. The command knows it if it started the program | Memory, files and threads, before and after. A process of `kmipkit-plugin-process` lets nobody count its files: they are seen when the plugin runs inside the test |
+
+The time is divided among the five. **It is a measure and not a limit**: each
+thing is tried once at least, and a backend that is late takes longer. A
+machine that is slow fails nothing. Memory fails check 19 when it grew after
+each round of calls, once the process was warm, and 1 MiB or more in all. A
+plugin that fills a cache for longer than that needs more time.
 
 ## What it does not say
 
