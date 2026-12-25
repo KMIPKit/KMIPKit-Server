@@ -908,7 +908,11 @@ impl Core {
         // audit trail: if neither is written, nothing is given.
         match fresh {
             true => self.alter(call, &id, |stored| {
-                let mut object = visible(call, stored)?.clone();
+                // Asked again, with what the object is now: this waits for
+                // an operation that has the object, which may destroy it.
+                let object = visible(call, stored)?;
+                retrievable(object, call.version)?;
+                let mut object = object.clone();
                 let now = attributes::now();
                 for served in [Given::Fresh(false), Given::LastChangeDate(now)] {
                     attributes::set(&mut object.attributes, &served)?;
@@ -933,25 +937,7 @@ impl Core {
             Option<Enumerated<KeyCompressionType>>,
         ),
     ) -> Result<(Vec<Ttlv>, bool), Refusal> {
-        let state = attributes::state_of(object, call.version, attributes::now())?;
-        if matches!(state, Some(State::Destroyed | State::DestroyedCompromised)) {
-            // Section 11.46: "object exists, but has already been
-            // destroyed". The test cases BL-M-8 expect it of a Get.
-            let why = "the object is destroyed";
-            return Err(refusal(ResultReason::ObjectDestroyed, why));
-        }
-        let kept = attributes::read_all(object)?;
-        // Section 11.46: "sensitive keys may not be retrieved unwrapped",
-        // and this server wraps nothing yet. Of any object: the test
-        // cases BL-M-12 have a public key.
-        if first!(kept, Sensitive) == Some(true) {
-            let why = "a sensitive object is not given in the clear";
-            return Err(refusal(ResultReason::Sensitive, why));
-        }
-        if first!(kept, Extractable) == Some(false) {
-            let why = "the object is not extractable";
-            return Err(refusal(ResultReason::NotExtractable, why));
-        }
+        let kept = retrievable(object, call.version)?;
         let no_form = || catalogue_refusal("the catalogue does not have the form of this object");
         let shell = object.public.as_deref().ok_or_else(no_form)?;
         // Before the backend is asked for a key: one that would not be
@@ -1015,6 +1001,11 @@ impl Core {
             Ok(id) => id,
             Err(refused) => return self.refuse(call, refused),
         };
+        // Asked before anything changes (decision 0013, point 8): what is
+        // removed does not come back for a client told that it failed.
+        if !call.fits(&[]) {
+            return self.refuse(call, too_large());
+        }
         // As a Destroy: the key through the journal, and then the object
         // is removed where a Destroy would say it is destroyed.
         let done = match self.keyed(call, &id) {
@@ -1056,6 +1047,31 @@ pub(super) fn visible<'a>(
 ) -> Result<&'a Object, Refusal> {
     let found = stored.map(|stored| (stored.object.owner.as_str(), &stored.object));
     seen(call.permissions, call.client, found)
+}
+
+/// Whether a *Get* gives an object as it is now: its attributes, or why
+/// not.
+fn retrievable(object: &Object, version: Version) -> Result<Vec<Given>, Refusal> {
+    let state = attributes::state_of(object, version, attributes::now())?;
+    if matches!(state, Some(State::Destroyed | State::DestroyedCompromised)) {
+        // Section 11.46: "object exists, but has already been
+        // destroyed". The test cases BL-M-8 expect it of a Get.
+        let why = "the object is destroyed";
+        return Err(refusal(ResultReason::ObjectDestroyed, why));
+    }
+    let kept = attributes::read_all(object)?;
+    // Section 11.46: "sensitive keys may not be retrieved unwrapped",
+    // and this server wraps nothing yet. Of any object: the test
+    // cases BL-M-12 have a public key.
+    if first!(kept, Sensitive) == Some(true) {
+        let why = "a sensitive object is not given in the clear";
+        return Err(refusal(ResultReason::Sensitive, why));
+    }
+    if first!(kept, Extractable) == Some(false) {
+        let why = "the object is not extractable";
+        return Err(refusal(ResultReason::NotExtractable, why));
+    }
+    Ok(kept)
 }
 
 /// The object of a *Destroy*, if the client sees it and it is not in use.

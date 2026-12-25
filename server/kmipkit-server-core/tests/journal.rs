@@ -1074,7 +1074,6 @@ fn query_offers_what_the_backend_declares() {
         Operation::Locate,
         Operation::Activate,
         Operation::Revoke,
-        Operation::Obliterate,
     ];
     let offered = |lab: &Lab| {
         let offered = lab.core.list();
@@ -1096,7 +1095,8 @@ fn query_offers_what_the_backend_declares() {
         and_uses(&[
             Operation::Create,
             Operation::CreateKeyPair,
-            Operation::Destroy
+            Operation::Destroy,
+            Operation::Obliterate
         ])
     );
     let cannot_create = Lab::declaring(|capabilities| {
@@ -1104,7 +1104,8 @@ fn query_offers_what_the_backend_declares() {
             .supports
             .retain(|support| !matches!(support.call, Call::CreateKey | Call::CreateKeyPair));
     });
-    assert_eq!(offered(&cannot_create), and_uses(&[Operation::Destroy]));
+    let destroys = [Operation::Destroy, Operation::Obliterate];
+    assert_eq!(offered(&cannot_create), and_uses(&destroys));
     let later = Lab::declaring(|capabilities| {
         capabilities.destroy = kmipkit_plugin::DestroyKind::Scheduled;
     });
@@ -1116,5 +1117,8 @@ fn query_offers_what_the_backend_declares() {
             .supports
             .retain(|support| support.call == Call::Sign);
     });
-    assert_eq!(offered(&only_signs), [Operation::Destroy, Operation::Sign]);
+    assert_eq!(
+        offered(&only_signs),
+        [Operation::Destroy, Operation::Obliterate, Operation::Sign]
+    );
 }

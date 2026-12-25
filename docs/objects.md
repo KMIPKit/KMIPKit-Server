@@ -194,6 +194,11 @@ it, whatever names that identifier is answered *Object Not Found*.
 - KMIP 2.0 and 2.1 do not have the operation: a message of theirs that
   names it is answered *Invalid Message*, and *Query* does not offer it
   to them.
+- With a backend that erases its keys some days after it is asked, it is
+  not offered, as *Destroy* is not ([`journal.md`](journal.md)).
+- Like every operation that changes something, it asks first whether its
+  answer fits in the *Maximum Response Size* of the request, and removes
+  nothing if it does not.
 
 ## The attributes
 

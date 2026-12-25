@@ -156,11 +156,14 @@ impl Core {
         // A backend that erases a key some days later is accepted "only if
         // the configuration allows it" (the contract), and no setting
         // allows it yet: its keys are not destroyed through KMIP.
+        // Nor removed: an Obliterate destroys the key of its object.
         match capabilities.destroy {
-            DestroyKind::Immediate => operations.push(Operation::Destroy),
+            DestroyKind::Immediate => {
+                operations.extend([Operation::Destroy, Operation::Obliterate]);
+            }
             _ => log::warn!(
                 "the backend destroys its keys later, which this server does not accept yet: \
-                 Destroy is not offered"
+                 Destroy and Obliterate are not offered"
             ),
         }
         if capabilities.declares(Declared::Crypt) {
@@ -193,7 +196,6 @@ impl Core {
             Operation::Locate,
             Operation::Activate,
             Operation::Revoke,
-            Operation::Obliterate,
         ]);
         Core {
             store,
