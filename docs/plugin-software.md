@@ -143,20 +143,21 @@ change needs a new start.
 2. Add it to `master_keys` with a new number, and write that number in
    `seal_with`. Leave the old key in the list. Start the server again.
 3. From now on, a new key is sealed with the new master key. The old
-   references still open. The server asks the plugin for a new reference
-   of each key it holds (`refresh_ref`) and writes it in the catalogue;
-   a key that is already sealed with the new master key answers that it
-   needs none.
-4. When every key has answered that it needs none, the old master key
-   opens nothing in the catalogue. Take it out of `master_keys`.
+   references still open, with the old master key, and they stay as they
+   are: **this version of the server does not seal them again.** The
+   plugin can give a new reference of a key (`refresh_ref`), and the
+   server does not ask for it yet.
+4. **Leave the old master key in `master_keys`** as long as one key that
+   was made before step 2 is in the catalogue. Take it out, and every one
+   of those keys answers *General Failure*.
 
 A reference whose master key is not in the settings does not open: the
 call answers `Unavailable`, and the key is not said to be destroyed. Put
 the old key back in the settings and it opens again.
 
-**Keep the old file as long as a copy of the catalogue made before step 4
-may have to be restored.** Destroy it, and every such copy is closed for
-ever: its keys, the destroyed ones too, are gone.
+**Never destroy the old file while a key sealed with it is in the
+catalogue, or in a copy of the catalogue that may have to be restored.**
+Destroy it, and those keys are closed for ever.
 
 **If a master key file may have been copied by someone**, replacing it is
 not enough. Whoever has the old file opens every copy of the catalogue

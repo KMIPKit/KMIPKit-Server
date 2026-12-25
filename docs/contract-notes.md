@@ -449,8 +449,9 @@ the plugin gives.
   key of 168 bits has 24. The checker tries AES, so the plugin passes;
   a plugin with 3DES alone would not.
 - **Nothing tells a plugin that every reference was refreshed.** After a
-  master key is replaced, the server asks `refresh_ref` for each key of
-  the catalogue, and knows it has ended when each answers nothing. The
+  master key is replaced, a server that asks `refresh_ref` for each key
+  of the catalogue (this one does not yet) knows it has ended when each
+  answers nothing. The
   plugin stores nothing, and cannot say when the old master key is free
   to go.
 - **The tenant is not part of a call.** The seal binds the identifier of
