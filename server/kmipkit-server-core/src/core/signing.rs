@@ -36,7 +36,7 @@ use kmipkit_plugin::{
 };
 
 use super::crypt::{
-    Correlation, GoesOn, Part, Piece, Stream, Use, given, key_of, name_of, no_such_stream,
+    Correlation, GoesOn, Part, Piece, Place, Stream, Use, given, key_of, name_of, no_such_stream,
 };
 use super::operations::{first, invalid, named, refusal, too_large};
 use super::{Core, backend_refusal, catalogue_refusal, journal, material};
@@ -463,6 +463,8 @@ struct Work {
     /// The proof, once it is known.
     proof: Option<Vec<u8>>,
     begun: GoesOn,
+    /// Its place, if it is long data that begins.
+    place: Option<Place>,
 }
 
 enum Key {
@@ -560,14 +562,14 @@ impl Core {
             Ok(settled)
         };
         let begun = self.take_stream(call, piece)?;
-        let (parameters, proof) = match &begun {
+        let (parameters, proof, place) = match &begun {
             // Those of the request, whole, or else those of the key.
             None => {
                 let parameters = asked.parameters.clone();
                 let parameters = parameters.or_else(|| first!(kept, CryptographicParameters));
                 let parameters = settle(&parameters.unwrap_or_default())?;
-                self.may_begin(call, piece)?;
-                (parameters, proof)
+                let place = self.may_begin(call, piece)?;
+                (parameters, proof, place)
             }
             Some((_, stream)) => {
                 // A client may say the parameters again, and not others.
@@ -587,7 +589,7 @@ impl Core {
                     }
                     (proof, before) => proof.or_else(|| before.clone()),
                 };
-                (stream.parameters.clone(), proof)
+                (stream.parameters.clone(), proof, None)
             }
         };
         let ends = matches!(piece.part, Part::Whole | Part::Last(_));
@@ -601,6 +603,7 @@ impl Core {
             parameters,
             proof,
             begun,
+            place,
         })
     }
 
@@ -618,6 +621,7 @@ impl Core {
             parameters,
             proof,
             begun,
+            place,
         } = work;
         let step = match (piece.part, &begun) {
             (Part::First, _) => Step::Begin,
@@ -680,7 +684,7 @@ impl Core {
             false => {
                 let mut stream = match begun {
                     Some((_, stream)) => stream,
-                    None => Stream::new(call, piece, parameters, None),
+                    None => Stream::new(call, piece, parameters, None, place),
                 };
                 stream.proof = proof;
                 stream.went_on(backend, piece.bytes)?;

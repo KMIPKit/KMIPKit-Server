@@ -748,6 +748,50 @@ fn long_data_has_a_size_a_number_and_a_time() {
     lab.begin("lab", &id).unwrap();
 }
 
+/// Long data keeps its place among those of its client while one of its
+/// pieces is with the backend: when it begins, when it goes on and when it
+/// ends.
+#[test]
+fn long_data_has_its_place_while_a_piece_is_under_way() {
+    let settings = Settings {
+        streams_per_client: 1,
+        ..Settings::default()
+    };
+    let lab = lab_with(settings);
+    let id = lab.key(vec![]);
+    let too_much = ResultReason::ServerLimitExceeded;
+    let mut value = None;
+    for part in ["begins", "goes on", "ends"] {
+        let stop = Stop::default();
+        lab.cuts.next("crypt", Cut::Stopped(stop.clone()));
+        let (piece, another) = std::thread::scope(|scope| {
+            let piece = scope.spawn(|| match part {
+                "begins" => lab.begin("lab", &id),
+                _ => {
+                    let more = more_to_encrypt(&id, &value, b"more", part == "ends");
+                    let answer = lab.encrypt(&more)?;
+                    Ok(answer.correlation_value)
+                }
+            });
+            stop.wait();
+            let another = lab.begin("lab", &id);
+            stop.go();
+            (piece.join().unwrap(), another)
+        });
+        assert_eq!(another.unwrap_err(), too_much, "{part}");
+        value = piece.unwrap();
+    }
+    // It ended, and left its place. So does one that fails.
+    let refused = Cut::Refused(ErrorKind::Unavailable);
+    lab.cuts.next("crypt", refused.clone());
+    lab.begin("lab", &id).unwrap_err();
+    let value = lab.begin("lab", &id).unwrap();
+    lab.cuts.next("crypt", refused);
+    lab.encrypt(&more_to_encrypt(&id, &value, b"more", false))
+        .unwrap_err();
+    lab.begin("lab", &id).unwrap();
+}
+
 #[test]
 fn usage_limits_are_taken_before_and_only_by_what_protects() {
     let lab = lab();
