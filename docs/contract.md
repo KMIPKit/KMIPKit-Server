@@ -520,7 +520,8 @@ create.
 5. Destroying twice is not an error, and the key is gone: every call about
    it answers `KeyNotFound`, and `find_key` does not find it.
 6. What is encrypted decrypts to the same, and impossible parameters are
-   refused. The tag travels apart, and a wrong one is `CryptoFailure`. With
+   refused. The tag travels apart, and a wrong one is `CryptoFailure`, as are
+   wrong additional data. With
    no IV the backend chooses one, gives it, and never the same twice.
 7. A feature the backend does not understand is refused.
 8. A call after its deadline returns at once, and neither creates nor

@@ -50,10 +50,10 @@
 //! 6. What is encrypted decrypts to the same, whole and in pieces, and
 //!    impossible parameters answer `UnsupportedParameters` or
 //!    `BadParameters`. The tag travels apart, and one that does not verify
-//!    is `CryptoFailure`. With no IV the backend chooses one, gives it, and
-//!    not the same one twice. Long data that ended is known no more. A
-//!    backend with states is asked to activate the key first, as the server
-//!    does.
+//!    is `CryptoFailure`, as are additional data that are not the ones that
+//!    were encrypted. With no IV the backend chooses one, gives it, and not
+//!    the same one twice. Long data that ended is known no more. A backend
+//!    with states is asked to activate the key first, as the server does.
 //! 7. A call with a feature the backend does not understand answers
 //!    `MustUnderstand` and creates nothing. A plugin passes it by returning
 //!    its backend wrapped in `kmipkit_plugin::checked`.
