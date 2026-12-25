@@ -587,7 +587,12 @@ fn a_token_with_less() {
     let backend = open(&settings());
     let on_a_curve = |support: &&kmipkit_plugin::Support| support.algorithm == Some(A::Ec.into());
     let capabilities = backend.capabilities();
-    assert_eq!(capabilities.supports.iter().filter(on_a_curve).count(), 0);
+    let declared: Vec<_> = capabilities.supports.iter().filter(on_a_curve).collect();
+    // A signature is verified with OpenSSL, whatever the token has.
+    let [verifies] = &declared[..] else {
+        panic!("more than Verify is declared on a curve: {declared:?}");
+    };
+    assert_eq!(verifies.call, kmipkit_plugin::Call::Verify);
     // The token would make the pair, and could not sign with it. Nor is a
     // size made that was not declared.
     for spec in [curve(RecommendedCurve::P256, 256), rsa(2560)] {

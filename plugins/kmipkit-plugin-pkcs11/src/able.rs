@@ -232,6 +232,7 @@ impl Able {
             add(*verifies, Call::VerifyMac, symmetric, algorithm, &[]);
         }
         let private = KeyClass::Private;
+        let every_curve: Vec<u32> = CURVES.iter().map(|(_, _, bits)| *bits).collect();
         for (algorithm, made, signs) in [
             (A::Rsa, &self.rsa_made, self.rsa_pkcs1 || self.rsa_pss),
             (A::Ec, &self.curves_made, !self.curves.is_empty()),
@@ -249,8 +250,14 @@ impl Able {
             );
             add(signs && import, Call::ImportKey, private, algorithm, sizes);
             add(signs, Call::Sign, private, algorithm, sizes);
-            // The plugin does it, with OpenSSL: a public key is no secret.
-            add(signs, Call::Verify, private, algorithm, sizes);
+            // The plugin does it, with OpenSSL: a public key is no secret,
+            // and the token has nothing to add. So it is there whatever the
+            // token signs with, and with nothing.
+            let verified: &[u32] = match algorithm {
+                A::Ec => &every_curve,
+                _ => &[],
+            };
+            add(true, Call::Verify, private, algorithm, verified);
         }
         add(self.rsa_oaep, Call::Crypt, private, A::Rsa, &[]);
         if self.random {
@@ -315,6 +322,8 @@ mod tests {
         assert_eq!(
             calls(&able, true),
             [
+                (Call::Verify, Some(A::Rsa), vec![]),
+                (Call::Verify, Some(A::Ec), vec![256, 384, 521]),
                 (Call::ListKeys, None, vec![]),
                 (Call::FindKey, None, vec![])
             ]
