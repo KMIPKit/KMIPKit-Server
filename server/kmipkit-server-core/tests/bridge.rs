@@ -567,8 +567,10 @@ fn the_journal_settles_what_the_network_lost() {
 fn a_pair_that_is_undone_by_half_is_found_again() {
     let other = Other::new();
     let bridge = open(&other, &[]);
-    let mut settings = Settings::default();
-    settings.journal_look_for = Duration::ZERO;
+    let settings = Settings {
+        journal_look_for: Duration::ZERO,
+        ..Settings::default()
+    };
     let near = Lab::real(Arc::new(BridgePlugin), bridge, settings);
     let denied: fn(&mut ttlv::Ttlv) = |message| {
         with_tag(message, Tag::ResultReason, |value| {

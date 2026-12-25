@@ -2023,7 +2023,13 @@ fn a_plugin_in_another_process_passes_the_checker() {
         .arg("--json")
         .arg(&json)
         .args(["--endurance", "2"]);
-    assert_eq!(again.output().unwrap().status.code(), Some(0));
+    let output = again.output().unwrap();
+    let (report, said) = (output.stdout, output.stderr);
+    let (report, said) = (
+        String::from_utf8_lossy(&report),
+        String::from_utf8_lossy(&said),
+    );
+    assert_eq!(output.status.code(), Some(0), "{report}{said}");
     let json = std::fs::read_to_string(json).unwrap();
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(json["plugin"]["name"], "fake");

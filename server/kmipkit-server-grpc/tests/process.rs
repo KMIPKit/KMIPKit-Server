@@ -18,7 +18,7 @@ use kmipkit_plugin::{
     ObjectId, Plugin, PluginInfo, RequestId, Sign, StateChange, Step, StreamRef, ToSign, Verify,
     VerifyMac,
 };
-use kmipkit_plugin_check::{Outcome, check};
+use kmipkit_plugin_check::{Options, Outcome, check, check_with};
 use kmipkit_plugin_fake::{FakePlugin, Fault as Fake};
 use kmipkit_plugin_grpc::{MOST_ENTRIES, largest_message, proto};
 use kmipkit_server_grpc::testing::{Fault, Served, serve};
@@ -113,6 +113,22 @@ fn the_fake_passes_the_checker_through_the_socket() {
     let report = check(&place.find().unwrap(), &Config::new("{}"));
     // The rest is the endurance part, which nobody asked for.
     for check in &report.checks[..14] {
+        assert_eq!(check.outcome, Outcome::Passed, "{report}");
+    }
+}
+
+/// A creation with no answer by its deadline ends the connection, and only
+/// `health` makes another. The checker asks it, as the server does: a machine
+/// that is slow fails no plugin.
+#[test]
+fn a_creation_that_is_late_does_not_fail_the_checker_through_the_socket() {
+    let place = Place::new();
+    let slow = FakePlugin::new().with_fault(Fake::SlowWhenShort);
+    let _served = place.serve(&Arc::new(slow));
+    let mut options = Options::default();
+    options.endurance = Some(SECOND);
+    let report = check_with(&place.find().unwrap(), &Config::new("{}"), &options);
+    for check in &report.checks[14..17] {
         assert_eq!(check.outcome, Outcome::Passed, "{report}");
     }
 }

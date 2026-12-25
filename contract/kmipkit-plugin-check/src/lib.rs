@@ -100,7 +100,8 @@
 //! 16. A call with a deadline of 1 to 250 ms answers by it, and not five
 //!     seconds later: what was asked, `Unavailable` or `OutcomeUnknown`. A
 //!     creation that answers `Unavailable` left no key. A deadline in a
-//!     year is a deadline.
+//!     year is a deadline. After a call with no answer it asks `health`, as
+//!     the server does, and the backend is there again within 30 seconds.
 //! 17. Long data of a key is not gone on with by another key, and is not
 //!     lost for it. Two of one key, a piece of each in turn, are both
 //!     right. Many that nobody ends do not take the place of other calls

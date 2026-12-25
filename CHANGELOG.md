@@ -571,3 +571,8 @@ released yet.
   - `checked` refuses a key with another label from `find_key`, and a page of
     `list_keys` with more keys than were asked for. Only a plugin in a process
     of its own was held to it. The server destroys what `find_key` gives.
+- **`check-plugin --endurance` does not fail a good plugin on a slow machine.** A
+  creation that had no answer by its short deadline ended the connection with the
+  plugin, which is right, and check 16 then asked for the key without asking
+  `health`, which is what connects again. It asks it now, as the server does, and
+  so does check 18.

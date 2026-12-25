@@ -146,6 +146,22 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Asks the health until the backend is not down, as the server does. A
+    /// call that had no answer may end the connection with a plugin in
+    /// another process, and it is `health` that makes the next.
+    fn wait_for_it(&self) -> Checked {
+        let started = Instant::now();
+        while let Health::Down(why) = self.backend.health(Instant::now() + LATE) {
+            ensure!(
+                started.elapsed() < RETURN,
+                "health still says {:?} later that the backend is down: {why}",
+                started.elapsed()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
     /// A context whose deadline is so far from now.
     fn within(&self, time: Duration) -> Context<'static> {
         let mut ctx = self.ctx();
@@ -344,6 +360,9 @@ fn short_deadlines(run: &mut Run<'_>, until: Instant) -> Checked {
         if Instant::now() >= until {
             break;
         }
+    }
+    if cut > 0 {
+        run.wait_for_it()?;
     }
     // What was cut may still be under way: a request that left is done a
     // little later, or never.
@@ -586,7 +605,11 @@ fn goes_and_comes_back(run: &mut Run<'_>, until: Instant) -> Checked {
                     }
                 ));
             }
-            Err(_) => thread::sleep(Duration::from_millis(50)),
+            // The server asks it too, and a plugin may come back by it.
+            Err(_) => {
+                let _ = run.backend.health(Instant::now() + LATE);
+                thread::sleep(Duration::from_millis(50));
+            }
         }
     }
     let took = back.elapsed();
