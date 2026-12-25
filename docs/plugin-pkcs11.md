@@ -18,11 +18,11 @@ an HSM, and it claims none.
 | Signatures | RSA of 2048 and 3072 bits, and the three curves, verified by OpenSSL | RSA of 4096 bits and more. PSS with a mask of another hash: SoftHSM refuses it |
 | MACs | The four HMAC, against OpenSSL | |
 | RSA-OAEP | With SHA-1, of data OpenSSL encrypted | With SHA-2: SoftHSM refuses it |
-| The IV of a token that chooses its own | | One that does |
-| The token is taken out and put in again | | Pulled out |
-| An answer that is lost, a device that fails | | The errors of a real device |
-| A wrong PIN, a PIN that is locked or in its last try | Wrong: SoftHSM, which never locks | A PIN that is locked or in its last try, and a token that locks |
-| A library of one thread | | One that really is |
+| The IV of a token that chooses its own | With a library that does so on purpose | One that really does |
+| The token is taken out and put in again | With a library that says so on purpose, in front of SoftHSM | A real one, pulled out |
+| An answer that is lost, a device that fails | The same | The errors of a real device |
+| A wrong PIN, a PIN that is locked or in its last try | Wrong: SoftHSM, which never locks. The other two: the flags, set on purpose | A token that locks |
+| A library of one thread | With a library that says so on purpose | One that really is |
 | A login that another part of the process ends | SoftHSM | |
 | A token that is full | | `CKR_DEVICE_MEMORY` is `NoSpace`, as written |
 | A library that hangs or crashes | | See [below](#what-happens-when) |
@@ -324,3 +324,5 @@ runs those that need no token. The others are ignored, and need a PKCS#11
 library: `tests/token.rs` says how to give them one. They make tokens and
 keys: not with a token that has keys. The job `PKCS#11 plugin / SoftHSM` of
 the continuous integration runs them all.
+`tests/failures.rs` needs besides a library that fails on purpose, in front of
+SoftHSM: `tests/shim/shim.c`.

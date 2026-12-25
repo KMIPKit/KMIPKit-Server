@@ -1,0 +1,404 @@
+//! What the plugin does when the token fails, with a library that fails on
+//! purpose (`tests/shim/shim.c`) in front of SoftHSM.
+//!
+//! Every test here needs both, and is ignored without them. The settings
+//! are those of `tests/token.rs`, with the shim as their `library`, and the
+//! shim takes `KMIPKIT_SHIM_REAL`, the library behind, and
+//! `KMIPKIT_SHIM_CONTROL`, a file the tests write.
+
+mod common;
+
+use std::env;
+use std::fs;
+
+use common::*;
+use kmipkit_plugin::kmipkit::protocol::attributes::CryptographicParameters;
+use kmipkit_plugin::kmipkit::spec::{
+    BlockCipherMode as B, CryptographicAlgorithm as A, CryptographicUsageMask as Mask,
+    RecommendedCurve,
+};
+use kmipkit_plugin::{Backend, Crypt, Direction, ErrorKind, Health, Mac, Plugin, Step};
+use kmipkit_plugin_check::check;
+use kmipkit_plugin_pkcs11::Pkcs11Plugin;
+
+const DEVICE_ERROR: &str = "0x30";
+
+/// What the shim is told, until this is dropped.
+struct Orders(String);
+
+impl Orders {
+    /// Nothing yet, and nothing counted.
+    fn new() -> Orders {
+        let path = env::var("KMIPKIT_SHIM_CONTROL").expect("KMIPKIT_SHIM_CONTROL names a file");
+        let orders = Orders(path);
+        orders.are("");
+        let _ = fs::remove_file(orders.log());
+        orders
+    }
+
+    fn are(&self, lines: &str) {
+        // Whole at once: a library with threads may be reading it.
+        let new = format!("{}.new", self.0);
+        fs::write(&new, lines).unwrap();
+        fs::rename(&new, &self.0).unwrap();
+    }
+
+    fn log(&self) -> String {
+        format!("{}.log", self.0)
+    }
+
+    /// How many lines of the log say this.
+    fn count(&self, what: &str) -> usize {
+        let log = fs::read_to_string(self.log()).unwrap_or_default();
+        log.lines().filter(|line| line.contains(what)).count()
+    }
+}
+
+impl Drop for Orders {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "");
+    }
+}
+
+fn gcm() -> CryptographicParameters {
+    CryptographicParameters::new().block_cipher_mode(B::Gcm)
+}
+
+fn down(backend: &dyn Backend) -> bool {
+    let health = backend.health(deadline());
+    println!("pkcs11: {health:?}");
+    matches!(health, Health::Down(_))
+}
+
+/// The token is taken out, and put in again. Nothing is started again by
+/// anybody.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_token_that_is_taken_out_and_put_in_again() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let name = id("out");
+    let created = backend.create_key(&ctx(), &aes(&name)).unwrap();
+    let logins = orders.count("C_Login");
+    for _ in 0..2 {
+        orders.are("removed");
+        for _ in 0..3 {
+            // Never "the key is not there", and never "destroyed".
+            let described = backend.describe_key(&ctx(), &name, &created.key);
+            println!("pkcs11: with the token out: {}", said(&described));
+            assert_eq!(kind(described), Some(ErrorKind::Unavailable));
+            let crypted = encrypt(&*backend, &name, &created.key, &gcm(), b"data");
+            assert_eq!(kind(crypted), Some(ErrorKind::Unavailable));
+            let found = backend.find_key(&ctx(), &name);
+            assert_eq!(kind(found), Some(ErrorKind::Unavailable));
+            let another = backend.create_key(&ctx(), &aes(&id("no")));
+            assert_eq!(kind(another), Some(ErrorKind::Unavailable));
+            let destroyed = backend.destroy_key(&ctx(), &name, &created.key);
+            assert_eq!(kind(destroyed), Some(ErrorKind::Unavailable));
+            assert!(down(&*backend));
+        }
+        orders.are("");
+        assert_eq!(backend.health(deadline()), Health::Ok);
+        let facts = backend.describe_key(&ctx(), &name, &created.key).unwrap();
+        assert_eq!(facts, created.facts);
+    }
+    assert_eq!(orders.count("C_Login"), logins + 2, "one login each time");
+    backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+}
+
+/// The token goes between the pieces of long data: the data is lost, and
+/// says so, and the next one is well.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn long_data_ends_with_the_session_it_was_in() {
+    let orders = Orders::new();
+    let mut settings = settings();
+    settings["max_streams"] = 2.into();
+    settings["sessions"] = 1.into();
+    let backend = open(&settings);
+    let name = id("pieces");
+    let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
+    let parameters = gcm();
+    let piece = |step| {
+        let mut request = Crypt::new(Direction::Encrypt, &parameters, &[1; 16]);
+        request.step = step;
+        backend.crypt(&ctx(), &name, &key, &request)
+    };
+    let begun = piece(Step::Begin).unwrap().stream.unwrap();
+    orders.are("removed");
+    let lost = piece(Step::Continue(begun.clone()));
+    assert_eq!(kind(lost), Some(ErrorKind::Unavailable));
+    orders.are("");
+    let lost = piece(Step::Finish(begun));
+    assert_eq!(kind(lost), Some(ErrorKind::BadParameters), "it ended");
+
+    // The most the settings let, and the sessions come back at the end.
+    for _ in 0..3 {
+        let one = piece(Step::Begin).unwrap().stream.unwrap();
+        let two = piece(Step::Begin).unwrap().stream.unwrap();
+        assert_eq!(kind(piece(Step::Begin)), Some(ErrorKind::NoSpace));
+        // Other calls go on meanwhile.
+        backend.describe_key(&ctx(), &name, &key).unwrap();
+        for stream in [one, two] {
+            piece(Step::Finish(stream)).unwrap();
+        }
+    }
+    backend.destroy_key(&ctx(), &name, &key).unwrap();
+}
+
+/// A wrong PIN is given to the token once, however many times the plugin is
+/// asked to open; and one that could be the last is not given at all.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_wrong_pin_is_tried_once() {
+    let orders = Orders::new();
+    let mut settings = settings();
+    settings["token"] = new_token(&settings, "the-right-pin").into();
+    settings["pin_file"] = pin_file("shim", "a-wrong-pin").into();
+    let _ = fs::remove_file(orders.log());
+    let plugin = Pkcs11Plugin::default();
+    for attempt in 0..12 {
+        let refused = plugin.open(&config(&settings)).err().unwrap();
+        if attempt < 2 {
+            println!("pkcs11: attempt {attempt}: {refused}");
+        }
+        assert_eq!(refused.kind, ErrorKind::BadSettings);
+    }
+    assert_eq!(orders.count("C_Login"), 1);
+
+    // CKF_USER_PIN_FINAL_TRY, CKF_USER_PIN_LOCKED, and a token whose PIN is
+    // typed on it.
+    settings["pin_file"] = pin_file("shim", "the-right-pin").into();
+    for flags in ["0x20000", "0x40000", "0x100"] {
+        orders.are(&format!("flags {flags}"));
+        let refused = plugin.open(&config(&settings)).err().unwrap();
+        println!("pkcs11: with the flags {flags}: {refused}");
+        assert_eq!(refused.kind, ErrorKind::BadSettings);
+    }
+    assert_eq!(orders.count("C_Login"), 1);
+    orders.are("");
+
+    // The PIN is changed while the plugin runs, and the login is lost: once
+    // too, and the backend says that it is down.
+    let backend = plugin.open(&config(&settings)).unwrap();
+    assert_eq!(orders.count("C_Login"), 2);
+    pin_file("shim", "changed-by-somebody");
+    orders.are("removed");
+    assert!(down(&*backend));
+    orders.are("");
+    for _ in 0..5 {
+        let refused = backend.find_key(&ctx(), &id("nothing"));
+        assert_eq!(kind(refused), Some(ErrorKind::Unavailable));
+        assert!(down(&*backend));
+    }
+    assert_eq!(orders.count("C_Login"), 3);
+    drop(backend);
+    let refused = plugin.open(&config(&settings)).err().unwrap();
+    assert_eq!(refused.kind, ErrorKind::BadSettings);
+    assert_eq!(orders.count("C_Login"), 3);
+}
+
+/// The token does what it is asked, and its answer is lost: nobody knows,
+/// and the server finds what is there by the identifier.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_change_whose_answer_is_lost_is_an_outcome_nobody_knows() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let p256 = || curve(RecommendedCurve::P256, 256);
+    for (function, is_pair) in [("C_GenerateKey", false), ("C_GenerateKeyPair", true)] {
+        let name = id("lost");
+        let make = || match is_pair {
+            true => backend.create_key_pair(&ctx(), &pair(&name, p256())),
+            false => backend.create_key(&ctx(), &aes(&name)),
+        };
+        for (when, left) in [("before", 0), ("after", 1)] {
+            orders.are(&format!("{when} {function} {DEVICE_ERROR}"));
+            assert_eq!(kind(make()), Some(ErrorKind::OutcomeUnknown), "{when}");
+            orders.are("");
+            let found = backend.find_key(&ctx(), &name).unwrap();
+            assert_eq!(found.len(), left, "{function}, {when}");
+            for key in found {
+                backend.destroy_key(&ctx(), &name, &key.key).unwrap();
+            }
+        }
+        // And one that did not begin is one the server can repeat.
+        orders.are(&format!("before {function} 0xb3"));
+        assert_eq!(kind(make()), Some(ErrorKind::Unavailable));
+        orders.are("");
+        let created = make().unwrap();
+
+        orders.are(&format!("after C_DestroyObject {DEVICE_ERROR}"));
+        let destroyed = backend.destroy_key(&ctx(), &name, &created.key);
+        assert_eq!(kind(destroyed), Some(ErrorKind::OutcomeUnknown));
+        orders.are("");
+        // The repeat finishes, with the public object of a pair too.
+        backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+        drop_and_look(&*backend, &name);
+    }
+
+    let name = id("lost-uses");
+    let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
+    orders.are(&format!("after C_SetAttributeValue {DEVICE_ERROR}"));
+    let changed = set_uses(&*backend, &name, &key, Mask::ENCRYPT);
+    assert_eq!(kind(changed), Some(ErrorKind::OutcomeUnknown));
+    orders.are("");
+    set_uses(&*backend, &name, &key, Mask::ENCRYPT).unwrap();
+    backend.destroy_key(&ctx(), &name, &key).unwrap();
+}
+
+/// Nothing with this label is left in the token, of any class.
+fn drop_and_look(backend: &dyn Backend, name: &kmipkit_plugin::ObjectId) {
+    assert!(backend.find_key(&ctx(), name).unwrap().is_empty());
+    let settings = settings();
+    // The library is initialized by the backend that is open.
+    let library = cryptoki::context::Pkcs11::new(settings["library"].as_str().unwrap()).unwrap();
+    let label = settings["token"].as_str().unwrap();
+    let is = |slot: &cryptoki::slot::Slot| library.get_token_info(*slot).unwrap().label() == label;
+    let slot = library.get_slots_with_token().unwrap().into_iter().find(is);
+    let session = library.open_rw_session(slot.unwrap()).unwrap();
+    assert!(labelled(&session, name).is_empty());
+}
+
+/// A creation that fails half way is undone; and one that cannot be undone
+/// says so.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_key_that_could_leave_is_not_kept() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let name = id("could-leave");
+    let p256 = curve(RecommendedCurve::P256, 256);
+    // The token says that what it made may leave it.
+    orders.are("extractable");
+    let refused = backend.create_key(&ctx(), &aes(&name));
+    println!("pkcs11: a key that could leave: {}", said(&refused));
+    assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
+    let refused = backend.create_key_pair(&ctx(), &pair(&name, p256.clone()));
+    assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
+    let refused = import(&*backend, &name, symmetric(A::Aes, 128), both(), &[1; 16]);
+    assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
+    orders.are("");
+    drop_and_look(&*backend, &name);
+
+    // It cannot be looked at, and it is undone: nothing changed.
+    orders.are(&format!("before C_GetAttributeValue {DEVICE_ERROR}"));
+    let refused = backend.create_key(&ctx(), &aes(&name));
+    assert_eq!(kind(refused), Some(ErrorKind::Unavailable));
+    orders.are("");
+    drop_and_look(&*backend, &name);
+
+    // Nor undone.
+    orders.are(&format!(
+        "before C_GetAttributeValue {DEVICE_ERROR}\nbefore C_DestroyObject {DEVICE_ERROR}"
+    ));
+    let lost = backend.create_key(&ctx(), &aes(&name));
+    println!("pkcs11: neither looked at nor undone: {}", said(&lost));
+    assert_eq!(kind(lost), Some(ErrorKind::OutcomeUnknown));
+    orders.are("");
+    let [left] = &backend.find_key(&ctx(), &name).unwrap()[..] else {
+        panic!("what was not undone is not found once");
+    };
+    backend.destroy_key(&ctx(), &name, &left.key).unwrap();
+    drop_and_look(&*backend, &name);
+}
+
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_token_that_chooses_its_iv() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let name = id("own-iv");
+    let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
+    orders.are("own-iv");
+    let made = encrypt(&*backend, &name, &key, &gcm(), b"data").unwrap();
+    assert_eq!(made.iv, Some(vec![0x5A; 12]), "the one it was made with");
+    let parameters = gcm();
+    let mut request = Crypt::new(Direction::Encrypt, &parameters, b"data");
+    request.iv = Some(&[1; 12]);
+    let refused = backend.crypt(&ctx(), &name, &key, &request);
+    assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
+    orders.are("");
+    let mut back = Crypt::new(Direction::Decrypt, &parameters, &made.data);
+    (back.iv, back.tag) = (made.iv.as_deref(), made.tag.as_deref());
+    let plain = backend.crypt(&ctx(), &name, &key, &back).unwrap();
+    assert_eq!(&plain.data[..], b"data");
+    backend.destroy_key(&ctx(), &name, &key).unwrap();
+}
+
+/// A mechanism the token does not have is not declared, and a token with few
+/// sessions is said when the plugin opens and not when a call finds none.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_token_with_less() {
+    let orders = Orders::new();
+    // CKM_AES_GCM, and CKM_ECDSA.
+    orders.are("no-mechanism 0x1087");
+    let backend = open(&settings());
+    let name = id("less");
+    let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
+    let refused = encrypt(&*backend, &name, &key, &gcm(), b"data");
+    assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
+    backend.destroy_key(&ctx(), &name, &key).unwrap();
+    drop(backend);
+    orders.are("no-mechanism 0x1041");
+    let backend = open(&settings());
+    let on_a_curve = |support: &&kmipkit_plugin::Support| support.algorithm == Some(A::Ec.into());
+    let capabilities = backend.capabilities();
+    assert_eq!(capabilities.supports.iter().filter(on_a_curve).count(), 0);
+    drop(backend);
+
+    orders.are("sessions 10");
+    let refused = Pkcs11Plugin::default().open(&config(&settings())).err();
+    let refused = refused.unwrap();
+    println!("pkcs11: a token with 10 sessions: {refused}");
+    assert_eq!(refused.kind, ErrorKind::BadSettings);
+    let mut few = settings();
+    (few["sessions"], few["max_streams"]) = (4.into(), 5.into());
+    drop(open(&few));
+}
+
+/// A library that is not thread safe takes one call at a time, and the whole
+/// contract works.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_library_that_is_not_thread_safe() {
+    let orders = Orders::new();
+    orders.are("cant-lock");
+    let backend = open(&settings());
+    assert_eq!(backend.capabilities().max_concurrent, 1);
+    let name = id("one-thread");
+    let key = backend
+        .create_key(
+            &ctx(),
+            &kmipkit_plugin::CreateKey::new(
+                name.clone(),
+                symmetric(A::HmacSha256, 256),
+                Mask::MAC_GENERATE,
+                false,
+            ),
+        )
+        .unwrap()
+        .key;
+    let hmac = CryptographicParameters::new().cryptographic_algorithm(A::HmacSha256);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..20 {
+                    let mut request = Mac::new(&hmac, b"data");
+                    request.step = Step::Begin;
+                    let begun = backend.mac(&ctx(), &name, &key, &request).unwrap();
+                    request.step = Step::Finish(begun.stream.unwrap());
+                    backend.mac(&ctx(), &name, &key, &request).unwrap();
+                    assert_eq!(backend.health(deadline()), Health::Ok);
+                }
+            });
+        }
+    });
+    backend.destroy_key(&ctx(), &name, &key).unwrap();
+    drop(backend);
+    let report = check(&Pkcs11Plugin::default(), &config(&settings()));
+    println!("{report}");
+    assert!(report.passed(), "{report}");
+    assert_eq!(orders.count("overlap"), 0);
+}
