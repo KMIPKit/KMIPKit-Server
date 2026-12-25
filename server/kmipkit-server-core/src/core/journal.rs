@@ -25,6 +25,7 @@
 //! still open afterwards is the task's ([`Core::settle`]), which knows
 //! nothing but the row and reads everything else again.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use kmipkit::protocol::attributes::Attribute as Given;
@@ -613,6 +614,12 @@ impl Core {
     /// journal cannot be read, if there are more than it takes at once, if
     /// one of them is still due, or if the backend falls meanwhile.
     pub fn settle(&self) -> bool {
+        self.settle_until(&AtomicBool::new(false))
+    }
+
+    /// The same, but once `stop` is set it begins no other row: a call to
+    /// the backend may take as long as a server that stops has.
+    pub(super) fn settle_until(&self, stop: &AtomicBool) -> bool {
         let read = || {
             let due = self.transact(|tx| tx.journal_due_all_tenants(PAGE));
             due.inspect_err(|error| log::warn!("the journal cannot be read: {error}"))
@@ -621,7 +628,7 @@ impl Core {
             return false;
         };
         for entry in &due {
-            if self.gate.is_down() {
+            if self.gate.is_down() || stop.load(Ordering::SeqCst) {
                 return false;
             }
             let Some(_working) = self.work_on(&entry.object) else {

@@ -109,7 +109,7 @@ An object is kept in two parts
 | A *Key Format Type* this server does not give that object in | *Key Format Type Not Supported*, before the backend is asked for the key |
 | A *Key Wrapping Specification* | *Feature Not Supported* |
 | A *Key Wrap Type* other than *Not Wrapped* | *Key Wrap Type Not Supported* |
-| A *Key Compression Type* | *Key Compression Type Not Supported*, unless the object is a public key whose *Key Block* says that same one: it is given as it came |
+| A *Key Compression Type* | *Key Compression Type Not Supported*, unless the object is a public key whose *Key Block* says that same one: it is given as it came. In another format its point is written whole, which is *EC Public Key Type Uncompressed* |
 
 - *Sensitive* and *Extractable* are obeyed for every object, a public key
   and a certificate too: the test cases BL-M-12 expect it.
@@ -227,7 +227,8 @@ attribute".
 | Compromise Date | 4.10 | Server | One | When a *Revoke* compromised it |
 | Compromise Occurrence Date | 4.11 | Server | One | The one of the *Revoke*, or else the *Initial Date* |
 | Contact Information | 4.12 | Client | One | |
-| Cryptographic Algorithm | 4.13 | Client | One | Needed by *Create*. Kept as the backend says it made the key. In a *Register*, the one of the *Key Block*, which is the one of the key where the server reads it (RSA, DSA) |
+| Cryptographic Algorithm | 4.13 | Client | One | Needed by *Create*. Kept as the backend says it made the key. In a *Register*, the one of the *Key Block*, which is the one of the key where the server reads it (RSA, DSA, and EC on P-256, P-384 and P-521) |
+| Cryptographic Domain Parameters | 4.14 | Client | One | The curve of a pair, in *Create Key Pair* and in the *Register* of a public or private key that is not RSA. Any other object is refused with it |
 | Cryptographic Length | 4.15 | Client | One | The same |
 | Cryptographic Parameters | 4.16 | Client | Many | The first is what *Encrypt* and *Decrypt* use when the request has none ([`crypt.md`](crypt.md)) |
 | Cryptographic Usage Mask | 4.17 | Client | One | Needed by *Create*, and given to the backend. *Encrypt* and *Decrypt* obey it |
@@ -284,8 +285,9 @@ it once the object exists.
 | Add, change and delete, at any time | Alternative Name, Comment, Contact Information, Cryptographic Parameters, Description, Key Value Location, Link, Name, Object Group, Protection Level, Protection Period, Quantum Safe, a vendor attribute; and Usage Limits, until some are used |
 | Add if the object has none, and change while the state allows | Activation Date (while Pre-Active), Deactivation Date (while Pre-Active or Active), Process Start Date and Protect Stop Date (until the date arrives) |
 | Add if the object has none, and change one way | Extractable (to false), Sensitive (to true) |
-| Add if the object has none, and nothing after | Cryptographic Usage Mask, Fresh, NIST Key Type, Original Creation Date, Random Number Generator |
-| Nothing | Cryptographic Algorithm and Cryptographic Length, which are of the request that makes the object, and every attribute the server sets |
+| Add one more, and nothing after | NIST Key Type |
+| Add if the object has none, and nothing after | Cryptographic Usage Mask, Fresh, Original Creation Date, Random Number Generator |
+| Nothing | Cryptographic Algorithm, Cryptographic Domain Parameters and Cryptographic Length, which are of the request that makes the object, and every attribute the server sets |
 
 - **Each operation names a fault as its own section does.** What a
   client may not touch is *Read Only Attribute* to an *Add*, a *Set* or

@@ -442,6 +442,19 @@ released yet.
   `check-plugin --endurance <seconds>`, and are "not tried" without it. The
   fake backend goes away with `FakePlugin::set_away`, and has 17 faults more,
   in `Fault::ENDURANCE`.
+- **The kit for authors is tried from outside.**
+  `scripts/test-plugin-outside.sh` follows
+  [`docs/plugin-author.md`](docs/plugin-author.md) in an empty folder that is
+  not of the repository, with the blocks of the page itself, and the
+  continuous integration runs it. Nothing the plugin is built on is under the
+  AGPL: it looks at every crate. The page says what there is in the kit, and
+  how to give the checker a switch that takes a backend away.
+- **The example plugin no longer says that its keys are gone when its folder
+  is.** With the folder away it answered `KeyNotFound`, which the server
+  takes for a key that was destroyed. It answers `Unavailable`.
+- **The endurance part is played in the continuous integration** against
+  SoftHSM, with a token that is taken out, and against Cosmian KMS, with
+  connections that are cut.
 - **A call about another key no longer ends long data**, in the software
   plugin, the PKCS#11 one and the KMIP bridge. It was refused, and the long
   data was lost with it.
@@ -451,6 +464,55 @@ released yet.
   refusal the bridge looks at the key. A client that encrypts with a key
   the other server destroyed is answered *Key Value Not Present*, and no
   longer *Wrong Key Lifecycle State*. The new check 5 found it.
+- **What an outside review found in the encryption, the signatures and the
+  MACs.**
+  - The page of the software plugin said that the server seals the old keys
+    again after a new master key. It does not yet: **keep the old master key**
+    in `master_keys` while one key sealed with it is alive.
+  - A key whose *Usage Limits* are spent protects nothing, not even data of
+    no bytes. A piece of long data that asks for more than is left is refused
+    and the data goes on; it ended there.
+  - A client has no more long data than `streams.max_per_client`, also when
+    it sends their requests at the same time.
+  - A *Decrypt* in several requests is refused at the first one if its tag
+    has a wrong length, with *Bad Cryptographic Parameters*. It was refused at
+    the last, with *Invalid Correlation Value*.
+  - A new master key file is on the disk, with its folder, when
+    `create_master_key_file` answers. If it cannot be, no file is left.
+  - A key of HMAC-SHA1, HMAC-MD5 or Poly1305 no longer makes or verifies
+    another MAC that the parameters name.
+  - A *Signature Verify* with a negative *Salt Length* is *Bad Cryptographic
+    Parameters* whatever the plugin.
+  - A *Get* of a public key on a curve in another format is answered as what
+    it is, not compressed: asked for a compressed point, it is *Key
+    Compression Type Not Supported*.
+  - With no IV and an *IV Length* the software plugin does not make, the
+    error says that the IV is the plugin's.
+- **What an outside review found in the program.**
+  - **Two clients enrolled with the same subject of the same authority, from
+    two files or by two paths to one, are refused.** The first was taken for
+    the second, with its permissions and its keys.
+  - `validate` refuses what `run` could not start with: an address that is not
+    one, a certificate or an authority that cannot be read, a private key that
+    is not of the certificate, a bad name of the schema, an empty setting. And
+    a client whose name is empty, has more than 1024 bytes or has a U+0000:
+    each of its requests was *General Failure*.
+  - `kmipkit-server run server.yaml`, with the file named from its own folder
+    and a master key named from there too, starts. It was refused.
+  - A server that is told to stop no longer settles the whole journal first:
+    it ends the row it is at, and the next start takes the rest. With many
+    rows, or a request that hung, the system killed it.
+    `deploy/compose.yaml` gives it 45 seconds.
+  - Every command of the server turns its core dumps off before it reads
+    anything. `create-master-key` and `validate` did not, and the others did
+    after they had read their secrets.
+  - `kmipkit-server health` fails if another program is at that address and
+    says something first.
+  - The folder of a plugin that a lab starts has a random name, and not the
+    number of the process, which another user could take before.
+  - The guide of systemd closes `/etc/kmipkit-server` to other users, and puts
+    the user of the server in the group of the plugin, which `check-plugin`
+    needs by hand.
 - With two servers on one catalogue, a *Destroy* the backend refused to one of
   them, while the task of the other destroyed the key, left an object with no
   key that no operation could use or destroy.

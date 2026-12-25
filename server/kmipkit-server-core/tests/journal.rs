@@ -11,6 +11,8 @@
 
 mod lab;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use lab::*;
 
 // --- When nothing fails --------------------------------------------------------
@@ -1235,6 +1237,42 @@ fn a_backend_that_was_down_waits_for_a_row_whose_object_is_taken_but_not_for_eve
     assert!(!lab.core.settle());
     assert!(!lab.core.settle());
     assert!(lab.core.settle());
+    drop(taken);
+    lab.settled();
+}
+
+/// A server that is told to stop begins no other row and waits for no
+/// request: the next run takes what is left.
+#[test]
+fn the_task_ends_soon_after_the_server_is_told_to_stop() {
+    let lab = Lab::new();
+    let runs_for = |time: Duration| {
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| lab.core.run(&stop));
+            std::thread::sleep(time);
+            stop.store(true, Ordering::SeqCst);
+        });
+        start.elapsed()
+    };
+    let ids = [(); 3].map(|()| lab.create().unwrap());
+    for id in &ids {
+        lab.cuts.next("destroy_key", Cut::AnswerLost);
+        lab.destroy(id).unwrap_err();
+    }
+    lab.later(120);
+    let slow = Cut::Slow(Duration::from_millis(800));
+    lab.cuts.next("destroy_key", slow);
+    runs_for(Duration::from_millis(300));
+    let open = |lab: &Lab| lab.phases().iter().filter(|phase| *phase == "open").count();
+    assert_eq!(open(&lab), 2);
+
+    // The backend fell, and a request never ends.
+    lab.cuts.next("health", Cut::RequestLost);
+    lab.core.gate().ask_health(Duration::from_secs(5));
+    let taken = lab.core.take(&ObjectId(ids[0].clone()));
+    assert!(runs_for(Duration::from_millis(300)) < Duration::from_secs(5));
     drop(taken);
     lab.settled();
 }

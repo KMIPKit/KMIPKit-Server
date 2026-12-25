@@ -220,8 +220,12 @@ pub(crate) fn plan(spec: &KeySpec, req: &Crypt<'_>) -> Result<Plan, BackendError
         .iv_length
         .is_some_and(|bits| usize::try_from(bits) != Ok(iv_bits))
     {
+        let whose = match chosen {
+            Some(_) => format!("the plugin makes an IV of {iv_bits} bits"),
+            None => format!("the IV has {iv_bits} bits"),
+        };
         return Err(bad(format!(
-            "the IV has {iv_bits} bits, and the parameters say another length"
+            "{whose}, and the parameters say another length"
         )));
     }
     // OpenSSL takes the counter and the nonce of ChaCha20 as one IV of 16

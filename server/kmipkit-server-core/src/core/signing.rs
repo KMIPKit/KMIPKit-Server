@@ -36,7 +36,7 @@ use kmipkit_plugin::{
 };
 
 use super::crypt::{
-    Correlation, GoesOn, Part, Piece, Stream, Use, given, key_of, name_of, no_such_stream,
+    Correlation, GoesOn, Part, Piece, Place, Stream, Use, given, key_of, name_of, no_such_stream,
 };
 use super::operations::{first, invalid, named, refusal, too_large};
 use super::{Core, backend_refusal, catalogue_refusal, journal, material};
@@ -239,6 +239,11 @@ fn settled(
     settled.mask_generator = Some(MaskGenerator::Mgf1.into());
     settled.mask_generator_hashing_algorithm = mask.or((signs || !sha1).then_some(hash));
     settled.salt_length = said.salt_length.or(signs.then_some(length));
+    // To verify too: a library may have meanings of its own for a length
+    // below nothing, as OpenSSL does.
+    if settled.salt_length.is_some_and(|salt| salt < 0) {
+        return Err(bad("the Salt Length is not negative"));
+    }
     // What does not fit is said before any data is taken: the backend would
     // see it with the last piece (RFC 8017, section 9.1.1, step 3; the
     // encoded message has the bits of the modulus less one).
@@ -280,6 +285,14 @@ const MACS: [(CryptographicAlgorithm, HashingAlgorithm); 8] = [
     ),
 ];
 
+/// The other MACs KMIP names, which this server does not make: a key of one
+/// is not a key of a cipher.
+const OTHER_MACS: [CryptographicAlgorithm; 3] = [
+    CryptographicAlgorithm::HmacSha1,
+    CryptographicAlgorithm::HmacMd5,
+    CryptographicAlgorithm::Poly1305,
+];
+
 /// The smallest key that makes a MAC, in bits (NIST SP 800-131A Rev. 2,
 /// section 10).
 const MAC_MAKES: i32 = 112;
@@ -304,7 +317,8 @@ fn settled_mac(
         let known = MACS.iter().find(|(known, _)| named == *known);
         known.map(|(_, hash)| *hash)
     };
-    let of_the_key = first!(kept, CryptographicAlgorithm).filter(|named| mac(*named).is_some());
+    let of_the_key = first!(kept, CryptographicAlgorithm)
+        .filter(|named| mac(*named).is_some() || OTHER_MACS.iter().any(|other| *named == *other));
     let named = said
         .cryptographic_algorithm
         .or(of_the_key)
@@ -449,6 +463,8 @@ struct Work {
     /// The proof, once it is known.
     proof: Option<Vec<u8>>,
     begun: GoesOn,
+    /// Its place, if it is long data that begins.
+    place: Option<Place>,
 }
 
 enum Key {
@@ -546,14 +562,14 @@ impl Core {
             Ok(settled)
         };
         let begun = self.take_stream(call, piece)?;
-        let (parameters, proof) = match &begun {
+        let (parameters, proof, place) = match &begun {
             // Those of the request, whole, or else those of the key.
             None => {
                 let parameters = asked.parameters.clone();
                 let parameters = parameters.or_else(|| first!(kept, CryptographicParameters));
                 let parameters = settle(&parameters.unwrap_or_default())?;
-                self.may_begin(call, piece)?;
-                (parameters, proof)
+                let place = self.may_begin(call, piece)?;
+                (parameters, proof, place)
             }
             Some((_, stream)) => {
                 // A client may say the parameters again, and not others.
@@ -573,7 +589,7 @@ impl Core {
                     }
                     (proof, before) => proof.or_else(|| before.clone()),
                 };
-                (stream.parameters.clone(), proof)
+                (stream.parameters.clone(), proof, None)
             }
         };
         let ends = matches!(piece.part, Part::Whole | Part::Last(_));
@@ -587,6 +603,7 @@ impl Core {
             parameters,
             proof,
             begun,
+            place,
         })
     }
 
@@ -604,6 +621,7 @@ impl Core {
             parameters,
             proof,
             begun,
+            place,
         } = work;
         let step = match (piece.part, &begun) {
             (Part::First, _) => Step::Begin,
@@ -666,7 +684,7 @@ impl Core {
             false => {
                 let mut stream = match begun {
                     Some((_, stream)) => stream,
-                    None => Stream::new(call, piece, parameters, None),
+                    None => Stream::new(call, piece, parameters, None, place),
                 };
                 stream.proof = proof;
                 stream.went_on(backend, piece.bytes)?;
@@ -882,6 +900,11 @@ mod tests {
             for salt in [207, i32::MAX, -1] {
                 assert_eq!(sign(&of(Some(H::Sha384), Some(salt)), key), bad);
             }
+            // To verify, a salt below nothing never reaches the backend:
+            // OpenSSL has meanings of its own for -1, -2 and -3.
+            for salt in [-1, -2, -3] {
+                assert_eq!(verify(&of(Some(H::Sha384), Some(salt)), key), bad);
+            }
         }
     }
 
@@ -972,6 +995,8 @@ mod tests {
             settled_mac(said, key, makes).map_err(|refused| refused.reason)
         };
         let (aes, hmac) = (key(A::Aes, 128), key(A::HmacSha256, 256));
+        // MACs this server does not make: a key of one makes no other.
+        let others = [A::HmacSha1, A::HmacMd5, A::Poly1305].map(|other| key(other, 256));
         let sha256 = Ok(mac(A::HmacSha256));
         let none = Parameters::default();
         let with_its_hash = Parameters {
@@ -986,6 +1011,11 @@ mod tests {
                 (&with_its_hash, &aes),
             ] {
                 assert_eq!(settled(said, key, makes), sha256, "{said:?}");
+            }
+            for key in &others {
+                let bad = Err(R::BadCryptographicParameters);
+                assert_eq!(settled(&mac(A::HmacSha256), key, makes), bad);
+                assert_eq!(settled(&none, key, makes), bad);
             }
             // One name for every refusal (KMIP 2.1, tables 261 and 264).
             let with_another = Parameters {

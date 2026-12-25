@@ -252,6 +252,29 @@ jobs:
           sudo journalctl --no-pager --unit kmipkit-server --unit kmipkit-plugin-example | tail -200
           sudo dmesg | tail -20
 
+  # The guide for authors, docs/plugin-author.md, followed from an empty
+  # folder outside the repository: what is written and run is taken from the
+  # page, and the plugin passes the checker, in a test and through its
+  # process.
+  author:
+    name: a plugin from outside, as its guide says
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Cargo takes the packages from this clone, as from any other.
+          fetch-depth: 0
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Follow the guide
+        run: scripts/test-plugin-outside.sh "$RUNNER_TEMP/author"
+
   # The Developer Certificate of Origin (CONTRIBUTING.md): every commit of
   # a pull request carries `Signed-off-by:` with the address of its author.
   sign-off:
@@ -578,7 +601,7 @@ jobs:
   # job skipped (the sign-off outside a pull request) counts as passed.
   passed:
     name: CI passed
-    needs: [checks, conformance, units, sign-off, deny, msrv, cosmian, softhsm]
+    needs: [checks, conformance, units, author, sign-off, deny, msrv, cosmian, softhsm]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

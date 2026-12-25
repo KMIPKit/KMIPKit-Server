@@ -15,7 +15,7 @@
 //! erases them however they are dropped.
 
 use std::collections::HashMap;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use kmipkit::Secret;
@@ -94,8 +94,20 @@ pub(super) struct Piece<'a> {
     pub bytes: usize,
 }
 
-/// The long data between two of their requests.
-pub(super) type Streams = HashMap<Correlation, Stream>;
+/// The long data of the clients.
+#[derive(Default)]
+pub(super) struct Streams {
+    /// Those between two of their requests.
+    half_way: HashMap<Correlation, Stream>,
+    /// The places of each client: as many as there are other owners of its
+    /// `Arc`.
+    places: HashMap<String, Place>,
+}
+
+/// The place of some long data among those its client may have. The data
+/// has it from before its first piece reaches the backend until it is
+/// dropped, however it ends, in the table or out of it.
+pub(super) type Place = Arc<()>;
 
 /// Long data between two of its requests.
 pub(super) struct Stream {
@@ -121,6 +133,7 @@ pub(super) struct Stream {
     bytes: usize,
     /// When its last request came.
     touched: Instant,
+    _place: Option<Place>,
 }
 
 impl Stream {
@@ -130,6 +143,7 @@ impl Stream {
         piece: Piece<'_>,
         parameters: CryptographicParameters,
         proof: Option<Vec<u8>>,
+        place: Option<Place>,
     ) -> Stream {
         Stream {
             client: call.client.to_owned(),
@@ -141,6 +155,7 @@ impl Stream {
             held: None,
             bytes: 0,
             touched: Instant::now(),
+            _place: place,
         }
     }
 
@@ -326,6 +341,21 @@ fn begins_well(
         Direction::Decrypt if takes_iv && !no_tag && asked.tag.is_none() => {
             missing("Authenticated Encryption Tag")
         }
+        // Said with the first piece: the backend sees the tag with the
+        // last, when all the data has been taken.
+        Direction::Decrypt
+            if takes_iv
+                && !no_tag
+                && asked.tag.as_ref().is_some_and(|tag| {
+                    let bytes = i32::try_from(tag.len()).unwrap_or(i32::MAX);
+                    parameters
+                        .tag_length
+                        .map_or(!TAGS.contains(&bytes), |said| said != bytes)
+                }) =>
+        {
+            let why = "the Authenticated Encryption Tag has not the length the parameters say";
+            Err(refusal(ResultReason::BadCryptographicParameters, why))
+        }
         Direction::Decrypt if no_tag && asked.tag.is_some() => {
             let why = "a tag is given, and nothing here verifies it";
             Err(refusal(ResultReason::BadCryptographicParameters, why))
@@ -482,6 +512,14 @@ pub(super) fn no_such_stream() -> Refusal {
     refusal(ResultReason::InvalidCorrelationValue, why)
 }
 
+/// Not *Usage Limit Exceeded*: "If the allocation is unable to be
+/// obtained the operation SHALL return with a ... result reason of
+/// Permission Denied" (KMIP 2.1, section 6.1.17).
+fn not_that_much() -> Refusal {
+    let why = "the Usage Limits of the key do not allow that much";
+    refusal(ResultReason::PermissionDenied, why)
+}
+
 fn server_limit(why: &str) -> Refusal {
     refusal(ResultReason::ServerLimitExceeded, why)
 }
@@ -546,12 +584,23 @@ impl Core {
         // client has the permission its new state asks for.
         let ready = self.look(call, piece.id).and_then(|stored| {
             let (kept, special) = usable(call, &stored.object, piece.what)?;
-            let work = ready(&stored.object, &kept)?;
-            // Only what protects is limited (section 4.59).
+            // Only what protects is limited (section 4.59). Looked at
+            // before the long data is taken out of the table: a piece that
+            // asks for more than is left is refused for its key, and its
+            // data goes on. A key with nothing left begins nothing, of no
+            // bytes either. `allocate` decides, in its transaction.
             let units = match first!(kept, UsageLimits) {
-                Some(limits) if piece.what.protects() => units(&limits, piece)?,
+                Some(limits) if piece.what.protects() => {
+                    let units = units(&limits, piece)?;
+                    let left = limits.count.unwrap_or(limits.total);
+                    if units > left || (left <= 0 && piece.part.begins()) {
+                        return Err(not_that_much());
+                    }
+                    units
+                }
                 _ => 0,
             };
+            let work = ready(&stored.object, &kept)?;
             Ok((work, special, units))
         });
         let (work, special, units) = match ready {
@@ -576,26 +625,33 @@ impl Core {
         // fit or its line was not written, may send the piece again, and
         // the backend has had it once.
         if let Some((name, stream)) = goes_on {
-            self.streams().insert(name, stream);
+            self.streams().half_way.insert(name, stream);
         }
         Ok(payload)
     }
 
-    /// Whether long data may begin with this piece.
-    pub(super) fn may_begin(&self, call: &Call<'_>, piece: Piece<'_>) -> Result<(), Refusal> {
+    /// Whether long data may begin with this piece, and its place if it
+    /// does.
+    pub(super) fn may_begin(
+        &self,
+        call: &Call<'_>,
+        piece: Piece<'_>,
+    ) -> Result<Option<Place>, Refusal> {
         if *piece.part != Part::First {
-            return Ok(());
+            return Ok(None);
         }
         if piece.bytes > self.settings.stream_max_bytes {
             return Err(too_much());
         }
-        let streams = self.streams();
-        let of_the_client = |stream: &&Stream| stream.client == call.client;
-        if streams.values().filter(of_the_client).count() >= self.settings.streams_per_client {
+        // A place is taken under the lock only. One that is given back
+        // meanwhile may be counted still, and never the contrary.
+        let mut streams = self.streams();
+        let places = streams.places.entry(call.client.to_owned()).or_default();
+        if Arc::strong_count(places) > self.settings.streams_per_client {
             let why = "the client has as much data half way as the server allows";
             return Err(server_limit(why));
         }
-        Ok(())
+        Ok(Some(places.clone()))
     }
 
     /// The long data a request goes on with, which it takes out of the
@@ -608,10 +664,10 @@ impl Core {
         };
         let name = Correlation::try_from(value.as_slice()).map_err(|_| no_such_stream())?;
         let mut streams = self.streams();
-        let good = streams.get(&name).is_some_and(|stream| {
+        let good = streams.half_way.get(&name).is_some_and(|stream| {
             stream.client == call.client && stream.object == *piece.id && stream.what == piece.what
         });
-        let stream = good.then(|| streams.remove(&name)).flatten();
+        let stream = good.then(|| streams.half_way.remove(&name)).flatten();
         let stream = stream.ok_or_else(no_such_stream)?;
         if piece.bytes > self.settings.stream_max_bytes.saturating_sub(stream.bytes) {
             return Err(too_much());
@@ -640,9 +696,13 @@ impl Core {
             let parameters = parameters.unwrap_or_default();
             let algorithm = first!(kept, CryptographicAlgorithm).and_then(|known| known.known());
             begins_well(direction, asked, &parameters, algorithm)?;
-            self.may_begin(call, piece)?;
+            let place = self.may_begin(call, piece)?;
             let (_, no_tag) = takes_iv_and_no_tag(&parameters, algorithm);
-            return Ok(Work::New { parameters, no_tag });
+            return Ok(Work::New {
+                parameters,
+                no_tag,
+                place,
+            });
         };
         // A client may say the parameters again (CS-BC-M-GCM-3 does), and
         // not others.
@@ -665,7 +725,8 @@ impl Core {
     /// "the server SHALL obtain an allocation from the current Usage Limits
     /// value prior to performing the encryption operation" (KMIP 2.1,
     /// section 6.1.17; 6.1.55 says it of a signature). What was taken is
-    /// not given back if the use then fails. It is a change of the object, so its
+    /// not given back if the use then fails, unless its batch is undone
+    /// (decision 0026, point 6). It is a change of the object, so its
     /// transaction has the line of the intention, as the journal's do; the
     /// line of the result comes after.
     fn allocate(&self, call: &Call<'_>, piece: Piece<'_>, units: i64) -> Result<(), Refusal> {
@@ -677,13 +738,7 @@ impl Core {
             };
             let left = limits.count.unwrap_or(limits.total);
             let left = left.checked_sub(units).filter(|left| *left >= 0);
-            limits.count = Some(left.ok_or_else(|| {
-                // Not *Usage Limit Exceeded*: "If the allocation is unable
-                // to be obtained the operation SHALL return with a ...
-                // result reason of Permission Denied".
-                let why = "the Usage Limits of the key do not allow that much";
-                refusal(ResultReason::PermissionDenied, why)
-            })?);
+            limits.count = Some(left.ok_or_else(not_that_much)?);
             let changed = Given::LastChangeDate(attributes::now());
             for changed in [Given::UsageLimits(limits), changed] {
                 attributes::set(&mut object.attributes, &changed)?;
@@ -704,11 +759,15 @@ impl Core {
         key: &KeyRef,
         work: Work,
     ) -> Result<(Vec<Ttlv>, GoesOn), Refusal> {
-        let (parameters, name, stream, no_tag) = match work {
-            Work::New { parameters, no_tag } => (parameters, None, None, no_tag),
+        let (parameters, name, stream, no_tag, place) = match work {
+            Work::New {
+                parameters,
+                no_tag,
+                place,
+            } => (parameters, None, None, no_tag, place),
             Work::Begun(name, stream) => {
-                let no_tag = stream.held.is_none();
-                (stream.parameters.clone(), Some(name), Some(stream), no_tag)
+                let (parameters, no_tag) = (stream.parameters.clone(), stream.held.is_none());
+                (parameters, Some(name), Some(stream), no_tag, None)
             }
         };
         let mut request = Crypt::new(direction, &parameters, &asked.data);
@@ -758,7 +817,7 @@ impl Core {
             Part::First | Part::Next(_) => {
                 let mut stream = stream.unwrap_or_else(|| {
                     let tag = asked.tag.clone();
-                    let mut stream = Stream::new(call, piece, parameters.clone(), tag);
+                    let mut stream = Stream::new(call, piece, parameters.clone(), tag, place);
                     stream.held = (direction == Direction::Decrypt && !no_tag).then(Vec::new);
                     stream
                 });
@@ -826,7 +885,12 @@ impl Core {
         let streams = self.streams.lock();
         let mut streams = streams.unwrap_or_else(PoisonError::into_inner);
         let idle = self.settings.stream_idle;
-        streams.retain(|_, stream| stream.touched.elapsed() < idle);
+        streams
+            .half_way
+            .retain(|_, stream| stream.touched.elapsed() < idle);
+        streams
+            .places
+            .retain(|_, places| Arc::strong_count(places) > 1);
         streams
     }
 }
@@ -837,6 +901,8 @@ enum Work {
     New {
         parameters: CryptographicParameters,
         no_tag: bool,
+        /// Its place, if it is long.
+        place: Option<Place>,
     },
     /// Long data that has begun, out of the table.
     Begun(Correlation, Stream),

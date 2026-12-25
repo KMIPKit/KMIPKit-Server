@@ -32,6 +32,9 @@ services:
         uid: "65532"
         gid: "65532"
         mode: 0400
+    # What a stop may take: the requests under way have 10 seconds
+    # (limits.shutdown_timeout_seconds), and one call to the plugin 30.
+    stop_grace_period: 45s
     # Its user owns no file of the image, so there is nothing of it to
     # change. (`read_only` would say so too, and Compose writes no secret in
     # such a container.)

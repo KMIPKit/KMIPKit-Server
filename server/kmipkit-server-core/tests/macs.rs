@@ -263,6 +263,41 @@ fn long_data_has_one_mac() {
     assert_eq!(ended, Err(ResultReason::InvalidCorrelationValue));
 }
 
+/// As the long data of an *Encrypt* does (`crypt.rs`).
+#[test]
+fn a_long_mac_has_its_place_while_a_piece_is_under_way() {
+    let mut capabilities = FakePlugin::full_capabilities();
+    capabilities.keeps.clear();
+    let settings = Settings {
+        streams_per_client: 1,
+        ..Settings::default()
+    };
+    let lab = Lab::with(FakePlugin::new().with_capabilities(capabilities), settings);
+    let id = lab.key();
+    let first = MacRequest {
+        init_indicator: Some(true),
+        ..mac(&id, DATA)
+    };
+    let begun = lab.mac_as("lab", V, &first).unwrap();
+    let last = MacRequest {
+        correlation_value: begun.correlation_value,
+        final_indicator: Some(true),
+        ..mac(&id, DATA)
+    };
+    let stop = Stop::default();
+    lab.cuts.next("mac", Cut::Stopped(stop.clone()));
+    let (made, another) = std::thread::scope(|scope| {
+        let made = scope.spawn(|| lab.mac(&last));
+        stop.wait();
+        let another = lab.mac_as("lab", V, &first);
+        stop.go();
+        (made.join().unwrap(), another)
+    });
+    assert_eq!(another.unwrap_err(), ResultReason::ServerLimitExceeded);
+    made.unwrap();
+    lab.mac_as("lab", V, &first).unwrap();
+}
+
 #[test]
 fn only_a_mac_that_is_made_takes_of_the_usage_limits_and_both_are_audited() {
     let lab = lab();
