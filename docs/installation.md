@@ -228,12 +228,13 @@ units below do.
 
 ### With systemd
 
-Two units, for the server and for a plugin in a process of its own:
+The units, for the server and for a plugin in a process of its own:
 
 | Unit | What it is |
 |---|---|
 | [`kmipkit-server.service`](../deploy/systemd/kmipkit-server.service) | The server, with `/etc/kmipkit-server/server.yaml` |
 | [`kmipkit-plugin-example.service`](../contract/kmipkit-plugin-example/systemd/kmipkit-plugin-example.service) | The [example plugin](plugin-author.md), which protects nothing. Copy it for yours, and change its name everywhere |
+| [`kmipkit-plugin-pkcs11.service`](../plugins/kmipkit-plugin-pkcs11/systemd/kmipkit-plugin-pkcs11.service) | The [PKCS#11 plugin](plugin-pkcs11.md#installing-it), whose keys are in a token |
 
 Each side has its user, and they share the group of the socket:
 
@@ -289,7 +290,7 @@ sudo systemctl enable --now kmipkit-server
   passes it, though it is creating a key. Write it if you know what your
   backend takes.
 
-The continuous integration installs both units and tries this.
+The continuous integration installs the units and tries this.
 [`configuration.md`](configuration.md#a-plugin-in-another-process) has what
 the server checks of the plugin, and what happens when it is down.
 

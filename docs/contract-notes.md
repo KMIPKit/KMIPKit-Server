@@ -225,9 +225,11 @@ so every change that was sent and not answered is `OutcomeUnknown`.
 
 ## The PKCS#11 spike, against SoftHSM
 
-`spikes/spike-softhsm` is the second throwaway plugin. It keeps AES keys
-in a PKCS#11 token, through the crate `cryptoki`
-([decision 0008](decisions/0008-cryptoki-for-pkcs11.md)). It passes the
+The second throwaway plugin kept AES keys in a PKCS#11 token, through the
+crate `cryptoki`
+([decision 0008](decisions/0008-cryptoki-for-pkcs11.md)). The
+[PKCS#11 plugin](#the-pkcs11-plugin-against-contract-02) took its place, and
+it was deleted. It passed the
 checker against **SoftHSM 2.6.1**, the package of Ubuntu 24.04: ten checks
 passed, and the ninth is skipped, because PKCS#11 has no states. SoftHSM
 is installed in continuous integration and nowhere else, so every result
@@ -924,3 +926,40 @@ looked at then.
 - Whether *Destroy* takes `Destroyed::Scheduled`: a setting of the server,
   which is not there yet.
 - *Fresh*, and what the server changes by itself.
+
+## The PKCS#11 plugin, against contract 0.2
+
+[`plugin-pkcs11.md`](plugin-pkcs11.md) describes the plugin, and
+[decision 0035](decisions/0035-the-pkcs11-plugin.md) its reasons. It passes the
+checker with SoftHSM 2.6.1: twelve checks, and the one of the states skipped.
+Nothing in the contract had to change for it.
+
+### What the contract does not let it say
+
+None of these stops it. They are for the next version, if another plugin asks
+for them too.
+
+- **That a key of a cipher makes no MAC here.** `Support` says which keys make
+  one, and the plugin declares those of HMAC alone. The client that asks with
+  an AES key is told *Bad Cryptographic Parameters*, and not that another key
+  would do.
+- **Which uses of a usage mask it can hold a key to.** A creation with *CRL
+  Sign* is refused by the plugin, when it is asked, and the server could have
+  known before.
+- **That a backend waits for a person.** When the login is lost and the PIN of
+  the file is refused, the backend is `Down`, as one that comes back by
+  itself. The words of `Down` say it, in the log.
+- **The bytes of a key it takes from outside, apart from those it makes.**
+  `Support` has them for each call, and an empty list of sizes says "any": RSA
+  keys from 2048 to 8192 bits are that, and one of 1024 is refused when it
+  arrives.
+- **How many long data it takes at once.** Each has a session of the token.
+  The one too many is `NoSpace`, which is right, and late.
+
+### What it found of its own side
+
+- **The checker and the journal saw nothing of a mechanism that was not
+  declared.** `cryptoki` leaves out of the list of a token what it cannot
+  name, so 3DES in CBC was not there and no check failed: what is not declared
+  is not tried. The comparison with OpenSSL found it. A plugin needs a test
+  that says what its backend must declare.
