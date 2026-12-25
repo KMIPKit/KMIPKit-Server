@@ -16,6 +16,7 @@ use kmipkit_plugin::{BackendError, Crypt, Crypted, Direction, ErrorKind, Step};
 use kmipkit_plugin_common::signature::{Plan as Signature, Scheme};
 use openssl::bn::BigNum;
 use openssl::ecdsa::EcdsaSig;
+use zeroize::Zeroizing;
 
 use crate::able::Able;
 use crate::failure::{bad, crypting, error, read, unsupported};
@@ -225,7 +226,8 @@ impl Plan {
         req: &Crypt<'_>,
         random: Option<Vec<u8>>,
     ) -> Result<Crypted, BackendError> {
-        let (output, iv) =
+        // What is decrypted is erased if it goes no further.
+        let (mut output, iv) =
             self.with_mechanism(req.aad.unwrap_or_default(), random, |mechanism| {
                 match (req.direction, req.tag) {
                     (Direction::Encrypt, _) => session.encrypt(mechanism, key, req.data),
@@ -235,9 +237,10 @@ impl Plan {
                         session.decrypt(mechanism, key, &[req.data, tag].concat())
                     }
                 }
+                .map(Zeroizing::new)
                 .map_err(crypting)
             })?;
-        let mut crypted = ended(output, req.direction, self.tag())?;
+        let mut crypted = ended(std::mem::take(&mut *output), req.direction, self.tag())?;
         crypted.iv = iv;
         Ok(crypted)
     }

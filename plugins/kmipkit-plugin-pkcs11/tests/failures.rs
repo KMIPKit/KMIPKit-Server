@@ -12,6 +12,7 @@ use std::env;
 use std::fs;
 
 use common::*;
+use cryptoki::object::ObjectClass;
 use kmipkit_plugin::kmipkit::protocol::attributes::CryptographicParameters;
 use kmipkit_plugin::kmipkit::spec::{
     BlockCipherMode as B, CryptographicAlgorithm as A, CryptographicUsageMask as Mask,
@@ -27,6 +28,8 @@ const DEVICE_ERROR: &str = "0x30";
 const SESSION_CLOSED: &str = "0xb0";
 /// It was not valid "at the time that the function was invoked".
 const SESSION_HANDLE_INVALID: &str = "0xb3";
+const KEY_HANDLE_INVALID: &str = "0x60";
+const OBJECT_HANDLE_INVALID: &str = "0x82";
 
 /// What the shim is told, until this is dropped.
 struct Orders(String);
@@ -52,10 +55,16 @@ impl Orders {
         format!("{}.log", self.0)
     }
 
+    /// What the shim wrote in its log.
+    fn said(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.log()).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
+    }
+
     /// How many lines of the log say this.
     fn count(&self, what: &str) -> usize {
-        let log = fs::read_to_string(self.log()).unwrap_or_default();
-        log.lines().filter(|line| line.contains(what)).count()
+        let said = self.said();
+        said.iter().filter(|line| line.contains(what)).count()
     }
 }
 
@@ -149,6 +158,116 @@ fn long_data_ends_with_the_session_it_was_in() {
         }
     }
     backend.destroy_key(&ctx(), &name, &key).unwrap();
+}
+
+/// The token goes with as many long data half way as there may be, and comes
+/// back before the plugin is asked anything. Their sessions are closed
+/// before another is opened, because a library may give the number of one
+/// that died to the next: a piece that came late would go into the session
+/// of another client. And their places are free.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn long_data_is_forgotten_before_a_session_is_opened_again() {
+    let orders = Orders::new();
+    let mut settings = settings();
+    settings["max_streams"] = 2.into();
+    let backend = open(&settings);
+    let name = id("forgotten");
+    let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
+    let parameters = gcm();
+    let piece = |step| {
+        let mut request = Crypt::new(Direction::Encrypt, &parameters, &[1; 16]);
+        request.step = step;
+        backend.crypt(&ctx(), &name, &key, &request)
+    };
+    let begin = || piece(Step::Begin).unwrap().stream.unwrap();
+    let before = [begin(), begin()];
+
+    // The library is initialized by the backend that is open. Who asks for
+    // the slots finds the token out, and its sessions die.
+    orders.are("removed");
+    let library = cryptoki::context::Pkcs11::new(settings["library"].as_str().unwrap()).unwrap();
+    assert!(library.get_slots_with_token().unwrap().is_empty());
+    orders.are("");
+    let said = orders.said().len();
+    assert_eq!(backend.health(deadline()), Health::Ok);
+    let said = &orders.said()[said..];
+    let is = |function: &'static str| move |line: &String| line.starts_with(function);
+    let opened = said.iter().position(is("C_OpenSession"));
+    let opened = opened.expect("the plugin opened a session when the token came back");
+    let closed = said[..opened]
+        .iter()
+        .filter(|line| is("C_CloseSession")(line));
+    // The one that kept the login, and those of the two long data.
+    assert!(closed.count() >= 3, "{said:?}");
+
+    let after = [begin(), begin()];
+    for stream in before {
+        let lost = piece(Step::Finish(stream));
+        assert_eq!(kind(lost), Some(ErrorKind::BadParameters), "it ended");
+    }
+    for stream in after {
+        piece(Step::Finish(stream)).unwrap();
+    }
+    backend.destroy_key(&ctx(), &name, &key).unwrap();
+}
+
+/// What a call answers that found its key and then cannot use the handle,
+/// with each of these orders. Never "the key is gone".
+fn a_handle_that_stops_being_good(orders: &Orders, bad: [&str; 3]) {
+    let backend = open(&settings());
+    let name = id("handle");
+    let created = backend.create_key(&ctx(), &aes(&name)).unwrap();
+    let [reads, encrypts, destroys] = bad;
+
+    orders.are(reads);
+    let found = backend.find_key(&ctx(), &name);
+    println!("pkcs11: a handle that is no longer good: {}", said(&found));
+    // Not "no key has this label": the journal would leave the key there.
+    assert_eq!(kind(found), Some(ErrorKind::Unavailable));
+    let described = backend.describe_key(&ctx(), &name, &created.key);
+    assert_eq!(kind(described), Some(ErrorKind::Unavailable));
+    orders.are(encrypts);
+    let crypted = encrypt(&*backend, &name, &created.key, &gcm(), b"data");
+    assert_eq!(kind(crypted), Some(ErrorKind::Unavailable));
+    orders.are(destroys);
+    let destroyed = backend.destroy_key(&ctx(), &name, &created.key);
+    assert_eq!(kind(destroyed), Some(ErrorKind::Unavailable));
+
+    // The key is there, and is found by who asks again.
+    orders.are("");
+    assert_eq!(backend.find_key(&ctx(), &name).unwrap().len(), 1);
+    let facts = backend.describe_key(&ctx(), &name, &created.key).unwrap();
+    assert_eq!(facts, created.facts);
+    encrypt(&*backend, &name, &created.key, &gcm(), b"data").unwrap();
+    backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+    // And one that is gone is said to be, by the search.
+    let gone = backend.describe_key(&ctx(), &name, &created.key);
+    assert_eq!(kind(gone), Some(ErrorKind::KeyNotFound));
+    backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+}
+
+/// The token says of a handle the plugin has just found that it is not
+/// good.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_handle_the_token_no_longer_knows_is_not_a_key_that_is_gone() {
+    let orders = Orders::new();
+    let bad = [
+        format!("before C_GetAttributeValue {OBJECT_HANDLE_INVALID}"),
+        format!("before C_EncryptInit {KEY_HANDLE_INVALID}"),
+        format!("before C_DestroyObject {OBJECT_HANDLE_INVALID}"),
+    ];
+    a_handle_that_stops_being_good(&orders, bad.each_ref().map(String::as_str));
+}
+
+/// The login ends between the search of a key and its use: the token forgets
+/// the handles of its private objects (PKCS#11 2.40, section 5.6.8).
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_login_that_ends_in_the_middle_of_a_call_is_not_a_key_that_is_gone() {
+    let orders = Orders::new();
+    a_handle_that_stops_being_good(&orders, ["logout"; 3]);
 }
 
 /// A wrong PIN is given to the token once, however many times the plugin is
@@ -277,6 +396,11 @@ fn a_change_whose_answer_is_lost_is_an_outcome_nobody_knows() {
 /// Nothing with this label is left in the token, of any class.
 fn drop_and_look(backend: &dyn Backend, name: &kmipkit_plugin::ObjectId) {
     assert!(backend.find_key(&ctx(), name).unwrap().is_empty());
+    assert!(classes(name).is_empty());
+}
+
+/// The class of each object of the token with this label.
+fn classes(name: &kmipkit_plugin::ObjectId) -> Vec<ObjectClass> {
     let settings = settings();
     // The library is initialized by the backend that is open.
     let library = cryptoki::context::Pkcs11::new(settings["library"].as_str().unwrap()).unwrap();
@@ -284,7 +408,66 @@ fn drop_and_look(backend: &dyn Backend, name: &kmipkit_plugin::ObjectId) {
     let is = |slot: &cryptoki::slot::Slot| library.get_token_info(*slot).unwrap().label() == label;
     let slot = library.get_slots_with_token().unwrap().into_iter().find(is);
     let session = library.open_rw_session(slot.unwrap()).unwrap();
-    assert!(labelled(&session, name).is_empty());
+    let objects = labelled(&session, name);
+    objects.into_iter().map(|(class, _)| class).collect()
+}
+
+/// A pair is two objects, and what destroys it may be cut between the two.
+/// Whatever is left is found by its label, the public object too, and who
+/// destroys what is found takes it away.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn what_is_left_of_a_pair_is_found_and_taken_away() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let pairs = [rsa(2048), curve(RecommendedCurve::P256, 256)];
+    let cuts = [
+        (ObjectClass::PUBLIC_KEY, "stays 2"),
+        (ObjectClass::PRIVATE_KEY, "stays 3"),
+    ];
+    for (spec, (class, stays)) in pairs.iter().flat_map(|spec| cuts.map(|cut| (spec, cut))) {
+        let name = id("half");
+        let make = || backend.create_key_pair(&ctx(), &pair(&name, spec.clone()));
+        let said = format!("{:?}, {stays}", spec.algorithm);
+
+        // A creation that is undone, because the token says that the key
+        // may leave it, and one of the two objects is not destroyed.
+        orders.are(&format!("extractable\n{stays}"));
+        assert_eq!(kind(make()), Some(ErrorKind::OutcomeUnknown), "{said}");
+        orders.are("");
+        assert_eq!(classes(&name), [class], "{said}: the other one is gone");
+        let [left] = &backend.find_key(&ctx(), &name).unwrap()[..] else {
+            panic!("{said}: what is left of the pair is not found once");
+        };
+        let described = backend.describe_key(&ctx(), &name, &left.key);
+        match class == ObjectClass::PRIVATE_KEY {
+            // The private object is the key, with its public object or not.
+            true => assert_eq!(described.unwrap(), left.facts, "{said}"),
+            false => assert_eq!(kind(described), Some(ErrorKind::KeyNotFound), "{said}"),
+        }
+        // A key with its label is there: it is not made twice.
+        assert_eq!(kind(make()), Some(ErrorKind::AlreadyExists), "{said}");
+        backend.destroy_key(&ctx(), &name, &left.key).unwrap();
+        drop_and_look(&*backend, &name);
+
+        // A destruction: the private object goes first.
+        let created = make().unwrap();
+        orders.are(stays);
+        let cut = backend.destroy_key(&ctx(), &name, &created.key);
+        assert_eq!(kind(cut), Some(ErrorKind::OutcomeUnknown), "{said}");
+        orders.are("");
+        let left = match class == ObjectClass::PRIVATE_KEY {
+            true => vec![ObjectClass::PRIVATE_KEY, ObjectClass::PUBLIC_KEY],
+            false => vec![ObjectClass::PUBLIC_KEY],
+        };
+        let mut there = classes(&name);
+        there.sort_by_key(|class| *class != ObjectClass::PRIVATE_KEY);
+        assert_eq!(there, left, "{said}");
+        assert_eq!(backend.find_key(&ctx(), &name).unwrap().len(), 1, "{said}");
+        // The repeat, with the reference the catalogue has.
+        backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+        drop_and_look(&*backend, &name);
+    }
 }
 
 /// A creation that fails half way is undone; and one that cannot be undone
@@ -330,6 +513,38 @@ fn a_key_that_could_leave_is_not_kept() {
     drop_and_look(&*backend, &name);
 }
 
+/// A pair whose public key the token does not say is not kept: the contract
+/// promises it, of RSA as of a curve.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_pair_with_no_public_key_is_not_kept() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let name = id("no-public");
+    orders.are("no-exponent");
+    let refused = backend.create_key_pair(&ctx(), &pair(&name, rsa(2048)));
+    println!("pkcs11: a pair with no public key: {}", said(&refused));
+    assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
+    orders.are("");
+    drop_and_look(&*backend, &name);
+}
+
+/// A token that has locked its PIN goes on while its login does, and says
+/// that it is not well before the login is lost.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_token_that_locked_its_pin_is_not_well() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    // CKF_USER_PIN_LOCKED.
+    orders.are("flags 0x40000");
+    let health = backend.health(deadline());
+    println!("pkcs11: {health:?}");
+    assert!(matches!(health, Health::Degraded(_)), "{health:?}");
+    orders.are("");
+    assert_eq!(backend.health(deadline()), Health::Ok);
+}
+
 #[test]
 #[ignore = "needs the library that fails on purpose: see the head of the file"]
 fn a_token_that_chooses_its_iv() {
@@ -372,7 +587,20 @@ fn a_token_with_less() {
     let backend = open(&settings());
     let on_a_curve = |support: &&kmipkit_plugin::Support| support.algorithm == Some(A::Ec.into());
     let capabilities = backend.capabilities();
-    assert_eq!(capabilities.supports.iter().filter(on_a_curve).count(), 0);
+    let declared: Vec<_> = capabilities.supports.iter().filter(on_a_curve).collect();
+    // A signature is verified with OpenSSL, whatever the token has.
+    let [verifies] = &declared[..] else {
+        panic!("more than Verify is declared on a curve: {declared:?}");
+    };
+    assert_eq!(verifies.call, kmipkit_plugin::Call::Verify);
+    // The token would make the pair, and could not sign with it. Nor is a
+    // size made that was not declared.
+    for spec in [curve(RecommendedCurve::P256, 256), rsa(2560)] {
+        let refused = backend.create_key_pair(&ctx(), &pair(&name, spec));
+        println!("pkcs11: a pair that was not declared: {}", said(&refused));
+        assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
+    }
+    drop_and_look(&*backend, &name);
     drop(backend);
 
     orders.are("sessions 10");
@@ -382,6 +610,11 @@ fn a_token_with_less() {
     assert_eq!(refused.kind, ErrorKind::BadSettings);
     let mut few = settings();
     (few["sessions"], few["max_streams"]) = (4.into(), 5.into());
+    drop(open(&few));
+    // The sessions it has in all count too, and not only those that write.
+    orders.are("all-sessions 10");
+    let refused = Pkcs11Plugin::default().open(&config(&settings())).err();
+    assert_eq!(refused.unwrap().kind, ErrorKind::BadSettings);
     drop(open(&few));
 }
 

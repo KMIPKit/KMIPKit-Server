@@ -288,6 +288,39 @@ impl Bridge {
         Ok(Talk::new(client, ctx))
     }
 
+    /// The answer to a call about a key. Every call about a key that is
+    /// gone answers `KeyNotFound`, and a server may apply another of its
+    /// rules before it looks: the one of a key that does not leave, of its
+    /// state, or of who asks. So after a refusal of one of those three kinds
+    /// the key is looked at, and if it is gone that is the answer.
+    ///
+    /// No other refusal costs a request more: a tag that does not verify is
+    /// not about whether the key is there.
+    fn about<T>(
+        &self,
+        ctx: &Context<'_>,
+        key: &Reference,
+        answer: Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let of_the_key = |refused: &BackendError| {
+            matches!(
+                refused.kind,
+                ErrorKind::NotExtractable | ErrorKind::WrongState | ErrorKind::Denied
+            )
+        };
+        if !answer.as_ref().is_err_and(of_the_key) {
+            return answer;
+        }
+        match self.talk(ctx).map(|mut talk| talk.is_gone(&key.uid)) {
+            Ok(true) => Err(error(
+                ErrorKind::KeyNotFound,
+                "the other server has no such key, or destroyed it",
+            )),
+            // It is there, or nobody could ask: what was said stands.
+            _ => answer,
+        }
+    }
+
     /// Makes a key, or a pair, and looks at what was made.
     ///
     /// Not one step: KMIP asks a server for names that are unique, and not
@@ -508,7 +541,7 @@ impl Backend for Bridge {
             .then(|| KeyFormatType::Pkcs8.into());
         let mut request = talk.client.get(key.uid.as_str()).into_request();
         request.key_format_type = format;
-        match talk.ask(&request) {
+        let material = match talk.ask(&request) {
             Ok(got) => keys::material(&got.object),
             // INTEROP 2026-12-24, Cosmian KMS 5.30.0.
             // Change:   with its profile, a Get that is denied is asked for
@@ -521,10 +554,13 @@ impl Backend for Bridge {
             Err(denied) if self.is_cosmian && denied.kind == ErrorKind::Denied => {
                 let mut request = talk.client.export(key.uid.as_str()).into_request();
                 request.key_format_type = format;
-                keys::material(&talk.ask(&request)?.object)
+                talk.ask(&request)
+                    .and_then(|got| keys::material(&got.object))
             }
             Err(failed) => Err(failed),
-        }
+        };
+        drop(talk);
+        self.about(ctx, &key, material)
     }
 
     fn set_state(
@@ -536,7 +572,7 @@ impl Backend for Bridge {
     ) -> Result<(), BackendError> {
         let key = Reference::read(key)?;
         let mut talk = self.talk(ctx)?;
-        match change {
+        let changed = match change {
             StateChange::Activate => {
                 let request = talk.client.activate(key.uid.as_str()).into_request();
                 talk.change(&request).map(drop)
@@ -561,7 +597,9 @@ impl Backend for Bridge {
                 ErrorKind::NotSupported,
                 "the bridge does not know this change of state",
             )),
-        }
+        };
+        drop(talk);
+        self.about(ctx, &key, changed)
     }
 
     fn crypt(
@@ -572,7 +610,8 @@ impl Backend for Bridge {
         req: &Crypt<'_>,
     ) -> Result<Crypted, BackendError> {
         let key = Reference::read(key)?;
-        uses::crypt(&mut self.talk(ctx)?, &self.streams, (id, &key), req)
+        let crypted = uses::crypt(&mut self.talk(ctx)?, &self.streams, (id, &key), req);
+        self.about(ctx, &key, crypted)
     }
 
     fn sign(
@@ -583,7 +622,8 @@ impl Backend for Bridge {
         req: &Sign<'_>,
     ) -> Result<Signed, BackendError> {
         let key = Reference::read(key)?;
-        uses::sign(|| self.talk(ctx), &self.streams, (id, &key), req)
+        let signed = uses::sign(|| self.talk(ctx), &self.streams, (id, &key), req);
+        self.about(ctx, &key, signed)
     }
 
     /// Done here: it takes no secret.
@@ -599,7 +639,8 @@ impl Backend for Bridge {
         req: &Mac<'_>,
     ) -> Result<Maced, BackendError> {
         let key = Reference::read(key)?;
-        uses::mac(&mut self.talk(ctx)?, &self.streams, (id, &key), req)
+        let maced = uses::mac(&mut self.talk(ctx)?, &self.streams, (id, &key), req);
+        self.about(ctx, &key, maced)
     }
 
     fn verify_mac(
@@ -610,7 +651,8 @@ impl Backend for Bridge {
         req: &VerifyMac<'_>,
     ) -> Result<Verified, BackendError> {
         let key = Reference::read(key)?;
-        uses::verify_mac(&mut self.talk(ctx)?, &self.streams, (id, &key), req)
+        let verified = uses::verify_mac(&mut self.talk(ctx)?, &self.streams, (id, &key), req);
+        self.about(ctx, &key, verified)
     }
 
     /// A server may give fewer bytes than it is asked for (KMIP 2.1, section

@@ -90,14 +90,24 @@ pub(crate) struct Token {
     label: String,
     settings: Settings,
     refused: Arc<Refused>,
+    /// What is done when the sessions of the token are found lost, before
+    /// another is opened.
+    lost: Lost,
 }
+
+/// What forgets the sessions somebody else keeps, when the token lost them.
+pub(crate) type Lost = Box<dyn Fn() + Send + Sync>;
 
 /// While it lives, this thread may be in the library.
 pub(crate) type Turn<'a> = Option<MutexGuard<'a, ()>>;
 
 impl Token {
     /// Loads the library, finds the token and logs in: the PIN is tried once.
-    pub(crate) fn open(settings: &Settings, refused: Arc<Refused>) -> Result<Token, BackendError> {
+    pub(crate) fn open(
+        settings: &Settings,
+        refused: Arc<Refused>,
+        lost: Lost,
+    ) -> Result<Token, BackendError> {
         let library = Pkcs11::new(&settings.library)
             .map_err(|failed| wrong(format!("the library cannot be loaded: {failed}")))?;
         let start = |flags| library.initialize(CInitializeArgs::new(flags));
@@ -129,6 +139,7 @@ impl Token {
             label: about.label().to_owned(),
             settings: settings.clone(),
             refused,
+            lost,
         };
         let session = token.library.0.open_rw_session(slot).map_err(read)?;
         match token.login(&session, slot) {
@@ -210,6 +221,11 @@ impl Token {
         let there = |anchor: &Session| anchor.get_session_info().is_ok();
         if !state.anchor.as_ref().is_some_and(there) {
             state.anchor = None;
+            // A library may give the number of a session that died to the
+            // next one it opens. So every session that is kept elsewhere is
+            // closed now, before one is opened: a piece of long data that
+            // came later would go into the session of another client.
+            (self.lost)();
             let (slot, _) = find(&self.library.0, &self.label, Some(&self.serial))
                 .map_err(|lost| error(ErrorKind::Unavailable, lost.detail))?;
             state.slot = slot;
@@ -311,6 +327,10 @@ impl Token {
             Ok(about) if about.error_state() => {
                 Health::Degraded("the token says that it is in an error state".to_owned())
             }
+            // The login that is there goes on. The next one will be refused.
+            Ok(about) if about.user_pin_locked() => {
+                Health::Degraded("the token has locked its PIN".to_owned())
+            }
             Ok(_) => Health::Ok,
         }
     }
@@ -390,7 +410,10 @@ fn find(
 /// from it.
 fn enough_sessions(settings: &Settings, about: &TokenInfo) -> Result<(), BackendError> {
     let needed = u64::from(settings.sessions) + u64::from(settings.max_streams) + 1;
-    match Option::<u64>::from(about.max_rw_session_count()) {
+    // It says how many sessions it has in all, and how many that write: the
+    // plugin's all write, and either number may be the one that is short.
+    let limits = [about.max_session_count(), about.max_rw_session_count()];
+    match limits.into_iter().filter_map(Option::<u64>::from).min() {
         Some(most) if most < needed => Err(wrong(format!(
             "\"sessions\" and \"max_streams\" need {needed} sessions of the token, and it has \
              {most}"
