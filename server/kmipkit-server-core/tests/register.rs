@@ -5,10 +5,12 @@
 
 mod lab;
 
+use kmipkit::protocol::Enumerated;
+use kmipkit::protocol::attributes::CryptographicDomainParameters;
 use kmipkit::protocol::objects::{
     Certificate, KeyBlock, KeyMaterial, KeyValue, ManagedObject, OpaqueObject, SecretData,
 };
-use kmipkit::spec::{CertificateType, SecretDataType};
+use kmipkit::spec::{CertificateType, RecommendedCurve, SecretDataType};
 use lab::*;
 
 const V21: Version = Version::V2_1;
@@ -70,6 +72,10 @@ fn public_key() -> ManagedObject {
 }
 
 fn certificate() -> ManagedObject {
+    certificate_of("a test")
+}
+
+fn certificate_of(common_name: &str) -> ManagedObject {
     use openssl::hash::MessageDigest;
     use openssl::nid::Nid;
     use openssl::pkey::PKey;
@@ -77,7 +83,8 @@ fn certificate() -> ManagedObject {
 
     let key = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
     let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, "a test").unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, common_name)
+        .unwrap();
     let name = name.build();
     let mut builder = X509::builder().unwrap();
     builder.set_subject_name(&name).unwrap();
@@ -230,6 +237,37 @@ fn register_refuses_what_it_would_not_keep_and_makes_nothing() {
     assert_eq!(
         reason(&private, vec![usage()]),
         ResultReason::FeatureNotSupported
+    );
+    // One value of what has one, although the object says it too.
+    let twice = vec![
+        usage(),
+        Attribute::CryptographicLength(256),
+        Attribute::CryptographicLength(256),
+    ];
+    assert_eq!(reason(&key(), twice), ResultReason::AttributeSingleValued);
+    // What the server does not read in the object is one that can be.
+    let wrong = [
+        Attribute::CryptographicLength(-42),
+        Attribute::CryptographicAlgorithm(Enumerated::Unknown(0x8000_0001)),
+    ];
+    for wrong in wrong {
+        assert_eq!(
+            reason(&password(), vec![wrong]),
+            ResultReason::InvalidAttributeValue
+        );
+    }
+    let curve = Attribute::CryptographicDomainParameters(CryptographicDomainParameters {
+        qlength: None,
+        recommended_curve: Some(RecommendedCurve::P256.into()),
+    });
+    assert_eq!(
+        reason(&certificate(), vec![curve]),
+        ResultReason::InvalidAttribute
+    );
+    // A name of a certificate that no attribute can have.
+    assert_eq!(
+        reason(&certificate_of("foo\0bar"), vec![]),
+        ResultReason::InvalidAttributeValue
     );
     // The rules of an attribute are those of Create.
     let read_only = vec![usage(), Attribute::InitialDate(1)];

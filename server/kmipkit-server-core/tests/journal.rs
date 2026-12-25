@@ -1225,6 +1225,28 @@ fn query_offers_what_the_backend_declares() {
             Operation::Obliterate
         ])
     );
+    // Long data is of Sign and of MAC as it is of Encrypt, and an object
+    // is of a type whatever the backend makes.
+    let only_macs = Lab::declaring(|capabilities| {
+        capabilities
+            .supports
+            .retain(|support| matches!(support.call, Call::Mac));
+    });
+    for version in Version::ALL {
+        let query = QueryRequest {
+            query_functions: vec![
+                QueryFunction::QueryCapabilities.into(),
+                QueryFunction::QueryObjects.into(),
+            ],
+            ..QueryRequest::default()
+        };
+        let item = RequestBatchItem::new(Operation::Query, query.encode(version).unwrap());
+        let fields = only_macs.one("lab", version, item).unwrap();
+        let said = kmipkit::protocol::operations::QueryResponse::decode(&fields, version).unwrap();
+        let able = &said.capability_information[0];
+        assert_eq!(able.streaming_capability, Some(true));
+        assert_eq!(said.object_types.len(), 6);
+    }
     let cannot_create = Lab::declaring(|capabilities| {
         capabilities
             .supports

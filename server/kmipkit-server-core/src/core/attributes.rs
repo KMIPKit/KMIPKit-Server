@@ -120,6 +120,10 @@ const fn server(tag: Tag) -> Rule {
     rule_of(tag, By::Server, false)
 }
 
+const fn server_many(tag: Tag) -> Rule {
+    rule_of(tag, By::Server, true)
+}
+
 impl Rule {
     /// "Modifiable by client: Yes" and "Deletable by client: Yes".
     const fn free(mut self) -> Rule {
@@ -172,7 +176,7 @@ const RULES: &[Rule] = &[
     once(Tag::DeactivationDate).changed(Change::InUse),
     once(Tag::Description).free(),
     server(Tag::DestroyDate),
-    server(Tag::Digest),
+    server_many(Tag::Digest),
     server(Tag::DigitalSignatureAlgorithm),
     // KMIP 3.0, sections 4.26 and 4.61: "Yes (but only from True to
     // False)", and for Sensitive "from False to True". KMIP 2.x says
@@ -237,7 +241,7 @@ fn rule(tag: Tag) -> Option<&'static Rule> {
     // The parts of the names of a certificate (KMIP 2.1, section 4.6) are
     // twenty-four tags in a row with one table of rules: the server sets
     // them, from the certificate.
-    const PART: Rule = server(Tag::CertificateSubjectCn);
+    const PART: Rule = server_many(Tag::CertificateSubjectCn);
     let parts = Tag::CertificateSubjectCn.value()..=Tag::CertificateIssuerDnQualifier.value();
     if parts.contains(&tag.value()) {
         return Some(&PART);
@@ -319,6 +323,10 @@ fn heard(attribute: &Given) -> Result<(Given, Option<Rule>), Refusal> {
             // modified by the client via the Add Attribute or Modify
             // Attribute operations".
             limits.count = Some(limits.total);
+            if limits.total < 0 || limits.unit.known().is_none() {
+                let why = "Usage Limits have a total of 0 or more and a known unit";
+                return Err(refusal(ResultReason::InvalidAttributeValue, why));
+            }
         }
         Given::Name(name) if name.name_type.known().is_none() => {
             let why = "unknown Name Type";
@@ -357,7 +365,9 @@ fn as_kept(attribute: &Given) -> (Given, Option<Tag>) {
 /// does not know.
 pub(super) fn sought(attribute: &Given) -> Result<(Condition, Option<i64>), Refusal> {
     let (attribute, tag) = as_kept(attribute);
-    if !matches!(attribute, Given::Vendor(_)) && tag.and_then(rule).is_none() {
+    if let Given::Vendor(vendor) = &attribute {
+        vendor_id(&vendor.vendor_identification)?;
+    } else if tag.and_then(rule).is_none() {
         let name = tag.map_or("of an unknown tag", Enumeration::name);
         let why = format!("this server keeps no attribute {name} to search by");
         return Err(refusal(ResultReason::InvalidAttribute, why));
@@ -380,6 +390,9 @@ pub(super) fn sought(attribute: &Given) -> Result<(Condition, Option<i64>), Refu
         _ => None,
     };
     let matches = match row.key {
+        // The type of a vendor attribute is the client's, and no table's:
+        // an Integer 1 is not a Boolean true.
+        _ if matches!(attribute, Given::Vendor(_)) && date.is_none() => Match::Whole(row.value),
         SearchKey::Text(text) => Match::Text(text),
         SearchKey::Number(number) => Match::Number(number),
         _ => Match::Whole(row.value),
@@ -388,17 +401,23 @@ pub(super) fn sought(attribute: &Given) -> Result<(Condition, Option<i64>), Refu
     Ok((Condition { name, matches }, date))
 }
 
-/// A *Vendor Attribute* a client may give (KMIP 2.1, section 4.60): its
-/// *Vendor Identification* is made of letters, digits, `_` and `.`, is
-/// not `y`, which is the server's, and it has a value.
-fn vendor_rules(vendor: &VendorAttribute) -> Result<(), Refusal> {
-    let id = &vendor.vendor_identification;
+/// A *Vendor Identification* is made of letters, digits, `_` and `.` (KMIP
+/// 2.1, section 4.60), wherever a client gives one: with a `:` in it, it
+/// would be the name of the row of another attribute.
+fn vendor_id(id: &str) -> Result<(), Refusal> {
     let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
     if id.is_empty() || !id.chars().all(allowed) {
         let why = "a Vendor Identification is made of letters, digits, '_' and '.'";
         return Err(refusal(ResultReason::InvalidAttributeValue, why));
     }
-    if id == "y" {
+    Ok(())
+}
+
+/// A *Vendor Attribute* a client may give: its *Vendor Identification* is
+/// not `y`, which is the server's, and it has a value.
+fn vendor_rules(vendor: &VendorAttribute) -> Result<(), Refusal> {
+    vendor_id(&vendor.vendor_identification)?;
+    if vendor.vendor_identification == "y" {
         let why = "the attributes of the Vendor Identification 'y' are the server's";
         return Err(refusal(ResultReason::AttributeReadOnly, why));
     }
@@ -476,6 +495,9 @@ fn row_name(attribute: &Given) -> String {
         Given::Vendor(vendor) => {
             format!("{}:{}", vendor.vendor_identification, vendor.attribute_name)
         }
+        // Of every kind, and also one that names its object by its name,
+        // which is not kept as a Link of 2.1.
+        link if link.as_link().is_some() => Tag::Link.name().to_owned(),
         other => other
             .tag()
             .known()
@@ -929,6 +951,40 @@ mod tests {
             })
         };
         assert_eq!(given(&[limits(Some(3))]).unwrap(), [limits(Some(16))]);
+        // A total below zero, and a unit nobody knows, count nothing.
+        let wrong = [
+            (-5, UsageLimitsUnit::Byte.into()),
+            (16, kmipkit::protocol::Enumerated::Unknown(0x8000_0001)),
+        ];
+        for (total, unit) in wrong {
+            let limits = Given::UsageLimits(UsageLimits {
+                total,
+                count: None,
+                unit,
+            });
+            assert_eq!(
+                reason(given(&[limits])),
+                ResultReason::InvalidAttributeValue
+            );
+        }
+    }
+
+    #[test]
+    fn a_vendor_attribute_is_searched_with_its_type_and_by_a_name_that_can_be() {
+        let vendor = |id: &str, name: &str, value| {
+            Given::Vendor(VendorAttribute {
+                vendor_identification: id.to_owned(),
+                attribute_name: name.to_owned(),
+                attribute_value: Some(value),
+            })
+        };
+        let asked = |value| sought(&vendor("x", "v", value)).unwrap().0.matches;
+        assert_ne!(asked(Value::Boolean(true)), asked(Value::Integer(1)));
+        assert_eq!(asked(Value::DateTime(1)), Match::Number(1));
+        assert_eq!(
+            reason(sought(&vendor("x:a", "b", Value::Integer(1)))),
+            ResultReason::InvalidAttributeValue
+        );
     }
 
     #[test]

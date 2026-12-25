@@ -55,6 +55,7 @@ fn responder(operations: Box<dyn Operations>) -> Responder {
     Responder {
         limits,
         max_batch_items: 8,
+        max_response_bytes: 16 * 1024 * 1024,
         permissions: Box::new(permissions),
         operations,
         run: 0xA5E8_3842,
@@ -689,6 +690,14 @@ fn a_response_is_never_larger_than_the_client_asked() {
         for size in [0, -1, i32::MIN, 64] {
             batch.header.maximum_response_size = Some(size);
             assert_eq!(reasons(&send(&door, &batch)), [too_large]);
+        }
+
+        // Nor than this server answers, whatever the client asks.
+        let mut short = responder(Box::new(NoOperations));
+        short.max_response_bytes = two as usize - 1;
+        for size in [None, Some(i32::MAX)] {
+            batch.header.maximum_response_size = size;
+            assert_eq!(reasons(&send(&short, &batch)), [None, too_large, None]);
         }
     }
 }

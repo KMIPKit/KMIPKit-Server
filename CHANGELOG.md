@@ -394,6 +394,33 @@ released yet.
 - The audit trail has a line for each item of a request that is refused
   whole, and for a change that waited for another until its time ended. An
   answer that did not fit is no longer written as a success.
+- **An object has 1000 attributes at most, and 1 MiB of them; a response has
+  16 MiB; a *Locate* names 64 attributes** (decision 0060). Four settings,
+  `objects.max_attributes`, `objects.max_attribute_bytes`,
+  `limits.max_response_bytes` and `locate.maximum_attributes`. One request
+  could make two thousand million comparisons, ask for more memory than the
+  server has, or leave PostgreSQL without an answer for anybody.
+- In KMIP 3.0 a *Set Attribute* or a *Modify Attribute* of one kind of link
+  put it in the place of a link of another kind, such as the one from a public
+  key to its private key.
+- A *Vendor Identification* with a character it cannot have is refused also in
+  a *Delete Attribute*, an *Adjust Attribute* and a *Locate*. With a `:` in it,
+  it reached the attribute of another name.
+- *Locate* tells the types of a vendor attribute apart: an *Integer* 1 is not
+  a *Boolean* true.
+- *Register* refuses a *Cryptographic Length* below 1 and an unknown
+  *Cryptographic Algorithm* where it does not read them in the object,
+  *Cryptographic Domain Parameters* of what is not half of a key pair, two
+  values of an attribute that has one, and a certificate with a name that has
+  a zero byte, whose attribute was lost without a word.
+- *Usage Limits* with a total below zero or an unknown unit are refused. An
+  *Adjust Attribute* of a date the object does not have is *Invalid Data
+  Type*: it was counted from 1970, and could make a key Active.
+- *Query* answers the types of object of the server (*Query Objects*), and
+  says that it takes long data also with a backend that signs or makes MACs
+  and does not encrypt.
+- A response that had a key or the data of a client left copies in memory that
+  were not erased.
 - **The report of the checker says what it is, and what it is not**
   (decision 0041, [`docs/plugin-report.md`](docs/plugin-report.md)). Its
   first line has the checker and its version, the plugin, its version and

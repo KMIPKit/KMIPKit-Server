@@ -792,3 +792,43 @@ fn a_change_the_catalogue_does_not_save_is_finished_by_the_task() {
     assert_eq!(open(&lab.phases()), 0);
     lab.settled();
 }
+
+#[test]
+fn an_object_has_so_many_attributes_and_so_many_bytes_of_them() {
+    let settings = Settings {
+        most_attributes: 40,
+        most_attribute_bytes: 4096,
+        locate_most_attributes: 3,
+        ..Settings::default()
+    };
+    let lab = Lab::with(FakePlugin::new(), settings);
+    let limit = ResultReason::ServerLimitExceeded;
+    let groups = |count: usize| -> Vec<Attribute> {
+        let group = |number| Attribute::ObjectGroup(format!("group {number}"));
+        (0..count).map(group).collect()
+    };
+    // When it is made, and when it is searched for.
+    assert_eq!(lab.create_with(Version::V2_1, groups(41)), Err(limit));
+    let large = vendor("large", &"a".repeat(4096));
+    assert_eq!(
+        lab.create_with(Version::V2_1, vec![large.clone()]),
+        Err(limit)
+    );
+    let search = |count| lab.locate_as("lab", Version::V2_1, &locate_request(groups(count)));
+    assert_eq!(search(4), Err(limit));
+    assert_eq!(search(3), Ok((Vec::new(), Some(0))));
+    // And one by one, until there are too many; one that goes makes room.
+    let id = lab.create_with(Version::V2_1, vec![]).unwrap();
+    let change = |change| lab.change_as("lab", Version::V2_1, &id, change);
+    assert_eq!(change(Change::Add(large)), Err(limit));
+    let refused = groups(41)
+        .into_iter()
+        .position(|group| change(Change::Add(group)) == Err(limit))
+        .unwrap();
+    let had = lab.attributes(Version::V2_1, &id);
+    let group = |number: usize| Attribute::ObjectGroup(format!("group {number}"));
+    assert!(had.contains(&group(refused - 1)) && !had.contains(&group(refused)));
+    change(Change::Delete(Some(group(0)), None)).unwrap();
+    change(Change::Add(group(refused))).unwrap();
+    lab.settled();
+}

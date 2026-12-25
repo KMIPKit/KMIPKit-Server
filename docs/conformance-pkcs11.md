@@ -255,10 +255,10 @@ server does not have, and says so.
 
 | Configuration | Checks | Pass | Pass, flexible only | Server refuses | Library error | Wrong result | Not in this version | Transport error |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2.0 TTLV/TLS | 629 | 213 | 0 | 330 | 1 | 20 | 65 | 0 |
-| 2.1 TTLV/TLS | 629 | 213 | 0 | 358 | 1 | 20 | 37 | 0 |
-| 3.0 TTLV/TLS | 629 | 205 | 0 | 385 | 1 | 29 | 9 | 0 |
-| **Total** | 1887 | 631 | 0 | 1073 | 3 | 69 | 111 | 0 |
+| 2.0 TTLV/TLS | 629 | 216 | 0 | 330 | 1 | 17 | 65 | 0 |
+| 2.1 TTLV/TLS | 629 | 216 | 0 | 358 | 1 | 17 | 37 | 0 |
+| 3.0 TTLV/TLS | 629 | 208 | 0 | 385 | 1 | 26 | 9 | 0 |
+| **Total** | 1887 | 640 | 0 | 1073 | 3 | 60 | 111 | 0 |
 
 *Flexible only*: it passed with an option of the library for servers that
 depart from the standard. *Not in this version*: that version of KMIP does
@@ -287,8 +287,6 @@ says of each what it expected; run it to read it.
 | Never Extractable / set by the server: Never Extractable after Create (AES-256) | 2.0, 2.1, 3.0 |
 | Profile Information / returned by Query Profiles | 2.0, 2.1, 3.0 |
 | Quantum Safe: AES-128 for 13 years is refused (QS-M-2) / Protection Level High, Protection Period 409968000 seconds, Quantum Safe true | 2.0, 2.1, 3.0 |
-| Query / operations, objects, server information | 2.0, 2.1, 3.0 |
-| Query Objects: only object types of the version / the answer in this version | 2.0, 2.1, 3.0 |
 | RNG Parameters / returned by Query RNGs | 2.0, 2.1, 3.0 |
 | RSA Public Key: PKCS#1 / the default format of Get | 2.0, 2.1, 3.0 |
 | Revoke / Cessation of Operation | 3.0 |
