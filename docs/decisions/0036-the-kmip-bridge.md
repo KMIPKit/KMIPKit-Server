@@ -145,4 +145,5 @@ None is new. `kmipkit`, `openssl` and `serde_json` were in the build.
   creation three at least.
 - Without the other server no key can be used. What only the catalogue answers
   goes on.
-- What this server can do depends on the other.
+- What this server can do depends on the other. The page
+  [`conformance-kmip.md`](../conformance-kmip.md) is with Cosmian KMS 5.30.0.

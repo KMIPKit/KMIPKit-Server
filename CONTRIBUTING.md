@@ -140,7 +140,9 @@ It is the program of `cargo build -p kmipkit-plugin-software-process`
 [`docs/conformance-pkcs11.md`](docs/conformance-pkcs11.md), with its own cases
 expected to fail, in `conformance/pkcs11/`. Its lab needs a PKCS#11 token: CI
 has SoftHSM, and its log has the page when it is not the one that was
-committed.
+committed. **With the KMIP bridge** it is
+[`docs/conformance-kmip.md`](docs/conformance-kmip.md), with `conformance/kmip/`,
+and its lab needs a Cosmian KMS.
 
 `git config core.hooksPath .githooks` turns on a hook that runs the first
 two before each push.

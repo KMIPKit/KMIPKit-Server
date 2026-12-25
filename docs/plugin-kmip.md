@@ -10,11 +10,14 @@ permissions, its audit trail, KMIP 3.0.
 
 | | Tried | Not tried |
 |---|---|---|
-| Cosmian KMS 5.30.0 | The whole checker of the contract and the tests of the bridge. In the continuous integration | |
+| Cosmian KMS 5.30.0 | The whole checker of the contract, the tests of the bridge, the journal cut at each step and the OASIS cases. In the continuous integration | |
 | Utimaco ESKM 8.54.9 | The spike this bridge comes from: eleven checks of contract 0.1 | **This bridge**: its pairs, signatures and MACs. [How](#with-an-eskm) |
-| Another server | | Any other |
+| Another server | This one, as the server at the other side: lost answers, silence, wrong certificates, keys that change there | Any other |
 | A server of KMIP 3.0 alone | | It does not open: the bridge speaks 2.1 and 2.0 |
 | Many keys | | A server with thousands of keys. [See below](#limits) |
+
+[`conformance-kmip.md`](conformance-kmip.md) has the OASIS cases and the
+battery of KMIPKit with this bridge.
 
 **Before a server that matters**, play the checker against it with a user that
 has no keys: `kmipkit-server check-plugin` makes keys and destroys them
@@ -200,21 +203,27 @@ The detail, in the log of this server, has what the other one said.
 
 ```sh
 cargo test -p kmipkit-plugin-kmip
+cargo test -p kmipkit-server-core --test bridge
 ```
 
-needs nothing. Those against a server of others are ignored without one. They make keys and
+The first needs nothing. The second needs a PostgreSQL
+([`catalogue.md`](catalogue.md)), and has another server of this project at the
+other side, which loses answers, goes silent and shows wrong certificates.
+
+Those against a server of others are ignored without one. They make keys and
 destroy them, and say so if one is left:
 
 ```sh
 export KMIPKIT_BRIDGE_SETTINGS='{"host": "...", "server_ca_file": "...",
     "certificate_file": "...", "key_file": "...", "profile": "..."}'
 cargo test -p kmipkit-plugin-kmip --test server -- --ignored --nocapture --test-threads=1
+cargo test -p kmipkit-server-core --test bridge -- --ignored --nocapture
 ```
 
 ### With an ESKM
 
 By hand: it is a machine, and not in the continuous integration. The same
-command, with `"profile": "utimaco_eskm/8.54.9"` and a user of the ESKM that
+commands, with `"profile": "utimaco_eskm/8.54.9"` and a user of the ESKM that
 has no keys.
 
 **The check of the signatures is expected to fail with it**, where a digest is

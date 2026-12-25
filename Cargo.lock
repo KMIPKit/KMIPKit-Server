@@ -638,7 +638,9 @@ version = "0.1.0"
 dependencies = [
  "kmipkit",
  "kmipkit-plugin",
+ "kmipkit-plugin-check",
  "kmipkit-plugin-fake",
+ "kmipkit-plugin-kmip",
  "kmipkit-server-core",
  "kmipkit-server-grpc",
  "kmipkit-server-postgres",
