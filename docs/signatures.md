@@ -95,7 +95,7 @@ agree.
 | | What is needed | If it is not said |
 |---|---|---|
 | RSA | *Hashing Algorithm* and *Padding Method* (*PKCS1 v1.5* or *PSS*) | *Bad Cryptographic Parameters* |
-| RSA with PSS | *Mask Generator*, its *Hashing Algorithm* and the *Salt Length* | **To sign:** MGF1 with the hash of the data, and a salt as long as that hash. **To verify:** they are found in the signature; but the hash of the mask is that of the data if `signatures.verify_sha1` is `false` |
+| RSA with PSS | *Mask Generator*, its *Hashing Algorithm* and the *Salt Length* | **To sign:** MGF1 with the hash of the data, and a salt as long as that hash. **To verify:** the salt is found in the signature, and the hash of the mask is tried with that of the data and with SHA-1, or with that of the data alone if `signatures.verify_sha1` is `false`. A mask with any other hash has to be said: without it the signature is *Invalid* |
 | EC | *Hashing Algorithm*. The *Cryptographic Algorithm* may be `EC` or `ECDSA` | *Bad Cryptographic Parameters* |
 
 - **This is not the default KMIP writes for PSS**, which is a mask with
