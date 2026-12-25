@@ -6,10 +6,10 @@ use std::time::Instant;
 use kmipkit_plugin::kmipkit::spec::{CryptographicAlgorithm, ProtectionStorageMask};
 use kmipkit_plugin::{
     Backend, BackendError, CONTRACT, Call, Capabilities, Config, Context, ContractVersion,
-    Destroyed, ErrorKind, Health, KeyClass, KeyFacts, KeyRef, ObjectId, Plugin, PluginInfo,
-    Storage, Support,
+    Destroyed, ErrorKind, Health, KeyClass, KeyFacts, KeyRef, LoadedLibrary, ObjectId, Plugin,
+    PluginInfo, Storage, Support,
 };
-use kmipkit_plugin_check::{Outcome, Report, check};
+use kmipkit_plugin_check::{Options, Outcome, Report, check, check_with};
 use kmipkit_plugin_fake::{FakePlugin, Fault};
 
 fn run(plugin: &dyn Plugin) -> Report {
@@ -52,22 +52,29 @@ fn only_creates() -> Capabilities {
 }
 
 #[test]
-fn the_fake_passes_the_thirteen_checks_and_none_is_skipped() {
+fn the_fake_passes_the_fourteen_checks_and_none_is_skipped() {
     let report = run(&FakePlugin::new());
     assert!(report.passed(), "{report}");
-    assert_eq!(report.checks.len(), 13);
+    assert_eq!(report.checks.len(), 14);
     assert!(skipped(&report).is_empty(), "{report}");
-    for check in &report.checks {
+    for check in &report.checks[..13] {
         assert_eq!(check.outcome, Outcome::Passed, "{report}");
         assert_eq!(check.notes, Vec::<String>::new(), "{report}");
     }
+    // The last one says how much it read, and what it cannot read.
+    let [read] = &report.checks[13].notes[..] else {
+        panic!("{report}")
+    };
+    assert!(read.ends_with("answers were read; the log of the plugin was not"));
+    let errors: u32 = read.split(' ').next().unwrap().parse().unwrap();
+    assert!(errors > 30, "{read}");
     assert_eq!(report.contract, CONTRACT);
 
     let text = report.to_string();
     let first = text.lines().next().unwrap();
     assert!(first.contains("contract 0.2:"), "{text}");
     assert!(first.contains("the plugin fake"), "{text}");
-    assert!(text.ends_with("13 passed, 0 failed, 0 skipped"), "{text}");
+    assert!(text.ends_with("14 passed, 0 failed, 0 skipped"), "{text}");
 }
 
 #[test]
@@ -87,7 +94,7 @@ fn the_report_says_what_was_skipped_because_it_is_not_declared() {
     ] {
         assert!(text.contains(why), "{why}: {text}");
     }
-    assert!(text.ends_with("7 passed, 0 failed, 6 skipped"), "{text}");
+    assert!(text.ends_with("8 passed, 0 failed, 6 skipped"), "{text}");
 }
 
 #[test]
@@ -126,44 +133,206 @@ fn a_backend_that_keeps_the_key_in_the_reference_is_not_asked_to_forget_it() {
     );
 }
 
+/// The ways of being wrong, each with the check that catches it and what
+/// that check says. `docs/contract-checks.md` names them by the promise they
+/// break.
+const FAULTS: &[(Fault, u8, &str)] = &[
+    (Fault::ShortRandom, 1, "32 bytes"),
+    (Fault::ExportsWhatStays, 1, "extractable: false"),
+    (Fault::ExportsOtherBytes, 1, "did not give back the bytes"),
+    (Fault::HidesKept, 1, "do not show the new usage"),
+    (Fault::SettingsAsInternal, 1, "BadSettings"),
+    (Fault::CapabilitiesChange, 1, "closed and opened again"),
+    (Fault::DeclaresWhatItLacks, 1, "which is declared"),
+    // Nothing refuses a request that is too large, either.
+    (Fault::Unwrapped, 1, "one more than max_message_bytes"),
+    (Fault::FactsDiffer, 2, "describe_key gives"),
+    (Fault::HidesKept, 2, "do not show the one it was given"),
+    (Fault::SaysExtractable, 2, "its facts say it is extractable"),
+    (Fault::WrongDigest, 2, "SHA-256"),
+    (Fault::ForgetsOnClose, 3, "closed and opened again"),
+    (Fault::HugeReference, 3, "this one has 65537"),
+    (Fault::RefreshKillsOld, 3, "with the old reference"),
+    (Fault::FindsNothing, 4, "finds 0 keys"),
+    (Fault::DuplicatesOnRepeat, 4, "created a second key"),
+    (Fault::SecondDestroyFails, 5, "destroyed already"),
+    (Fault::FindsDestroyed, 5, "find_key finds, by its label,"),
+    (Fault::UsesDestroyed, 5, "export_key of a destroyed key"),
+    (
+        Fault::DecryptsWrong,
+        6,
+        "did not give back what was encrypted",
+    ),
+    (Fault::KeepsItsIv, 6, "did not give the IV it chose"),
+    (Fault::SameIvTwice, 6, "chose the same IV"),
+    (Fault::TagAtTheEnd, 6, "apart from the ciphertext"),
+    (Fault::IgnoresTag, 6, "a tag with a bit changed"),
+    (Fault::AnyStreamReference, 6, "that had ended"),
+    (Fault::BreaksPieces, 6, "what was encrypted in pieces"),
+    (Fault::Unwrapped, 7, "MustUnderstand"),
+    (Fault::IgnoresDeadline, 8, "after its deadline"),
+    (Fault::DestroysLate, 8, "destroy_key, after its deadline,"),
+    (Fault::AnswersLate, 8, "describe_key, after its deadline,"),
+    (Fault::RefusesAndCreates, 8, "left a key in the backend"),
+    (Fault::SlowWhenLate, 8, "to return"),
+    (Fault::HidesKept, 9, "a new key is Pre-Active"),
+    (Fault::AnyStateChange, 9, "WrongState"),
+    (Fault::DeactivateDoesNothing, 9, "was deactivated"),
+    (Fault::RevokeAlwaysCompromises, 9, "was revoked as superseded"),
+    (Fault::UsesAnyState, 9, "Pre-Active"),
+    (Fault::ListStopsEarly, 10, "0 times"),
+    (Fault::OneCallAtATime, 11, "at the same time"),
+    (
+        Fault::SignsWithoutDer,
+        12,
+        "does not verify with the public key",
+    ),
+    (Fault::SignsAnyDigest, 12, "a digest of 20 bytes"),
+    (Fault::AnySignatureIsValid, 12, "a bit changed is not valid"),
+    (Fault::PairWithoutPublic, 12, "have no public key"),
+    (Fault::SaysExtractable, 12, "its facts say it is extractable"),
+    (Fault::FindsNothing, 12, "finds 0 keys"),
+    (Fault::ExportsOtherBytes, 12, "did not give back the PKCS#8"),
+    (Fault::AnyMacIsValid, 13, "a bit changed is not valid"),
+    (Fault::WrongMac, 13, "is not the one OpenSSL makes"),
+    (
+        Fault::SettingsInError,
+        14,
+        "the error of open shows a secret of the settings, as it is",
+    ),
+    (
+        Fault::MaterialInError,
+        14,
+        "the error of import_key shows the material of an imported key, in hexadecimal",
+    ),
+    (
+        Fault::DataInError,
+        14,
+        "the error of crypt shows the data of a call, in hexadecimal",
+    ),
+    (
+        Fault::MaterialInFacts,
+        14,
+        "the answer of import_key shows the material of an imported key, in hexadecimal",
+    ),
+];
+
 /// Each way of being wrong is caught by its check, and by no other.
 #[test]
 fn each_fault_fails_its_check() {
-    let faults = [
-        (Fault::ShortRandom, 1, "32 bytes"),
-        (Fault::SettingsAsInternal, 1, "BadSettings"),
-        (Fault::FactsDiffer, 2, "describe_key gives"),
-        (Fault::ForgetsOnClose, 3, "closed and opened again"),
-        (Fault::DuplicatesOnRepeat, 4, "created a second key"),
-        (Fault::SecondDestroyFails, 5, "destroyed already"),
-        (
-            Fault::DecryptsWrong,
-            6,
-            "did not give back what was encrypted",
-        ),
-        (Fault::Unwrapped, 7, "MustUnderstand"),
-        (Fault::IgnoresDeadline, 8, "after its deadline"),
-        (Fault::AnyStateChange, 9, "WrongState"),
-        (Fault::ListStopsEarly, 10, "0 times"),
-        (Fault::OneCallAtATime, 11, "at the same time"),
-        (
-            Fault::SignsWithoutDer,
-            12,
-            "does not verify with the public key",
-        ),
-        (Fault::SignsAnyDigest, 12, "a digest of 20 bytes"),
-        (Fault::AnySignatureIsValid, 12, "a bit changed is not valid"),
-        (Fault::AnyMacIsValid, 13, "a bit changed is not valid"),
-    ];
-    for (fault, number, why) in faults {
+    for fault in Fault::ALL {
+        let caught: Vec<_> = FAULTS.iter().filter(|(one, ..)| *one == fault).collect();
+        assert!(!caught.is_empty(), "no check is tried with {fault:?}");
         let report = run(&FakePlugin::new().with_fault(fault));
-        assert!(!report.passed(), "{fault:?}: {report}");
-        assert_eq!(failed(&report), [number], "{fault:?}: {report}");
-        let Outcome::Failed(reason) = &report.checks[usize::from(number) - 1].outcome else {
-            unreachable!()
-        };
-        assert!(reason.contains(why), "{fault:?}: {reason}");
+        let numbers: Vec<u8> = caught.iter().map(|(_, number, _)| *number).collect();
+        assert_eq!(failed(&report), numbers, "{fault:?}: {report}");
+        for (_, number, why) in caught {
+            let Outcome::Failed(reason) = &report.checks[usize::from(*number) - 1].outcome else {
+                unreachable!()
+            };
+            assert!(reason.contains(why), "{fault:?}: {reason}");
+        }
     }
+}
+
+/// The page of the promises names every fault, and no fault that is not.
+#[test]
+fn the_page_of_the_promises_names_every_fault() {
+    let page = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/contract-checks.md");
+    let page = std::fs::read_to_string(page).unwrap();
+    for fault in Fault::ALL {
+        assert!(page.contains(&format!("`{fault:?}`")), "{fault:?}");
+    }
+    // And each row that names one names the check that catches it.
+    for (fault, number, _) in FAULTS {
+        let row = |line: &&str| line.contains(&format!("`{fault:?}`"));
+        let checks = |line: &str| line.split('|').nth(2).unwrap_or_default().to_owned();
+        let said = page.lines().filter(row).map(checks);
+        let numbers: Vec<String> = said.flat_map(|cell| numbers_of(&cell)).collect();
+        assert!(numbers.contains(&number.to_string()), "{fault:?}, {number}");
+    }
+}
+
+/// The numbers of a cell of the page: "1, 12" is 1 and 12.
+fn numbers_of(cell: &str) -> Vec<String> {
+    let numbers = cell.split(|letter: char| !letter.is_ascii_digit());
+    numbers.filter(|number| !number.is_empty()).map(str::to_owned).collect()
+}
+
+#[test]
+fn a_library_is_declared_with_the_hash_of_its_file() {
+    let me = std::env::current_exe().unwrap();
+    let file = std::fs::read(&me).unwrap();
+    let right = openssl::sha::sha256(&file);
+    let declares = |sha256: [u8; 32], path: &str| {
+        let mut capabilities = FakePlugin::full_capabilities();
+        capabilities.loaded = vec![LoadedLibrary {
+            path: path.to_owned(),
+            sha256,
+        }];
+        run(&FakePlugin::new().with_capabilities(capabilities))
+    };
+    let me = me.to_str().unwrap();
+    let report = declares(right, me);
+    assert!(report.passed(), "{report}");
+    assert!(report.checks[0].notes.is_empty(), "{report}");
+
+    let report = declares([7; 32], me);
+    assert_eq!(failed(&report), [1], "{report}");
+    assert!(report.to_string().contains("a SHA-256 that is not the one"));
+
+    // One the checker cannot read is said, and fails nothing.
+    let report = declares(right, "/nowhere/libvendor.so");
+    assert!(report.passed(), "{report}");
+    assert!(report.checks[0].notes[0].contains("was not read"), "{report}");
+}
+
+/// A backend with no key, which says its PIN when it is asked how it is.
+struct Talks;
+
+impl Backend for Talks {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::new(Storage::Resident, ProtectionStorageMask::SOFTWARE, 1, 1)
+    }
+    fn health(&self, _: Instant) -> Health {
+        Health::Degraded("the token took the PIN 4711 late".to_owned())
+    }
+    fn describe_key(
+        &self,
+        _: &Context<'_>,
+        _: &ObjectId,
+        _: &KeyRef,
+    ) -> Result<KeyFacts, BackendError> {
+        Err(BackendError::new(ErrorKind::Unavailable, "no key"))
+    }
+    fn destroy_key(
+        &self,
+        _: &Context<'_>,
+        _: &ObjectId,
+        _: &KeyRef,
+    ) -> Result<Destroyed, BackendError> {
+        Ok(Destroyed::Now)
+    }
+}
+
+#[test]
+fn a_secret_of_the_settings_that_the_author_names_is_looked_for() {
+    let plugin = Broken {
+        contract: CONTRACT,
+        open: || Ok(kmipkit_plugin::checked(Box::new(Talks))),
+    };
+    let report = run(&plugin);
+    assert!(report.passed(), "{report}");
+
+    let mut options = Options::default();
+    options.secrets.push("4711".to_owned().into());
+    let report = check_with(&plugin, &Config::new("{}"), &options);
+    assert_eq!(failed(&report), [14], "{report}");
+    let said = "the answer of health shows a secret of the settings, as it is";
+    assert!(report.to_string().contains(said), "{report}");
+    // The report does not repeat it.
+    assert!(!report.to_string().contains("4711"), "{report}");
+    assert!(!format!("{options:?}").contains("4711"));
 }
 
 #[test]
@@ -253,7 +422,7 @@ fn all_fail_with(plugin: &Broken, why: &str) {
     let report = run(plugin);
     assert_eq!(
         failed(&report),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
         "{report}"
     );
     assert!(report.to_string().contains(why), "{report}");
@@ -315,5 +484,5 @@ fn a_backend_that_panics_fails_the_check_and_not_the_checker() {
             .contains("the plugin panicked: a defect of the plugin"),
         "{report}"
     );
-    assert_eq!(report.checks.len(), 13);
+    assert_eq!(report.checks.len(), 14);
 }

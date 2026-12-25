@@ -58,11 +58,11 @@ use std::time::{Duration, Instant};
 
 use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::kmipkit::protocol::Enumerated;
-use kmipkit_plugin::kmipkit::protocol::attributes::{Attribute, CryptographicParameters};
+use kmipkit_plugin::kmipkit::protocol::attributes::{Attribute, CryptographicParameters, Digest};
 use kmipkit_plugin::kmipkit::spec::{
-    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, HashingAlgorithm, Mask,
-    MaskGenerator, PaddingMethod, ProtectionStorageMask, RecommendedCurve, RevocationReasonCode,
-    State, Tag,
+    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, HashingAlgorithm,
+    KeyFormatType, Mask, MaskGenerator, PaddingMethod, ProtectionStorageMask, RecommendedCurve,
+    RevocationReasonCode, State, Tag,
 };
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, Call, Capabilities, Config, Context, CreateKey,
@@ -131,6 +131,127 @@ pub enum Fault {
     AnySignatureIsValid,
     /// Any MAC is right (13).
     AnyMacIsValid,
+    /// What the backend declares is different each time it is opened (1).
+    CapabilitiesChange,
+    /// AES keys of 192 bits are declared, and none is made (1).
+    DeclaresWhatItLacks,
+    /// The digest of a key is that of other bytes (2).
+    WrongDigest,
+    /// A reference has more than 64 KiB (3).
+    HugeReference,
+    /// `find_key` still finds a key that was destroyed (5).
+    FindsDestroyed,
+    /// A key that was destroyed is still exported and used (5).
+    UsesDestroyed,
+    /// The IV the backend chose is not in the answer (6).
+    KeepsItsIv,
+    /// The IV the backend chooses is always the same (6).
+    SameIvTwice,
+    /// The tag is at the end of the ciphertext, and not apart (6).
+    TagAtTheEnd,
+    /// A tag that does not verify decrypts all the same (6).
+    IgnoresTag,
+    /// A reference of long data that nobody gave begins long data (6).
+    AnyStreamReference,
+    /// `destroy_key` destroys after its deadline (8).
+    DestroysLate,
+    /// `describe_key` answers after its deadline (8).
+    AnswersLate,
+    /// `Deactivate` is accepted, and changes nothing (9).
+    DeactivateDoesNothing,
+    /// A `Revoke` compromises the key, whatever its reason (9).
+    RevokeAlwaysCompromises,
+    /// A key is used in any state (9).
+    UsesAnyState,
+    /// The error of `open` shows the settings it was given (14).
+    SettingsInError,
+    /// The error of `import_key` shows the material it was given (14).
+    MaterialInError,
+    /// The error of a tag that does not verify shows the tag and the clear
+    /// data (14).
+    DataInError,
+    /// The name of a key for people is its material (14).
+    MaterialInFacts,
+    /// `export_key` gives a key that was made to stay (1).
+    ExportsWhatStays,
+    /// `export_key` gives other bytes than the key has (1, 12).
+    ExportsOtherBytes,
+    /// The facts of a key do not show the attributes the backend keeps (1,
+    /// 2, 9).
+    HidesKept,
+    /// After `refresh_ref`, the old reference is good no more (3).
+    RefreshKillsOld,
+    /// `find_key` finds no key (4, 12).
+    FindsNothing,
+    /// A creation that arrives after its deadline is refused, and the key
+    /// is made all the same (8).
+    RefusesAndCreates,
+    /// The facts of a key pair have no public key (12).
+    PairWithoutPublic,
+    /// A MAC has a bit changed (13).
+    WrongMac,
+    /// The facts of every key say that it may leave (2, 12).
+    SaysExtractable,
+    /// A piece of long data in the middle is not encrypted: zeros come
+    /// back (6).
+    BreaksPieces,
+    /// A creation that arrives after its deadline is refused, two seconds
+    /// later (8).
+    SlowWhenLate,
+}
+
+impl Fault {
+    /// Every fault there is: a test of the checker goes through them, so
+    /// that none is left without a check that notices it.
+    pub const ALL: [Fault; 47] = [
+        Fault::ShortRandom,
+        Fault::SettingsAsInternal,
+        Fault::FactsDiffer,
+        Fault::ForgetsOnClose,
+        Fault::DuplicatesOnRepeat,
+        Fault::SecondDestroyFails,
+        Fault::DecryptsWrong,
+        Fault::Unwrapped,
+        Fault::IgnoresDeadline,
+        Fault::AnyStateChange,
+        Fault::ListStopsEarly,
+        Fault::OneCallAtATime,
+        Fault::SignsWithoutDer,
+        Fault::SignsAnyDigest,
+        Fault::AnySignatureIsValid,
+        Fault::AnyMacIsValid,
+        Fault::CapabilitiesChange,
+        Fault::DeclaresWhatItLacks,
+        Fault::WrongDigest,
+        Fault::HugeReference,
+        Fault::FindsDestroyed,
+        Fault::UsesDestroyed,
+        Fault::KeepsItsIv,
+        Fault::SameIvTwice,
+        Fault::TagAtTheEnd,
+        Fault::IgnoresTag,
+        Fault::AnyStreamReference,
+        Fault::DestroysLate,
+        Fault::AnswersLate,
+        Fault::DeactivateDoesNothing,
+        Fault::RevokeAlwaysCompromises,
+        Fault::UsesAnyState,
+        Fault::SettingsInError,
+        Fault::MaterialInError,
+        Fault::DataInError,
+        Fault::MaterialInFacts,
+        Fault::ExportsWhatStays,
+        Fault::ExportsOtherBytes,
+        Fault::HidesKept,
+        Fault::RefreshKillsOld,
+        Fault::FindsNothing,
+        Fault::RefusesAndCreates,
+        Fault::PairWithoutPublic,
+        Fault::WrongMac,
+        Fault::SaysExtractable,
+        Fault::BreaksPieces,
+        Fault::SlowWhenLate,
+    ];
 }
 
 /// The fake plugin. It holds the keys; the backends it opens share them.
@@ -242,7 +363,11 @@ impl Plugin for FakePlugin {
                 Some(Fault::SettingsAsInternal) => ErrorKind::Internal,
                 _ => ErrorKind::BadSettings,
             };
-            return Err(error(kind, "the fake has no setting: write {}"));
+            let mut detail = "the fake has no setting: write {}".to_owned();
+            if self.fault == Some(Fault::SettingsInError) {
+                detail = format!("{detail}, not {}", config.settings.as_str());
+            }
+            return Err(error(kind, detail));
         }
         if !self.info().contract.contains(&config.core) {
             return Err(error(
@@ -250,9 +375,15 @@ impl Plugin for FakePlugin {
                 format!("the fake does not speak contract {}", config.core),
             ));
         }
+        let mut capabilities = self.capabilities.clone();
+        if self.fault == Some(Fault::CapabilitiesChange) {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store.opened += 1;
+            capabilities.max_message_bytes += store.opened;
+        }
         let backend = Box::new(FakeBackend {
             store: Arc::clone(&self.store),
-            capabilities: self.capabilities.clone(),
+            capabilities,
             fault: self.fault,
             busy: Mutex::new(()),
         });
@@ -285,6 +416,14 @@ struct Store {
     streams: HashMap<u64, Stream>,
     /// Long data to sign, to verify or to make a MAC of.
     held: HashMap<u64, Held>,
+    /// The keys a fault kept when they were destroyed, and whether they are
+    /// still used.
+    graves: BTreeMap<u64, Key>,
+    haunted: bool,
+    /// How many times a backend was opened, for a fault that counts them.
+    opened: u32,
+    /// The keys whose first reference a fault made stale.
+    stale: Vec<u64>,
 }
 
 struct Key {
@@ -329,19 +468,31 @@ enum Piece {
 /// both are good for ever.
 fn reference(format: u8, number: u64) -> KeyRef {
     let number = match format {
-        1 => number.to_be_bytes(),
-        _ => number.to_le_bytes(),
+        2 => number.to_le_bytes(),
+        _ => number.to_be_bytes(),
     };
     let mut bytes = vec![format];
     bytes.extend_from_slice(&number);
+    // The format of a fault: the same, and more bytes than a reference has.
+    if format == 3 {
+        bytes.resize(KeyRef::MAX_BYTES + 1, 0);
+    }
     KeyRef(bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn number_of(key: &KeyRef) -> Result<u64, BackendError> {
     let (format, number) = key.0.split_first().ok_or_else(not_found)?;
+    let number = match format {
+        3 => number.get(..8).unwrap_or_default(),
+        _ => number,
+    };
     let number = <[u8; 8]>::try_from(number).map_err(|_| not_found())?;
     match format {
-        1 => Ok(u64::from_be_bytes(number)),
+        1 | 3 => Ok(u64::from_be_bytes(number)),
         2 => Ok(u64::from_le_bytes(number)),
         _ => Err(not_found()),
     }
@@ -354,7 +505,15 @@ fn key_of<'a>(
     key: &KeyRef,
 ) -> Result<(u64, &'a mut Key), BackendError> {
     let number = number_of(key)?;
-    let found = store.keys.get_mut(&number).ok_or_else(not_found)?;
+    if key.0.first() == Some(&1) && store.stale.contains(&number) {
+        return Err(not_found());
+    }
+    let found = match store.keys.contains_key(&number) {
+        true => store.keys.get_mut(&number),
+        false if store.haunted => store.graves.get_mut(&number),
+        false => None,
+    };
+    let found = found.ok_or_else(not_found)?;
     if found.id != *id {
         return Err(error(
             ErrorKind::Denied,
@@ -605,9 +764,27 @@ impl FakeBackend {
     }
 
     fn facts(&self, number: u64, key: &Key) -> KeyFacts {
-        let mut facts = KeyFacts::new(key.spec.clone(), key.extractable);
-        facts.backend_id = Some(format!("fake-{number}"));
+        let extractable = key.extractable || self.has(Fault::SaysExtractable);
+        let mut facts = KeyFacts::new(key.spec.clone(), extractable);
+        facts.backend_id = Some(match self.has(Fault::MaterialInFacts) {
+            true => hex(&key.material),
+            false => format!("fake-{number}"),
+        });
         facts.public_key = key.public.clone();
+        if self.has(Fault::PairWithoutPublic) {
+            facts.public_key = None;
+        }
+        if self.has(Fault::HidesKept) {
+            return facts;
+        }
+        if self.has(Fault::WrongDigest) && key.spec.class == KeyClass::Symmetric {
+            let other = hash(MessageDigest::sha256(), b"other bytes").map(|sum| sum.to_vec());
+            facts.digests.push(Digest {
+                hashing_algorithm: HashingAlgorithm::Sha256.into(),
+                digest_value: other.ok(),
+                key_format_type: Some(KeyFormatType::Raw.into()),
+            });
+        }
         if self.capabilities.keeps.contains(&Tag::State) {
             facts.kept.push(Attribute::State(key.state.into()));
         }
@@ -637,7 +814,11 @@ impl FakeBackend {
     ) -> Result<(u64, &'a mut Key), BackendError> {
         let (number, found) = key_of(store, id, key)?;
         // As a KMIP server does: a key is used only while it is Active.
-        if self.capabilities.keeps.contains(&Tag::State) && found.state != State::Active {
+        let any_state = self.has(Fault::UsesAnyState);
+        if self.capabilities.keeps.contains(&Tag::State)
+            && found.state != State::Active
+            && !any_state
+        {
             return Err(error(
                 ErrorKind::WrongState,
                 format!("a key that is {:?} is not used", found.state),
@@ -716,7 +897,11 @@ impl FakeBackend {
             material,
             public,
         };
-        let created = Created::new(reference(1, number), self.facts(number, &key));
+        let format = match self.has(Fault::HugeReference) {
+            true => 3,
+            false => 1,
+        };
+        let created = Created::new(reference(format, number), self.facts(number, &key));
         store.keys.insert(number, key);
         Ok(created)
     }
@@ -745,7 +930,9 @@ impl Backend for FakeBackend {
         id: &ObjectId,
         key: &KeyRef,
     ) -> Result<KeyFacts, BackendError> {
-        self.enter(ctx)?;
+        if !self.has(Fault::AnswersLate) {
+            self.enter(ctx)?;
+        }
         let _busy = if self.has(Fault::OneCallAtATime) {
             let busy = self
                 .busy
@@ -758,6 +945,9 @@ impl Backend for FakeBackend {
             None
         };
         let mut store = self.store();
+        if !store.keys.contains_key(&number_of(key)?) {
+            return Err(not_found());
+        }
         let (number, found) = key_of(&mut store, id, key)?;
         let mut facts = self.facts(number, found);
         if self.has(Fault::FactsDiffer) && found.spec.class == KeyClass::Symmetric {
@@ -772,7 +962,9 @@ impl Backend for FakeBackend {
         id: &ObjectId,
         key: &KeyRef,
     ) -> Result<Destroyed, BackendError> {
-        self.enter(ctx)?;
+        if !self.has(Fault::DestroysLate) {
+            self.enter(ctx)?;
+        }
         let mut store = self.store();
         let number = number_of(key)?;
         if !store.keys.contains_key(&number) {
@@ -789,12 +981,23 @@ impl Backend for FakeBackend {
                 "an active key is not destroyed",
             ));
         }
-        store.keys.remove(&number);
+        let destroyed = store.keys.remove(&number);
         store.streams.retain(|_, stream| stream.key != number);
+        if self.has(Fault::FindsDestroyed) || self.has(Fault::UsesDestroyed) {
+            store.haunted = self.has(Fault::UsesDestroyed);
+            store.graves.extend(destroyed.map(|key| (number, key)));
+        }
         Ok(Destroyed::Now)
     }
 
     fn create_key(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        if self.has(Fault::RefusesAndCreates) && ctx.remaining().is_zero() {
+            let material = random_bytes(req.spec.length_bits as usize / 8);
+            self.keep(&req.id, &req.spec, req.usage, false, material, None)?;
+        }
+        if self.has(Fault::SlowWhenLate) && ctx.remaining().is_zero() {
+            thread::sleep(Duration::from_secs(2));
+        }
         self.enter(ctx)?;
         supported(&req.spec)?;
         if req.spec.class == KeyClass::Private {
@@ -802,6 +1005,9 @@ impl Backend for FakeBackend {
                 ErrorKind::UnsupportedParameters,
                 "a private key is made with its public one",
             ));
+        }
+        if self.has(Fault::DeclaresWhatItLacks) && req.spec.length_bits == 192 {
+            return Err(no_such_parameters());
         }
         let material = random_bytes(req.spec.length_bits as usize / 8);
         self.keep(
@@ -859,10 +1065,11 @@ impl Backend for FakeBackend {
             public = Some(der);
         }
         if req.material.class != req.spec.class || bits != req.spec.length_bits as usize {
-            return Err(error(
-                ErrorKind::BadParameters,
-                "the material is not what the request says",
-            ));
+            let mut detail = "the material is not what the request says".to_owned();
+            if self.has(Fault::MaterialInError) {
+                detail = format!("{detail}: {}", hex(&req.material.bytes));
+            }
+            return Err(error(ErrorKind::BadParameters, detail));
         }
         let material = req.material.bytes.clone();
         self.keep(
@@ -884,10 +1091,14 @@ impl Backend for FakeBackend {
         self.enter(ctx)?;
         let mut store = self.store();
         let (_, found) = key_of(&mut store, id, key)?;
-        if !found.extractable {
+        if !found.extractable && !self.has(Fault::ExportsWhatStays) {
             return Err(error(ErrorKind::NotExtractable, "the key was made to stay"));
         }
-        Ok(Material::clear(found.spec.class, found.material.clone()))
+        let mut material = found.material.to_vec();
+        if self.has(Fault::ExportsOtherBytes) {
+            material[0] ^= 1;
+        }
+        Ok(Material::clear(found.spec.class, material))
     }
 
     fn set_state(
@@ -904,10 +1115,14 @@ impl Backend for FakeBackend {
             *reason == Enumerated::Known(RevocationReasonCode::KeyCompromise)
                 || *reason == Enumerated::Known(RevocationReasonCode::CaCompromise)
         };
+        let always = self.has(Fault::RevokeAlwaysCompromises);
         let target = match change {
             StateChange::Activate => State::Active,
+            StateChange::Deactivate if self.has(Fault::DeactivateDoesNothing) => return Ok(()),
             StateChange::Deactivate => State::Deactivated,
-            StateChange::Revoke { reason, .. } if compromise(reason) => State::Compromised,
+            StateChange::Revoke { reason, .. } if always || compromise(reason) => {
+                State::Compromised
+            }
             StateChange::Revoke { .. } => State::Deactivated,
             _ => {
                 return Err(error(
@@ -1004,6 +1219,9 @@ impl Backend for FakeBackend {
             Step::Whole | Step::Begin => {
                 let iv = match (req.iv, req.direction) {
                     (Some(iv), _) if iv.len() == IV_BYTES => iv,
+                    (None, Direction::Encrypt) if self.has(Fault::SameIvTwice) => {
+                        chosen.insert(vec![0x5A; IV_BYTES])
+                    }
                     (None, Direction::Encrypt) => &**chosen.insert(random_bytes(IV_BYTES).to_vec()),
                     _ => {
                         return Err(error(
@@ -1022,6 +1240,9 @@ impl Backend for FakeBackend {
                     .filter(|stream| stream.started.elapsed() < STREAM_LIFE);
                 match stream {
                     Some(stream) => stream.pad,
+                    None if self.has(Fault::AnyStreamReference) => {
+                        Pad::new(&[0; 16], &[0; IV_BYTES], &[])
+                    }
                     None => {
                         return Err(error(
                             ErrorKind::BadParameters,
@@ -1036,9 +1257,12 @@ impl Backend for FakeBackend {
         if self.has(Fault::DecryptsWrong) && req.direction == Direction::Decrypt {
             data.iter_mut().for_each(|byte| *byte = !*byte);
         }
+        if self.has(Fault::BreaksPieces) && matches!(req.step, Step::Continue(_)) {
+            data.iter_mut().for_each(|byte| *byte = 0);
+        }
         // A secret from here on: erased if the tag does not verify.
         let mut crypted = Crypted::new(data);
-        crypted.iv = chosen;
+        crypted.iv = chosen.filter(|_| !self.has(Fault::KeepsItsIv));
 
         match &req.step {
             Step::Begin | Step::Continue(_) => {
@@ -1059,10 +1283,23 @@ impl Backend for FakeBackend {
                 crypted.stream = Some(StreamRef(stream.to_be_bytes().to_vec()));
             }
             Step::Whole | Step::Finish(_) => match req.direction {
+                Direction::Encrypt if self.has(Fault::TagAtTheEnd) => {
+                    let whole = [crypted.data.as_slice(), &pad.tag()].concat();
+                    crypted.data = whole.into();
+                }
                 Direction::Encrypt => crypted.tag = Some(pad.tag()),
                 Direction::Decrypt => {
-                    if req.tag != Some(pad.tag().as_slice()) {
-                        return Err(error(ErrorKind::CryptoFailure, "the tag does not verify"));
+                    let given = req.tag.unwrap_or_default();
+                    if given != pad.tag().as_slice() && !self.has(Fault::IgnoresTag) {
+                        let mut detail = "the tag does not verify".to_owned();
+                        if self.has(Fault::DataInError) {
+                            detail = format!(
+                                "the tag {} does not verify for {}",
+                                hex(given),
+                                hex(&crypted.data)
+                            );
+                        }
+                        return Err(error(ErrorKind::CryptoFailure, detail));
                     }
                 }
             },
@@ -1172,7 +1409,13 @@ impl Backend for FakeBackend {
         let of = (Call::Mac, number.to_be_bytes().to_vec());
         match self.hold(of, &req.step, req.data)? {
             Piece::More(stream) => Ok(Maced::more(stream)),
-            Piece::All(data) => Ok(Maced::new(hmac(&secret, req.parameters, &data)?)),
+            Piece::All(data) => {
+                let mut mac = hmac(&secret, req.parameters, &data)?;
+                if self.has(Fault::WrongMac) {
+                    mac[0] ^= 1;
+                }
+                Ok(Maced::new(mac))
+            }
         }
     }
 
@@ -1251,8 +1494,14 @@ impl Backend for FakeBackend {
 
     fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
         self.enter(ctx)?;
+        if self.has(Fault::FindsNothing) {
+            return Ok(Vec::new());
+        }
         let store = self.store();
-        let labelled = store.keys.iter().filter(|(_, key)| key.id == *id);
+        let graves = store.graves.iter();
+        let graves = graves.filter(|_| self.has(Fault::FindsDestroyed));
+        let labelled = store.keys.iter().chain(graves);
+        let labelled = labelled.filter(|(_, key)| key.id == *id);
         Ok(labelled
             .map(|(number, key)| self.found(*number, key))
             .collect())
@@ -1267,7 +1516,11 @@ impl Backend for FakeBackend {
         self.enter(ctx)?;
         let mut store = self.store();
         let (number, _) = key_of(&mut store, id, key)?;
-        Ok((key.0.first() == Some(&1)).then(|| reference(2, number)))
+        let newer = (key.0.first() == Some(&1)).then(|| reference(2, number));
+        if newer.is_some() && self.has(Fault::RefreshKillsOld) {
+            store.stale.push(number);
+        }
+        Ok(newer)
     }
 }
 

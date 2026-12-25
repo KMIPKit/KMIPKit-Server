@@ -963,3 +963,49 @@ for them too.
   name, so 3DES in CBC was not there and no check failed: what is not declared
   is not tried. The comparison with OpenSSL found it. A plugin needs a test
   that says what its backend must declare.
+
+## The checker, whole, against contract 0.2
+
+[Decision 0040](decisions/0040-every-promise-has-a-check-or-a-reason.md)
+went through [`contract.md`](contract.md) promise by promise, and
+[`contract-checks.md`](contract-checks.md) is what came of it. Nothing in the
+contract changed. These are the points where it did not say enough to write
+a check, or where the check had to choose.
+
+### What the contract does not say
+
+- **Whether a call that arrives late may answer when it changes nothing.**
+  The text is "does nothing and answers `Unavailable`", for every call. A
+  `describe_key` that answers after its deadline harms nobody. The checker
+  holds a plugin to the text, and takes `OutcomeUnknown` too.
+- **Which kind a call about a destroyed key answers when its parameters are
+  also wrong.** "Every other call about it answers `KeyNotFound`", and a
+  backend may look at the parameters before it looks for the key. The
+  checker takes `UnsupportedParameters` from `crypt` there.
+- **After how long long data expires, and how many a backend takes at
+  once.** Both are the plugin's. So nothing looks at the first, and the one
+  too many has no kind of its own.
+- **What a backend does with more calls than `max_concurrent`.** The server
+  never sends them, and the contract stops there.
+- **What is a secret.** "Put no secret in it" names none. The checker takes
+  as secret the material of a key, the data of a call, a tag, a MAC, random
+  bytes and what the author names of the settings. An IV, a signature, a
+  public key, an identifier and a reference are not.
+- **That a backend with no IV in the request never chooses the same one
+  twice.** It follows from "chooses it", and the contract does not write it.
+  The checker asks for two different ones.
+- **How a digest among the facts is made.** `KeyFacts::digests` is a list of
+  KMIP *Digest*, each with its hash and its format. The checker looks at the
+  SHA-256 of the Raw format of a symmetric key, which is what the software
+  plugin gives, and at no other.
+
+### What it cannot make a backend do
+
+`contract-checks.md` has the list. The ones that matter most: a call that is
+cut half way, a backend that goes away, two keys with one label, and a
+restart of anything but the backend object.
+
+### Different from the design
+
+- **Section 3.11 has the first line of the report say "KMIP such".** The
+  checker speaks no KMIP, and the contract knows no version of it.

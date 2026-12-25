@@ -1,7 +1,7 @@
 //! The checker a plugin of KMIPKit-Server must pass.
 //!
 //! [`check`] takes a plugin and its configuration, calls its backend as the
-//! server would, and returns a [`Report`]: thirteen checks, each passed,
+//! server would, and returns a [`Report`]: fourteen checks, each passed,
 //! failed or skipped. A check is skipped when the backend does not declare
 //! what it is about, and the report says so.
 //!
@@ -27,29 +27,42 @@
 //!
 //! # The checks
 //!
+//! [`docs/contract-checks.md`] has every promise of the contract, with the
+//! check that looks at it and the broken backend that proves the check, or
+//! the reason why nothing can look.
+//!
 //! 1. What is declared works, and what is not declared answers
-//!    `NotSupported`. The capabilities do not contradict themselves. `open`
-//!    answers `BadSettings` to settings that are not JSON, unless the plugin
-//!    reads none.
+//!    `NotSupported`. The capabilities do not contradict themselves, and are
+//!    the same when the backend is opened again. `open` answers
+//!    `BadSettings` to settings that are not JSON, unless the plugin reads
+//!    none. A library the backend says it loaded has the SHA-256 it says. A
+//!    request larger than `max_message_bytes` answers `NoSpace`. Every size
+//!    of a symmetric key that `create_key` is declared for is made.
 //! 2. The facts `create_key` gives are what was asked, and `describe_key`
-//!    gives the same, with the usage mask if the backend keeps it.
+//!    gives the same, with the usage mask if the backend keeps it. A digest
+//!    among them is that of the key.
 //! 3. A reference is good after the backend is closed and opened again; and
 //!    after `refresh_ref`, the old one and the new one both are.
 //! 4. With labels, a repeated creation answers `AlreadyExists` and creates
 //!    no second key, and `find_key` finds that key and no other.
-//! 5. Destroying twice is not an error, and afterwards `describe_key`
-//!    answers `KeyNotFound`.
+//! 5. Destroying twice is not an error, and afterwards every call about
+//!    the key answers `KeyNotFound`, and `find_key` does not find it.
 //! 6. What is encrypted decrypts to the same, whole and in pieces, and
 //!    impossible parameters answer `UnsupportedParameters` or
-//!    `BadParameters`. A backend with states is asked to activate the key
-//!    first, as the server does.
+//!    `BadParameters`. The tag travels apart, and one that does not verify
+//!    is `CryptoFailure`. With no IV the backend chooses one, gives it, and
+//!    not the same one twice. Long data that ended is known no more. A
+//!    backend with states is asked to activate the key first, as the server
+//!    does.
 //! 7. A call with a feature the backend does not understand answers
 //!    `MustUnderstand` and creates nothing. A plugin passes it by returning
 //!    its backend wrapped in `kmipkit_plugin::checked`.
-//! 8. A call that arrives after its deadline returns at once and creates
-//!    nothing.
-//! 9. A backend with states shows a change of state in `describe_key`, and
-//!    answers `WrongState` to a step that cannot be.
+//! 8. A call that arrives after its deadline returns at once, and neither
+//!    creates nor destroys.
+//! 9. A backend with states shows a change of state in `describe_key`,
+//!    answers `WrongState` to a step that cannot be, and uses a key only
+//!    while it is Active. `Deactivate` and a `Revoke` that is not a
+//!    compromise both end in Deactivated.
 //! 10. `list_keys`, page by page, shows everything that was created, once.
 //! 11. The backend takes `max_concurrent` calls at the same time.
 //! 12. A key pair, made or imported, has its public key in its facts and is
@@ -60,6 +73,12 @@
 //! 13. An HMAC-SHA256 is the one OpenSSL makes with the same key, whole and
 //!     in pieces. The backend says a right one is valid, and a wrong one is
 //!     not: never an error.
+//! 14. No error and no answer of all the checks before shows the material
+//!     of a key that was imported or exported, the data, the tag or the MAC
+//!     of a call, nor a secret of the settings ([`Options::secrets`]):
+//!     as it is, in hexadecimal, in base64 or as a list of numbers.
+//!
+//! [`docs/contract-checks.md`]: https://github.com/garaguv/KMIPKit-Server/blob/main/docs/contract-checks.md
 //!
 //! # What it does not check
 //!
@@ -67,13 +86,16 @@
 //! bits, on P-256 and with Ed25519, and hashes with SHA-256 alone. It cannot
 //! see whether a reference survives a restart of the machine, whether a key
 //! that must not leave is really kept in, whether two MACs are compared in
-//! constant time, or how a backend behaves when it is down.
+//! constant time, what a plugin writes in its own log, or how a backend
+//! behaves when it is down.
 
 mod checks;
+mod watch;
 
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 
+use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::{CONTRACT, Config, ContractVersion, Plugin, PluginInfo};
 
 use checks::{CHECKS, Run, Stop};
@@ -89,14 +111,26 @@ pub struct Report {
     pub plugin: PluginInfo,
     /// The version of the contract it was checked against.
     pub contract: ContractVersion,
-    /// The thirteen checks, in order.
+    /// The fourteen checks, in order.
     pub checks: Vec<Check>,
+}
+
+/// What the author of a plugin tells the checker, besides the plugin and
+/// its settings. Make one with `Options::default()` and set its fields.
+#[derive(Debug, Default, Clone)]
+#[non_exhaustive]
+pub struct Options {
+    /// The values of the settings that are secret, such as a PIN or a
+    /// password, of four bytes or more. The checker looks for each in every
+    /// error and every answer of the backend (check 14). One of four digits
+    /// may be found by chance, in a number that is not it.
+    pub secrets: Vec<Secret<String>>,
 }
 
 /// One check of a [`Report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
-    /// Its number, from 1 to 13.
+    /// Its number, from 1 to 14.
     pub number: u8,
     /// What it checks.
     pub name: &'static str,
@@ -192,9 +226,14 @@ fn message(panic: Box<dyn std::any::Any + Send>) -> String {
 /// It does not panic if the plugin does: the check that was running fails,
 /// and says so.
 pub fn check(plugin: &dyn Plugin, config: &Config) -> Report {
+    check_with(plugin, config, &Options::default())
+}
+
+/// [`check`], with what the author has to tell ([`Options`]).
+pub fn check_with(plugin: &dyn Plugin, config: &Config, options: &Options) -> Report {
     let info = plugin.info();
     let mut run = if info.contract.contains(&CONTRACT) {
-        panic::catch_unwind(AssertUnwindSafe(|| Run::open(plugin, config)))
+        panic::catch_unwind(AssertUnwindSafe(|| Run::open(plugin, config, options)))
             .unwrap_or_else(|panic| Err(message(panic)))
     } else {
         Err(format!(

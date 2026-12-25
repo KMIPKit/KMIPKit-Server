@@ -1,0 +1,263 @@
+# What the checker looks at, promise by promise
+
+[`contract.md`](contract.md) is what a plugin promises. This page takes its
+promises one by one, in its order, and says for each:
+
+- **the check** of `kmipkit-plugin-check` that looks at it, by its number;
+- **the broken backend** that proves the check: a way of being wrong of the
+  fake backend (`kmipkit_plugin_fake::Fault`) with which that check fails,
+  and no other does;
+- or **why nothing looks at it**.
+
+A check that no broken backend makes fail proves nothing, so a row with no
+broken backend says "none" and is counted [at the end](#what-is-not-proved).
+The test `each_fault_fails_its_check` runs the checker with every fault, and
+`the_page_of_the_promises_names_every_fault` holds this page to them.
+
+The checks are those of the package
+([its documentation](../contract/kmipkit-plugin-check/src/lib.rs) lists them).
+The checker speaks no KMIP: it calls the two traits, as the server does.
+
+## What holds for every call
+
+| Promise | Check | Proved by |
+|---|---|---|
+| A call that arrives after its deadline answers at once | 8 | `SlowWhenLate` |
+| It creates nothing | 8 | `IgnoresDeadline`, `RefusesAndCreates` |
+| It destroys nothing | 8 | `DestroysLate` |
+| It answers `Unavailable`, or `OutcomeUnknown`, and nothing else | 8 | `AnswersLate` |
+| A creation that is refused left no key. Seen with labels, by `find_key`, after a deadline that had passed and after a feature that is not understood | 7, 8 | `RefusesAndCreates` |
+| The backend takes `max_concurrent` calls at once | 11 | `OneCallAtATime` |
+
+Nothing looks at these:
+
+- **"A backend may refuse, never allow."** No call of the contract lets a
+  backend allow anything.
+- **"A call the deadline cuts half way answers `OutcomeUnknown`."** The
+  checker cannot cut a call at a moment it chooses.
+- **"Every kind but `OutcomeUnknown` promises that nothing changed"**, for a
+  call that is not a creation. The checker does not make `set_state`,
+  `set_attributes` nor `destroy_key` fail half way.
+- **"Never two changes of the same key at once"** is a promise of the server.
+- **"Uses of one key may come together."** Check 11 makes its calls with
+  `describe_key`.
+- **"A plugin remembers nothing between calls."** What a plugin keeps in its
+  memory cannot be seen. What is lost when the backend is closed is, in
+  check 3.
+
+## Keys, references and labels
+
+| Promise | Check | Proved by |
+|---|---|---|
+| A reference is good after the backend is closed and opened again | 3 | `ForgetsOnClose` |
+| A reference has from 1 byte to 64 KiB | 3 | `HugeReference` |
+| After `refresh_ref`, the old reference stays good | 3 | `RefreshKillsOld` |
+| The reference `refresh_ref` gives is of the same key | 3 | none |
+| With labels, a repeated creation creates nothing and answers `AlreadyExists` | 4 | `DuplicatesOnRepeat` |
+| `find_key` finds the key by its label, and nothing by a label nobody used | 4 | `FindsNothing` |
+| A destroyed key is not in the answer of `find_key` | 5 | `FindsDestroyed` |
+
+Nothing looks at these:
+
+- **A reference is good after a restart of the plugin, of the device or of
+  the machine.** The checker closes the backend and opens it in the same
+  process.
+- **A reference holds no slot, session nor handle.** Its bytes are the
+  plugin's. A handle shows only if it stops working, which a restart tells.
+- **A plugin accepts its old formats for ever.** That takes references an
+  older version of the plugin made.
+- **`find_key` answers every key that has the label, never the first.** The
+  contract gives no way to make two keys with one label: the repeat is
+  refused.
+- **`Storage::Resident` or `InReference` is true.** Where the material is
+  cannot be seen through the trait.
+
+## The facts of a key
+
+| Promise | Check | Proved by |
+|---|---|---|
+| The facts of a creation are what was asked, and `describe_key` gives the same | 2 | `FactsDiffer` |
+| A key made with `extractable: false` says so, a private one too | 2, 12 | `SaysExtractable` |
+| `export_key` answers `NotExtractable` for it | 1 | `ExportsWhatStays` |
+| A key that is imported and exported comes back the same: a symmetric one its bytes, a private one its PKCS#8 | 1, 12 | `ExportsOtherBytes` |
+| A private key has its public key in its facts, as a DER *SubjectPublicKeyInfo* | 12 | `PairWithoutPublic` |
+| A digest among the facts is that of the material. Seen for the SHA-256 of a symmetric key that leaves | 2 | `WrongDigest` |
+| `kept` has the usage mask, when the backend keeps it | 1, 2 | `HidesKept` |
+| `kept` has the state, when the backend keeps it | 9 | `HidesKept` |
+
+Nothing looks at these:
+
+- **A key made to stay never leaves** by a way that is not `export_key`.
+- **A digest of a key that stays**, and one that is not SHA-256 of the Raw
+  format: the checker has nothing to compare it with.
+- **`backend_id`** is for people.
+
+## States and attributes
+
+| Promise | Check | Proved by |
+|---|---|---|
+| A change of state shows in `describe_key` | 9 | `DeactivateDoesNothing` |
+| A step the state does not allow is `WrongState` | 9 | `AnyStateChange` |
+| A backend with states uses a key only while it is Active | 9 | `UsesAnyState` |
+| `Deactivate` takes an active key to Deactivated | 9 | `DeactivateDoesNothing` |
+| So does a `Revoke` that is not a compromise | 9 | `RevokeAlwaysCompromises` |
+| A change of the usage mask shows in `describe_key` | 1 | `HidesKept` |
+| A backend that keeps no state answers `NotSupported` to `set_state` | 1 | `Unwrapped`, with a fake that declares less |
+
+Nothing looks at these:
+
+- **`AttributeChange::set` replaces every value of a tag.** The usage mask
+  has one value, and no backend there is keeps an attribute with several.
+- **Attributes other than the usage mask.** A note of check 1 says so when
+  the backend keeps one.
+- **"The server calls it before it changes its catalogue"** is the server's.
+
+## Destroying
+
+| Promise | Check | Proved by |
+|---|---|---|
+| Destroying twice is not an error | 5 | `SecondDestroyFails` |
+| Only a backend that declares it answers `Destroyed::Scheduled` | 5 | none |
+| Once it is destroyed, every other call about the key answers `KeyNotFound` | 5 | `UsesDestroyed` |
+| A backend that keeps a record of a destroyed key hides it | 5 | `FindsDestroyed` |
+
+Nothing looks at whether the key **is really erased**, at once or later, nor
+at a backend that keeps the key in the reference: it has nothing to forget,
+and check 5 stops after the second `destroy_key`.
+
+## Using a key
+
+| Promise | Check | Proved by |
+|---|---|---|
+| What is encrypted decrypts to the same | 6 | `DecryptsWrong` |
+| With no IV, the backend chooses one and gives it in the answer | 6 | `KeepsItsIv` |
+| It does not choose the same one twice | 6 | `SameIvTwice` |
+| The tag travels apart from the ciphertext | 6 | `TagAtTheEnd` |
+| A tag that does not verify is `CryptoFailure` | 6 | `IgnoresTag` |
+| Parameters that cannot be are refused: AES in CBC with an IV of 3 bytes | 6 | none |
+| Long data in three pieces decrypts to the same | 6 | `BreaksPieces` |
+| The answer to a piece that is not the last has a reference to go on, of 4 KiB at most | 6, 12, 13 | none |
+| Long data that ended is known no more: `BadParameters` | 6 | `AnyStreamReference` |
+
+Nothing looks at these:
+
+- **A padding that is wrong is `CryptoFailure`.** One block in 256 that was
+  changed has a right padding, and the fake has no padding to get wrong.
+- **Long data expires by itself.** The contract does not say after how long.
+- **A reference of long data is good until the backend is closed.** The
+  checker does not wait between two pieces.
+- **Modes and ciphers** other than AES in GCM and in CBC.
+
+## Key pairs and signatures
+
+| Promise | Check | Proved by |
+|---|---|---|
+| A pair is one key of the backend, the private one, and `find_key` finds one | 12 | `FindsNothing` |
+| What the private key signs verifies with the public key, outside the backend | 12 | `SignsWithoutDer` |
+| A signature on a curve is the DER of `r` and `s` | 12 | `SignsWithoutDer` |
+| A digest that has not the length of its hash is not signed | 12 | `SignsAnyDigest` |
+| A wrong signature is an answer, `valid: Some(false)`, not an error | 12 | `AnySignatureIsValid` |
+
+Nothing looks at **the table of parameters** of `contract.md`: the server
+settles them, and the checker sends what the server would. It signs with RSA
+of 2048 bits, on P-256 and with Ed25519, and always with SHA-256.
+
+## MACs
+
+| Promise | Check | Proved by |
+|---|---|---|
+| The MAC is the right one: that of OpenSSL with the same key | 13 | `WrongMac` |
+| A wrong MAC is an answer, not an error, and is not valid | 13 | `AnyMacIsValid` |
+
+Nothing looks at whether two MACs are **compared in constant time**: how
+long a call takes on a machine that does other things is no evidence.
+
+## Errors, and what must not be shown
+
+| Promise | Check | Proved by |
+|---|---|---|
+| The detail of an error holds no secret of the settings | 14 | `SettingsInError` |
+| Nor the material of a key | 14 | `MaterialInError` |
+| Nor the data, the tag or the MAC of a call | 14 | `DataInError` |
+| What a call answers shows none of them where it is not a secret | 14 | `MaterialInFacts` |
+
+Check 14 reads every error and every answer of the thirteen checks before
+it, written with `Display` and with `Debug`. It looks for the material of
+each key that was imported or exported, the data, the tag and the MAC of
+each call, and the secrets of the settings the author names
+(`Options::secrets`): as they are, in hexadecimal, in base64 and as a list
+of numbers. Of long data it looks for the first 64 bytes.
+
+Nothing looks at **the log of the plugin**: the checker cannot read it.
+
+The kinds of error are in the checks of the calls that answer them:
+`NotSupported` (1), `MustUnderstand` (7), `UnsupportedParameters` and
+`BadParameters` (6), `WrongState` (9), `NotExtractable` (1), `KeyNotFound`
+(5), `AlreadyExists` (4), `NoSpace` (1), `Unavailable` (8), `CryptoFailure`
+(6) and `BadSettings` (1). Nothing makes a backend answer `Denied`,
+`OutcomeUnknown` nor `Internal`, and nothing can see that an `Unavailable`
+**did nothing** when the backend was really away.
+
+## Opening and settings
+
+| Promise | Check | Proved by |
+|---|---|---|
+| Settings the plugin cannot use answer `BadSettings`: tried with settings that are not JSON | 1 | `SettingsAsInternal` |
+| `open` returns the backend wrapped in `checked` | 1, 7 | `Unwrapped` |
+| A library in `loaded` has the SHA-256 that is said | 1 | A fake that declares another: `a_library_is_declared_with_the_hash_of_its_file` |
+| A plugin that does not speak this version of the contract is not checked | all | A plugin of 0.3: `a_plugin_that_cannot_be_checked_fails_every_check` |
+
+Nothing looks at these:
+
+- **A PIN the device refuses is `BadSettings`**, and a backend that cannot be
+  reached is `Unavailable`: the checker does not know what the settings mean.
+- **An `open` that fails leaves nothing open.** The backend opens after one
+  that failed, which is all that shows.
+- **A library that was loaded and is not in `loaded`.**
+
+## What `checked` does, and the capabilities
+
+| Promise | Check | Proved by |
+|---|---|---|
+| A call that is not declared answers `NotSupported` | 1 | `Unwrapped`, with a fake that declares less |
+| A call with a feature the backend does not understand answers `MustUnderstand` | 7 | `Unwrapped` |
+| A request larger than `max_message_bytes` answers `NoSpace` | 1 | `Unwrapped` |
+| The capabilities are the same when the backend is opened again, but for `loaded` | 1 | `CapabilitiesChange` |
+| They do not contradict themselves | 1 | Fakes that do: `capabilities_that_contradict_themselves_fail_the_first_check` |
+| What `supports` declares works: every size of a symmetric key `create_key` is declared for | 1 | `DeclaresWhatItLacks` |
+| `random` gives exactly the bytes that were asked | 1 | `ShortRandom` |
+| `list_keys`, page by page, shows every key once | 10 | `ListStopsEarly` |
+
+Nothing looks at these:
+
+- **`protection`** is what the backend says.
+- **An answer that is not what its step asks for is `Internal`.** `checked`
+  does it, and its own tests look.
+- **What `supports` declares for a private key**, beyond one key of each kind
+  the checker knows.
+
+## The library of a vendor, and the contract as messages
+
+Nothing of these two sections is looked at by the checker.
+
+- **A library that crashes or never returns** cannot be made to.
+- **A login that is lost is `Unavailable`, never `KeyNotFound`.** That takes
+  a backend that can be taken away.
+- **The messages, the greeting and the socket.** The checker calls the trait.
+  `kmipkit-server check-plugin` plays it through the socket of a plugin, so
+  what it finds there was said in messages. The rules of the socket
+  ([`contract.md`](contract.md#the-contract-as-messages)) are looked at by
+  the server when it connects, and those of the process by the tests of
+  `kmipkit-plugin-process`. For a plugin in another language there is
+  nothing more.
+
+## What is not proved
+
+These rows have a check and no broken backend. The check is there, and
+nobody has seen it fail:
+
+- the reference `refresh_ref` gives is of the same key (3);
+- only a backend that declares it answers `Destroyed::Scheduled` (5);
+- AES in CBC with an IV of 3 bytes is refused (6): the fake has no CBC;
+- each piece of long data that is not the last has a reference to go on, of
+  4 KiB at most (6, 12, 13).

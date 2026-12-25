@@ -1,4 +1,4 @@
-//! The thirteen checks, and what they share.
+//! The fourteen checks, and what they share.
 
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,8 +10,8 @@ use kmipkit_plugin::kmipkit::protocol::Enumerated;
 use kmipkit_plugin::kmipkit::protocol::attributes::{Attribute, CryptographicParameters};
 use kmipkit_plugin::kmipkit::spec::{
     BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, HashingAlgorithm,
-    MaskGenerator, PaddingMethod, ProtectionStorageMask, RecommendedCurve, RevocationReasonCode,
-    State, Tag,
+    KeyFormatType, MaskGenerator, PaddingMethod, ProtectionStorageMask, RecommendedCurve,
+    RevocationReasonCode, State, Tag,
 };
 use kmipkit_plugin::{
     AttributeChange, Backend, BackendError, Call, Capabilities, Config, Context, CreateKey,
@@ -20,11 +20,14 @@ use kmipkit_plugin::{
     RequestId, Sign, StateChange, Step, Storage, StreamRef, ToSign, Verify, VerifyMac,
 };
 use openssl::ec::{EcGroup, EcKey};
-use openssl::hash::MessageDigest;
+use openssl::hash::{MessageDigest, hash};
 use openssl::nid::Nid;
 use openssl::pkey::{Id, PKey, Private, Public};
 use openssl::rsa::{Padding, Rsa};
 use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
+
+use crate::Options;
+use crate::watch::Watched;
 
 /// How long the checker gives a call.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -32,6 +35,10 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const AT_ONCE: Duration = Duration::from_secs(1);
 /// The most calls the checker makes at the same time.
 const MOST_CALLERS: u32 = 64;
+/// A request larger than this is not made to see it refused.
+const LARGEST_TRIED: u32 = 64 * 1024 * 1024;
+/// The most sizes of a symmetric key that are made to see them declared.
+const MOST_SIZES: usize = 16;
 /// More pages than this is a listing that does not end.
 const MOST_PAGES: u32 = 100_000;
 
@@ -95,7 +102,7 @@ fn no_key() -> KeyRef {
 }
 
 /// What stands in the place of a backend that is closed.
-struct Closed;
+pub(crate) struct Closed;
 
 impl Closed {
     fn error<T>() -> Result<T, BackendError> {
@@ -144,7 +151,9 @@ struct Made {
 pub(crate) struct Run<'a> {
     plugin: &'a dyn Plugin,
     config: &'a Config,
-    backend: Box<dyn Backend>,
+    /// The open backend, with each of its answers read for what it must
+    /// not show.
+    backend: Watched,
     capabilities: Capabilities,
     /// What the running check created, to destroy when it ends.
     made: Vec<(ObjectId, KeyRef)>,
@@ -159,7 +168,11 @@ pub(crate) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    pub(crate) fn open(plugin: &'a dyn Plugin, config: &'a Config) -> Result<Run<'a>, String> {
+    pub(crate) fn open(
+        plugin: &'a dyn Plugin,
+        config: &'a Config,
+        options: &Options,
+    ) -> Result<Run<'a>, String> {
         let backend = plugin
             .open(config)
             .map_err(|error| format!("the backend did not open: {error}"))?;
@@ -169,6 +182,10 @@ impl<'a> Run<'a> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos() as u64);
+        let backend = Watched::new(backend);
+        for secret in &options.secrets {
+            backend.name(secret);
+        }
         Ok(Run {
             plugin,
             config,
@@ -302,13 +319,14 @@ impl<'a> Run<'a> {
     /// Closes the backend and opens it again.
     fn reopen(&mut self) -> Checked {
         // The old one is dropped here, before the new one is opened.
-        self.backend = Box::new(Closed);
+        self.backend.inner = Box::new(Closed);
         match self.plugin.open(self.config) {
             Ok(backend) => {
-                self.backend = backend;
+                self.backend.inner = backend;
                 Ok(())
             }
             Err(error) => {
+                self.backend.read_error("open", &error);
                 let why = format!("the backend did not open a second time: {error}");
                 self.closed = Some(why.clone());
                 fail(why)
@@ -349,7 +367,7 @@ fn compromised() -> StateChange {
 type Check = fn(&mut Run<'_>) -> Checked;
 
 /// The checks, in order, each with what it checks.
-pub(crate) const CHECKS: [(&str, Check); 13] = [
+pub(crate) const CHECKS: [(&str, Check); 14] = [
     (
         "What is declared works, and what is not declared answers NotSupported",
         declared_works,
@@ -396,6 +414,10 @@ pub(crate) const CHECKS: [(&str, Check); 13] = [
         signatures,
     ),
     ("A MAC is the right one, and no other verifies", macs),
+    (
+        "No error and no answer shows a key, the data of a call or a secret of the settings",
+        nothing_shown,
+    ),
 ];
 
 // --- 1 ------------------------------------------------------------------------
@@ -423,10 +445,25 @@ fn not_declared<T>(
 fn declared_works(run: &mut Run<'_>) -> Checked {
     // Settings that are not the settings of any plugin. The backend is
     // closed first: two are never open at once.
-    run.backend = Box::new(Closed);
-    let not_settings = Config::new("kmipkit-plugin-check: these are not settings");
+    run.backend.inner = Box::new(Closed);
+    // A secret in them, to see that the error does not repeat it.
+    let secret = format!("kmipkit-plugin-check-secret-{:x}", run.stamp);
+    run.backend.name(&secret);
+    let not_settings = Config::new(format!(
+        "kmipkit-plugin-check: these are not settings, and {secret} is a secret"
+    ));
     let answer = run.plugin.open(&not_settings).map(drop);
+    if let Err(error) = &answer {
+        run.backend.read_error("open", error);
+    }
     run.reopen()?;
+    let again = run.backend.capabilities();
+    ensure!(
+        but_loaded(&again) == but_loaded(&run.capabilities),
+        "the backend declared {:?}; closed and opened again with the same settings, it \
+         declares {again:?}",
+        run.capabilities
+    );
     match answer {
         Err(error) if error.kind == ErrorKind::BadSettings => {}
         Err(error) => {
@@ -461,6 +498,23 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
         capabilities.labels || !run.declares(Call::FindKey),
         "find_key is declared by a backend with no labels"
     );
+    for library in &capabilities.loaded {
+        match std::fs::read(&library.path) {
+            Ok(file) => {
+                let sum = hash(MessageDigest::sha256(), &file).map(|sum| sum.to_vec());
+                ensure!(
+                    own(sum)? == library.sha256,
+                    "the backend declares the library {:?} with a SHA-256 that is not the one of \
+                     that file",
+                    library.path
+                );
+            }
+            Err(error) => run.note(format!(
+                "the library {:?} was not read, so its SHA-256 was not looked at: {error}",
+                library.path
+            )),
+        }
+    }
 
     // What is not declared: asked about a key that does not exist, which is
     // enough for a backend that refuses before it looks.
@@ -468,7 +522,7 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
     let spec = KeySpec::new(KeyClass::Symmetric, Some(aes()), 256);
     let mut wrong = Vec::new();
     let mut created = Vec::new();
-    let backend = &*run.backend;
+    let backend = &run.backend;
     if !run.declares(Call::CreateKey) {
         let request = CreateKey::new(id.clone(), spec.clone(), usage(), false);
         created.extend(not_declared(
@@ -559,6 +613,61 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
         "a call that is not declared answers NotSupported, but {}",
         wrong.join("; ")
     );
+
+    // A request larger than the backend takes, about a key that is not
+    // there: it is refused before anybody looks for the key.
+    let too_large = capabilities.max_message_bytes.saturating_add(1);
+    let [gcm, _] = modes();
+    if too_large > LARGEST_TRIED {
+        run.note(format!(
+            "max_message_bytes is {}: the checker did not make a request larger than that",
+            capabilities.max_message_bytes
+        ));
+    } else if run.declares(Call::Crypt) || run.declares(Call::Mac) {
+        let data = vec![0; too_large as usize];
+        let (ctx, id, key) = (run.ctx(), run.id(), no_key());
+        let answer = if run.declares(Call::Crypt) {
+            let request = Crypt::new(Direction::Encrypt, &gcm.parameters, &data);
+            run.backend.crypt(&ctx, &id, &key, &request).map(drop)
+        } else {
+            let hmac = CryptographicParameters::new()
+                .cryptographic_algorithm(CryptographicAlgorithm::HmacSha256);
+            run.backend.mac(&ctx, &id, &key, &Mac::new(&hmac, &data)).map(drop)
+        };
+        refused(
+            &format!("a request with {too_large} bytes of data, one more than max_message_bytes,"),
+            answer,
+            &[ErrorKind::NoSpace],
+        )?;
+    }
+
+    // Every size of a symmetric key that create_key is declared for.
+    let sizes: Vec<KeySpec> = capabilities
+        .supports
+        .iter()
+        .filter(|support| support.call == Call::CreateKey)
+        .filter(|support| matches!(support.class, None | Some(KeyClass::Symmetric)))
+        .filter(|support| support.algorithm.is_some())
+        .flat_map(|support| {
+            let sizes = support.lengths.iter();
+            sizes.map(|bits| KeySpec::new(KeyClass::Symmetric, support.algorithm, *bits))
+        })
+        .take(MOST_SIZES)
+        .collect();
+    for spec in sizes {
+        let id = run.id();
+        let request = CreateKey::new(id.clone(), spec.clone(), usage(), false);
+        let created = ok(
+            &format!("create_key of {spec:?}, which is declared,"),
+            run.backend.create_key(&run.ctx(), &request),
+        )?;
+        run.made.push((id, created.key));
+        ensure!(
+            created.facts.spec.length_bits == spec.length_bits,
+            "create_key was asked for {spec:?}, and its facts say {:?}",
+            created.facts.spec
+        );
+    }
 
     // What is declared, and no other check looks at.
     if run.declares(Call::Random) {
@@ -688,6 +797,34 @@ fn facts_agree(run: &mut Run<'_>) -> Checked {
         "the creation gave the facts {:?}, and describe_key gives {described:?}",
         made.facts
     );
+
+    // A digest the backend gives is that of the key, where the key can be
+    // seen: a symmetric one that leaves, hashed as it is with SHA-256.
+    if !run.declares(Call::ExportKey) {
+        return Ok(());
+    }
+    let leaves = run.make(true)?;
+    let sha256 = Enumerated::Known(HashingAlgorithm::Sha256);
+    let raw = Some(Enumerated::Known(KeyFormatType::Raw));
+    let digests = leaves.facts.digests.iter();
+    let given: Vec<&Vec<u8>> = digests
+        .filter(|_| leaves.asked.class == KeyClass::Symmetric)
+        .filter(|digest| digest.hashing_algorithm == sha256 && digest.key_format_type == raw)
+        .filter_map(|digest| digest.digest_value.as_ref())
+        .collect();
+    if given.is_empty() {
+        return Ok(());
+    }
+    let export = run.backend.export_key(&run.ctx(), &leaves.id, &leaves.key);
+    let material = ok("export_key", export)?;
+    let right = own(hash(MessageDigest::sha256(), &material.bytes))?;
+    for digest in given {
+        ensure!(
+            digest[..] == right[..],
+            "the facts of a key give a SHA-256 of its Raw format that is not the one of the \
+             material export_key gives"
+        );
+    }
     Ok(())
 }
 
@@ -810,11 +947,54 @@ fn destroy_twice(run: &mut Run<'_>) -> Checked {
         );
         return Ok(());
     }
+    let gone = [ErrorKind::KeyNotFound];
     refused(
         "describe_key of a destroyed key",
         run.describe(&made),
-        &[ErrorKind::KeyNotFound],
-    )
+        &gone,
+    )?;
+
+    // Every other call about it answers the same.
+    let (id, key) = (&made.id, &made.key);
+    if run.declares(Call::ExportKey) {
+        let export = run.backend.export_key(&run.ctx(), id, key);
+        refused("export_key of a destroyed key", export, &gone)?;
+    }
+    if run.keeps(Tag::State) {
+        let set = run
+            .backend
+            .set_state(&run.ctx(), id, key, &StateChange::Activate);
+        refused("set_state of a destroyed key", set, &gone)?;
+    }
+    if run.keeps(Tag::CryptographicUsageMask) {
+        let change =
+            AttributeChange::new(vec![Attribute::CryptographicUsageMask(usage())], Vec::new());
+        let set = run.backend.set_attributes(&run.ctx(), id, key, &change);
+        refused("set_attributes of a destroyed key", set, &gone)?;
+    }
+    if run.declares(Call::RefreshRef) {
+        let refresh = run.backend.refresh_ref(&run.ctx(), id, key);
+        refused("refresh_ref of a destroyed key", refresh, &gone)?;
+    }
+    if run.declares(Call::Crypt) && made.asked.algorithm == Some(aes()) {
+        let [gcm, _] = modes();
+        let plaintext = pattern(64);
+        let request = gcm.request(Direction::Encrypt, &plaintext, gcm.iv);
+        // A backend may look at the parameters before it looks for the key.
+        refused(
+            "crypt with a destroyed key",
+            run.backend.crypt(&run.ctx(), id, key, &request),
+            &[ErrorKind::KeyNotFound, ErrorKind::UnsupportedParameters],
+        )?;
+    }
+    if run.declares(Call::FindKey) {
+        let found = ok("find_key", run.backend.find_key(&run.ctx(), id))?;
+        ensure!(
+            found.is_empty(),
+            "find_key finds, by its label, a key that was destroyed"
+        );
+    }
+    Ok(())
 }
 
 // --- 6 ------------------------------------------------------------------------
@@ -825,6 +1005,8 @@ struct Mode {
     parameters: CryptographicParameters,
     iv: &'static [u8],
     aad: Option<&'static [u8]>,
+    /// The bytes of its tag, if it has one.
+    tag: Option<usize>,
 }
 
 fn modes() -> [Mode; 2] {
@@ -837,6 +1019,7 @@ fn modes() -> [Mode; 2] {
                 .tag_length(16),
             iv: &[0x1C; 12],
             aad: Some(b"kmipkit-plugin-check"),
+            tag: Some(16),
         },
         Mode {
             name: "AES-CBC with PKCS5 padding",
@@ -845,6 +1028,7 @@ fn modes() -> [Mode; 2] {
                 .padding_method(PaddingMethod::Pkcs5),
             iv: &[0x1C; 16],
             aad: None,
+            tag: None,
         },
     ]
 }
@@ -891,6 +1075,17 @@ fn crypt_round_trip(run: &mut Run<'_>) -> Checked {
             *encrypted.data != plaintext,
             "encrypting with {name} gave the plaintext back"
         );
+        // The tag travels apart from the ciphertext.
+        if let Some(bytes) = mode.tag {
+            let tag = encrypted.tag.as_deref().map(<[u8]>::len);
+            ensure!(
+                tag == Some(bytes) && encrypted.data.len() == plaintext.len(),
+                "encrypting {} bytes with {name} gave {} bytes and a tag of {tag:?}: the \
+                 contract asks for the tag of {bytes} bytes apart from the ciphertext",
+                plaintext.len(),
+                encrypted.data.len()
+            );
+        }
         // The IV the backend chose, if it chose one.
         let iv = encrypted.iv.as_deref().unwrap_or(mode.iv);
         let mut decrypt = mode.request(Direction::Decrypt, &encrypted.data, iv);
@@ -901,6 +1096,47 @@ fn crypt_round_trip(run: &mut Run<'_>) -> Checked {
             "decrypting with {name} did not give back what was encrypted"
         );
         worked += 1;
+
+        // A tag that does not verify gives no data.
+        if let Some(tag) = &encrypted.tag {
+            let mut wrong = tag.clone();
+            wrong[0] ^= 1;
+            let mut decrypt = mode.request(Direction::Decrypt, &encrypted.data, iv);
+            decrypt.tag = Some(&wrong);
+            refused(
+                &format!("crypt, decrypting with {name} and a tag with a bit changed,"),
+                crypt(&decrypt),
+                &[ErrorKind::CryptoFailure],
+            )?;
+        }
+
+        // With no IV, the backend chooses one and gives it, and not the
+        // same one twice.
+        let mut alone = Crypt::new(Direction::Encrypt, &mode.parameters, &plaintext);
+        alone.aad = mode.aad;
+        let what = format!("crypt, encrypting with {name} and no IV,");
+        let first = ok(&what, crypt(&alone))?;
+        let second = ok(&what, crypt(&alone))?;
+        let (Some(chosen), Some(other)) = (&first.iv, &second.iv) else {
+            return fail(format!(
+                "encrypting with {name} and no IV, the backend did not give the IV it chose"
+            ));
+        };
+        ensure!(
+            chosen != other,
+            "encrypting twice with {name} and no IV, the backend chose the same IV"
+        );
+        let mut decrypt = mode.request(Direction::Decrypt, &first.data, chosen);
+        decrypt.tag = first.tag.as_deref();
+        let decrypted = ok(
+            &format!("crypt, decrypting with {name} and the IV the backend chose,"),
+            crypt(&decrypt),
+        )?;
+        ensure!(
+            *decrypted.data == plaintext,
+            "what was encrypted with {name} and no IV does not decrypt with the IV the backend \
+             gave"
+        );
 
         // Long data: encrypted in three pieces, decrypted whole.
         let mut piece = mode.request(Direction::Encrypt, &plaintext[..16], mode.iv);
@@ -945,6 +1181,12 @@ fn crypt_round_trip(run: &mut Run<'_>) -> Checked {
         let third = ok(
             &format!("crypt, the last piece of long data with {name},"),
             crypt(&piece),
+        )?;
+        // Long data that ended is known no more.
+        refused(
+            &format!("crypt, a piece of long data with {name} that had ended,"),
+            crypt(&piece),
+            &[ErrorKind::BadParameters],
         )?;
 
         let ciphertext = [&first.data[..], &second.data[..], &third.data[..]].concat();
@@ -1060,7 +1302,21 @@ fn expired_deadline(run: &mut Run<'_>) -> Checked {
         took < AT_ONCE,
         "a creation that arrived after its deadline took {took:?} to return"
     );
-    run.left_nothing(&id, "a creation that arrived after its deadline")
+    run.left_nothing(&id, "a creation that arrived after its deadline")?;
+
+    // A key that is there: a call that arrives late says nothing of it, and
+    // does not destroy it.
+    let made = run.make(false)?;
+    let late = [ErrorKind::Unavailable, ErrorKind::OutcomeUnknown];
+    let describe = run.backend.describe_key(&ctx, &made.id, &made.key);
+    refused("describe_key, after its deadline,", describe, &late)?;
+    let destroy = run.backend.destroy_key(&ctx, &made.id, &made.key);
+    refused("destroy_key, after its deadline,", destroy, &late)?;
+    ok(
+        "describe_key of a key whose destruction arrived after its deadline",
+        run.describe(&made),
+    )?;
+    Ok(())
 }
 
 // --- 9 ------------------------------------------------------------------------
@@ -1087,6 +1343,20 @@ fn states(run: &mut Run<'_>) -> Checked {
         "a new key is Pre-Active; the kept attributes of its facts say {:?}",
         state(&made.facts)
     );
+    // Such a backend uses a key only while it is Active.
+    if run.declares(Call::Crypt) && made.asked.algorithm == Some(aes()) {
+        let [gcm, _] = modes();
+        let plaintext = pattern(64);
+        let request = gcm.request(Direction::Encrypt, &plaintext, gcm.iv);
+        let early = run
+            .backend
+            .crypt(&run.ctx(), &made.id, &made.key, &request);
+        refused(
+            "crypt with a key that is Pre-Active",
+            early,
+            &[ErrorKind::WrongState, ErrorKind::UnsupportedParameters],
+        )?;
+    }
     ok(
         "set_state, activating a new key,",
         set(&StateChange::Activate),
@@ -1111,7 +1381,34 @@ fn states(run: &mut Run<'_>) -> Checked {
         "set_state, activating a compromised key,",
         set(&StateChange::Activate),
         &[ErrorKind::WrongState],
-    )
+    )?;
+
+    // Deactivate, and a Revoke that is not a compromise, both take an
+    // active key to Deactivated.
+    let superseded = StateChange::Revoke {
+        reason: RevocationReasonCode::Superseded.into(),
+        compromised_at: None,
+        message: Some("kmipkit-plugin-check".to_owned()),
+    };
+    for (name, change) in [
+        ("deactivated", StateChange::Deactivate),
+        ("revoked as superseded", superseded),
+    ] {
+        let made = run.make(false)?;
+        let set = |change: &StateChange| {
+            run.backend
+                .set_state(&run.ctx(), &made.id, &made.key, change)
+        };
+        ok("set_state, activating a new key,", set(&StateChange::Activate))?;
+        ok(&format!("set_state, of an active key that is {name},"), set(&change))?;
+        let facts = ok("describe_key", run.describe(&made))?;
+        ensure!(
+            is(&facts, State::Deactivated),
+            "after an active key was {name}, describe_key says its state is {:?}",
+            state(&facts)
+        );
+    }
+    Ok(())
 }
 
 // --- 10 -----------------------------------------------------------------------
@@ -1872,5 +2169,47 @@ fn macs(run: &mut Run<'_>) -> Checked {
             }
         }
     }
+    Ok(())
+}
+
+// --- 14 -----------------------------------------------------------------------
+
+/// What the backend declares, without the libraries it loaded: they may
+/// change when it is opened again.
+fn but_loaded(capabilities: &Capabilities) -> Capabilities {
+    let mut capabilities = capabilities.clone();
+    capabilities.loaded.clear();
+    capabilities
+}
+
+/// The checks before this one made the backend refuse in many ways, and
+/// every answer was read as it came ([`Watched`]). This one makes it refuse
+/// twice more, with a secret in the request, and says what was shown.
+fn nothing_shown(run: &mut Run<'_>) -> Checked {
+    // Material that is not what the request says: a byte too many.
+    if let Some(spec) = run.spec_for(Call::ImportKey) {
+        let id = run.id();
+        let material = Material::clear(spec.class, pattern(spec.length_bits / 8 + 1));
+        let request = ImportKey::new(id.clone(), spec, usage(), true, material);
+        if let Ok(created) = run.backend.import_key(&run.ctx(), &request) {
+            run.made.push((id, created.key));
+        }
+    }
+    // A key that leaves is seen when it leaves, and then where it is said.
+    if run.declares(Call::ExportKey)
+        && let Ok(made) = run.make(true)
+    {
+        let _ = run.backend.export_key(&run.ctx(), &made.id, &made.key);
+        let _ = run.describe(&made);
+    }
+
+    let looked = run.backend.looked();
+    let (errors, answers) = (looked.errors, looked.answers);
+    let shown = looked.shown.join("; ");
+    drop(looked);
+    run.note(format!(
+        "{errors} errors and {answers} answers were read; the log of the plugin was not"
+    ));
+    ensure!(shown.is_empty(), "{shown}");
     Ok(())
 }

@@ -489,8 +489,11 @@ reasons.
 
 `kmipkit-plugin-check` is the checker a plugin must pass. It takes a
 plugin and its configuration, calls the backend as the server would, and
-writes a report of thirteen checks. A check is skipped when the backend does
+writes a report of fourteen checks. A check is skipped when the backend does
 not declare what it is about.
+[`contract-checks.md`](contract-checks.md) takes this page promise by
+promise: the check that looks at each, the broken backend that proves the
+check, or why nothing can look.
 
 ```rust
 use kmipkit_plugin::Config;
@@ -507,17 +510,23 @@ keys, uses them and destroys them. It never touches a key it did not
 create.
 
 1. What is declared works, and what is not answers `NotSupported`. `open`
-   answers `BadSettings` to settings that are not JSON.
-2. The facts of a new key are what was asked, and `describe_key` agrees.
+   answers `BadSettings` to settings that are not JSON. The capabilities are
+   the same when the backend is opened again. A library that was loaded has
+   the SHA-256 that is said. A request that is too large is `NoSpace`.
+2. The facts of a new key are what was asked, and `describe_key` agrees. A
+   digest among them is that of the key.
 3. A reference is good after the backend is closed and opened again.
 4. With labels, a repeated creation creates no second key.
-5. Destroying twice is not an error, and the key is gone.
+5. Destroying twice is not an error, and the key is gone: every call about
+   it answers `KeyNotFound`, and `find_key` does not find it.
 6. What is encrypted decrypts to the same, and impossible parameters are
-   refused.
+   refused. The tag travels apart, and a wrong one is `CryptoFailure`. With
+   no IV the backend chooses one, gives it, and never the same twice.
 7. A feature the backend does not understand is refused.
-8. A call after its deadline returns at once and creates nothing.
+8. A call after its deadline returns at once, and neither creates nor
+   destroys.
 9. A change of state shows in `describe_key`, and an impossible one is
-   `WrongState`.
+   `WrongState`. A key is used only while it is Active.
 10. `list_keys`, page by page, shows everything created.
 11. The backend takes `max_concurrent` calls at the same time.
 12. A key pair signs, and its signatures verify and no others do. The
@@ -526,15 +535,21 @@ create.
     the length of its hash is not signed. A private key that is
     imported comes back the same when it is exported.
 13. A MAC is the right one, and no other verifies.
+14. No error and no answer of the checks before shows the material of a
+    key, the data, the tag or the MAC of a call, nor a secret of the
+    settings that the author names: as it is, in hexadecimal, in base64 or
+    as a list of numbers.
 
 The checker cannot see everything. It signs with RSA of 2048 bits, on P-256
 and with Ed25519, always with SHA-256, and its MAC is HMAC-SHA256. It cannot
 see whether a reference survives a restart of the machine, whether a key that
 must not leave is really kept in, whether a MAC is compared in constant time,
-or how a backend behaves when it is down or when the connection is cut.
+what a plugin writes in its own log, or how a backend behaves when it is
+down or when the connection is cut.
 
-`kmipkit-plugin-fake` is a backend in memory that passes the thirteen
-checks. It is also the example of every call. `kmipkit-plugin-example` is the
+`kmipkit-plugin-fake` is a backend in memory that passes the fourteen
+checks, and that can be told to break each promise they look at
+(`Fault`). It is also the example of every call. `kmipkit-plugin-example` is the
 one of a whole plugin, in a process of its own.
 
 ## What 0.2 leaves open

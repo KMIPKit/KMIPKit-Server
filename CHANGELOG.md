@@ -327,3 +327,17 @@ released yet.
   the OASIS cases and the battery say of it.
 - `cargo xtask conformance` takes the plugin as a fourth argument, and writes
   the page of each.
+- **The checker looks at every promise of the contract, or says why it
+  cannot** (decision 0040,
+  [`docs/contract-checks.md`](docs/contract-checks.md)). It has fourteen
+  checks. The thirteen there were look at more: the tag apart and a tag that
+  is wrong, the IV the backend chooses, a destroyed key in every call and in
+  `find_key`, a `destroy_key` that arrives late, *Deactivate* and a *Revoke*
+  that is not a compromise, a key that is used before it is Active, the
+  capabilities when the backend is opened again, the hash of each library, a
+  request that is too large, every size that is declared, a digest. The new
+  one reads every error and every answer for a key, the data of a call or a
+  secret of the settings. **A plugin that passed may fail now.**
+  `check_with` takes what the author has to tell: the secrets of its
+  settings. The fake backend has 47 ways of being wrong, `Fault::ALL`, and
+  each makes its check fail.
