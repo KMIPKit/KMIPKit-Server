@@ -63,7 +63,7 @@ pub struct Plugin {
 }
 
 /// The plugins, the first the one that is meant when none is named.
-const PLUGINS: [Plugin; 2] = [
+const PLUGINS: [Plugin; 3] = [
     Plugin {
         name: "software",
         page: "docs/conformance.md",
@@ -72,8 +72,9 @@ const PLUGINS: [Plugin; 2] = [
         lab: "the lab of `deploy/compose.yaml`",
         played: "with the software plugin",
         others: "Another plugin may do less: this page is of
-this one. That of the PKCS#11 plugin is
-[`conformance-pkcs11.md`](conformance-pkcs11.md).",
+this one. There is one of the PKCS#11 plugin
+([`conformance-pkcs11.md`](conformance-pkcs11.md)) and one of the KMIP bridge
+([`conformance-kmip.md`](conformance-kmip.md)).",
     },
     Plugin {
         name: "pkcs11",
@@ -86,6 +87,19 @@ its process, SoftHSM 2.6.1 behind it, `import: true`,",
         others: "**It was played with
 no HSM**: what another token does depends on its mechanisms
 ([`plugin-pkcs11.md`](plugin-pkcs11.md)). The page of the software plugin is
+[`conformance.md`](conformance.md).",
+    },
+    Plugin {
+        name: "kmip",
+        page: "docs/conformance-kmip.md",
+        expected: "conformance/kmip",
+        title: "Conformance of the KMIP bridge",
+        lab: "a lab with Cosmian KMS 5.30.0",
+        played: "with the KMIP bridge, Cosmian
+KMS 5.30.0 behind it,",
+        others: "**It is of that server and
+no other**: what the bridge does depends on what the other server does
+([`plugin-kmip.md`](plugin-kmip.md)). The page of the software plugin is
 [`conformance.md`](conformance.md).",
     },
 ];

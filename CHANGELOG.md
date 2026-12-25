@@ -336,6 +336,7 @@ released yet.
   have changed, and the journal settles it. The number of each request goes in
   its *Client Correlation Value*. **It was tried with Cosmian KMS 5.30.0.** A key
   cannot be created with an *Activation Date* through it yet: create it, and then
-  *Activate* it. A lab takes `name: kmip` too.
+  *Activate* it. [`docs/conformance-kmip.md`](docs/conformance-kmip.md) has the
+  OASIS cases. A lab takes `name: kmip` too.
 - `cargo xtask conformance` takes the plugin as a fourth argument, and writes
   the page of each.

@@ -356,9 +356,55 @@ jobs:
           echo "KMIPKIT_BRIDGE_SETTINGS={\"host\": \"127.0.0.1\", \"server_ca_file\": \"$certs/ca.crt\", \"certificate_file\": \"$certs/client.crt\", \"key_file\": \"$RUNNER_TEMP/bridge.key\", \"profile\": \"cosmian_kms/5.30.0\"}" >> "$GITHUB_ENV"
       - name: The checker of the contract, and the tests of the bridge
         run: cargo test -p kmipkit-plugin-kmip --locked --test server -- --ignored --nocapture --test-threads=1
-      - name: The log of the server
+      - name: The journal, cut at each step
+        run: |
+          eval "$(scripts/test-postgres.sh start)"
+          echo "::add-mask::$KMIPKIT_SERVER_TEST_POSTGRES"
+          password="${KMIPKIT_SERVER_TEST_POSTGRES#*kmipkit:}"
+          (umask 077; echo "${password%%@*}" > "$RUNNER_TEMP/postgres-password")
+          export KMIPKIT_SERVER_TEST_POSTGRES
+          cargo test -p kmipkit-server-core --locked --test bridge -- --ignored --nocapture
+      # What the cases ask that the two servers do not do is in
+      # conformance/kmip/.
+      - name: The OASIS cases and the battery
+        run: |
+          cat > "$RUNNER_TEMP/lab.yaml" <<END
+          listen:
+            address: 127.0.0.1:5697
+          catalogue:
+            host: 127.0.0.1
+            port: 55432
+            database: kmipkit
+            user: kmipkit
+            password_file: postgres-password
+            idle_connections: 32
+          plugin:
+            name: kmip
+            settings:
+              host: 127.0.0.1
+              server_ca_file: certs/ca.crt
+              certificate_file: certs/client.crt
+              key_file: bridge.key
+              profile: cosmian_kms/5.30.0
+          END
+          cargo build --locked -p kmipkit-server
+          target/debug/kmipkit-server lab "$RUNNER_TEMP/lab.yaml" "$RUNNER_TEMP/lab" 2> "$RUNNER_TEMP/server.log" &
+          server=$!
+          timeout 60 sh -c 'until target/debug/kmipkit-server health 127.0.0.1:5697 2>/dev/null; do sleep 1; done'
+          cargo xtask conformance kmipkit "$RUNNER_TEMP/lab/clients" 5697 kmip
+          kill "$server"
+          wait "$server"
+          if grep '^ERROR' "$RUNNER_TEMP/server.log"; then exit 1; fi
+      - name: The page is what they said
+        run: |
+          git diff --exit-code docs/conformance-kmip.md || {
+            echo "::error::docs/conformance-kmip.md is not what the cases and the battery say: cargo xtask conformance"
+            exit 1
+          }
+      - name: The logs of the two servers
         if: failure()
         run: |
+          tail -100 "$RUNNER_TEMP/server.log" || true
           docker logs cosmian-kms 2>&1 | tail -200
 
   # The PKCS#11 plugin against SoftHSM: the package of the distribution, and
