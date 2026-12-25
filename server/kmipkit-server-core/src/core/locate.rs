@@ -104,6 +104,11 @@ impl Core {
             limit,
             ..Search::default()
         };
+        let most = self.settings.locate_most_attributes;
+        if request.attributes.len() > most {
+            let why = format!("a search names at most {most} attributes here");
+            return Err(refusal(ResultReason::ServerLimitExceeded, why));
+        }
         let mut possible = asked(&request.attributes, &mut search, call.version, now)?;
 
         // "If omitted, then only on-line objects SHALL be returned."

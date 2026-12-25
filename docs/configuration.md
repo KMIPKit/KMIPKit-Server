@@ -69,6 +69,7 @@ limits:
   max_connections_per_client: 16
   max_request_bytes: 1048576
   max_batch_items: 64
+  max_response_bytes: 16777216
   max_depth: 32
   handshake_timeout_seconds: 10
   idle_timeout_seconds: 60
@@ -114,9 +115,12 @@ journal:
 locate:
   maximum_items: 1000
   count_up_to: 10000
+  maximum_attributes: 64
 
 objects:
   lease_time_seconds: 3600
+  max_attributes: 1000
+  max_attribute_bytes: 1048576
 
 streams:
   max_bytes: 16777216
@@ -173,6 +177,7 @@ Each is a whole number, 1 or more.
 | `max_connections_per_client` | 16 | Connections open at once of one client | The new connection is closed, after the handshake |
 | `max_request_bytes` | 1048576 (1 MiB) | The largest request | *Server Limit Exceeded*, and the connection is closed: the rest of the message is not read |
 | `max_batch_items` | 64 | The most items in one request | *Server Limit Exceeded* |
+| `max_response_bytes` | 16777216 (16 MiB) | The largest response, also for a client that gives a larger *Maximum Response Size* or none. 4294967295 at most ([decision 0060](decisions/0060-how-much-an-object-and-an-answer-may-take.md)) | *Response Too Large*, in the item that does not fit |
 | `max_depth` | 32 | The deepest nesting of structures in a request. 128 at most | *Server Limit Exceeded* |
 | `handshake_timeout_seconds` | 10 | How long the whole TLS handshake may take | The connection is closed |
 | `idle_timeout_seconds` | 60 | How long a connection may say nothing: between two requests, and between two parts of one | The connection is closed |
@@ -422,14 +427,17 @@ The block is optional.
 |---|---|---|
 | `maximum_items` | 1000 | The most identifiers one *Locate* answers, and how many it answers when the client names no *Maximum Items*. A client reads the rest in pages, with *Offset Items*. From 1 to 100000 |
 | `count_up_to` | 10000 | Up to how many objects a *Locate* counts to say its *Located Items*. A search that finds more is answered without it. Higher, and a search that finds many objects costs more each time. From 1 to 10000000 |
+| `maximum_attributes` | 64 | The most attributes a *Locate* names. More is *Server Limit Exceeded*. The time PostgreSQL takes grows much faster than their number: on one machine, 0.1 seconds with 64 and 1.4 with 200. From 1 to 200 |
 
-## `objects`: what every object is given
+## `objects`: what every object is given, and how much it may have
 
 The block is optional.
 
 | Setting | Default | What it is |
 |---|---|---|
 | `lease_time_seconds` | 3600 | The *Lease Time* of every object made from then on: the longest lease the server would give for it, which a *Check* is held to. The server grants no lease yet (*Obtain Lease*), so today it is what a client reads and no more. From 1 to 4294967295 |
+| `max_attributes` | 1000 | The most attributes an object may have. Those the server gives are counted when a client adds one more, and not when the object is made. More is *Server Limit Exceeded*; an object that has more already keeps them, and may lose some. From 1 to 10000 |
+| `max_attribute_bytes` | 1048576 (1 MiB) | The most bytes the attributes of an object may have together, counted in the same way. From 1 to 4294967295 |
 
 ## `streams`: data in several requests
 

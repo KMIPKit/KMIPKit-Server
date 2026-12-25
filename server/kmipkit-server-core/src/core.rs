@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kmipkit::s2c::Refusal;
-use kmipkit::spec::{Operation, ResultReason};
+use kmipkit::spec::{ObjectType, Operation, ResultReason};
 use kmipkit::ttlv::Ttlv;
 use kmipkit_plugin::{BackendError, Call as Declared, Context, DestroyKind, ErrorKind, Health};
 
@@ -85,9 +85,17 @@ pub struct Settings {
     /// Up to how many objects a *Locate* counts to say its *Located
     /// Items*. A search that finds more does not say how many. 10000.
     pub locate_count_most: u32,
+    /// The most attributes a *Locate* names. 64. Each is one more table for
+    /// PostgreSQL to join, and the time grows much faster than their number.
+    pub locate_most_attributes: usize,
     /// The *Lease Time* of every object: the longest lease the server
     /// gives, in seconds. 3600.
     pub lease_time: u32,
+    /// The most attributes an object has. 1000. What a client gives to a
+    /// new object is counted, and everything when it gives one more.
+    pub most_attributes: usize,
+    /// The most bytes the attributes of an object have together. 1 MiB.
+    pub most_attribute_bytes: usize,
     /// The most data one use of a key in several requests takes, in all of
     /// them. 16 MiB.
     pub stream_max_bytes: usize,
@@ -112,7 +120,10 @@ impl Default for Settings {
             journal_look_for: Duration::from_secs(300),
             locate_most: 1000,
             locate_count_most: 10_000,
+            locate_most_attributes: 64,
             lease_time: 3600,
+            most_attributes: 1000,
+            most_attribute_bytes: 1024 * 1024,
             stream_max_bytes: 16 << 20,
             stream_idle: Duration::from_secs(60),
             streams_per_client: 16,
@@ -433,6 +444,18 @@ impl Drop for Working<'_> {
 impl Operations for Core {
     fn list(&self) -> &[Operation] {
         &self.operations
+    }
+
+    /// Those a client registers, whatever the backend makes.
+    fn object_types(&self) -> &[ObjectType] {
+        &[
+            ObjectType::Certificate,
+            ObjectType::SymmetricKey,
+            ObjectType::PublicKey,
+            ObjectType::PrivateKey,
+            ObjectType::SecretData,
+            ObjectType::OpaqueObject,
+        ]
     }
 
     fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {

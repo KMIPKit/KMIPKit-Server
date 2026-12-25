@@ -19,7 +19,7 @@ use kmipkit::spec::{
 use kmipkit::ttlv::{Ttlv, Value};
 use kmipkit_plugin::{CreateKey, Created, ImportKey, KeyClass, KeyRef, KeySpec, ObjectId};
 
-use super::{Core, TENANT, attributes, backend_refusal, catalogue_refusal, outcome};
+use super::{Core, Settings, TENANT, attributes, backend_refusal, catalogue_refusal, outcome};
 use super::{journal, material};
 use crate::door::{Call, Step, seen};
 use crate::store::{Attribute, AuditLine, JournalKind, Object, StoreError, Stored};
@@ -61,7 +61,8 @@ pub(super) use first;
 
 /// Reads the attributes of a *Create* or of a *Register*
 /// ([`attributes::given`]).
-pub(super) fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
+pub(super) fn wanted(attributes: &[Given], settings: &Settings) -> Result<Wanted, Refusal> {
+    few(attributes.len(), settings)?;
     let given = attributes::given(attributes)?;
     // These the server writes itself, with what was made or what came.
     let written = |attribute: &&Given| {
@@ -75,6 +76,8 @@ pub(super) fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
         )
     };
     let rows = given.iter().filter(|attribute| !written(attribute));
+    let rows = rows.map(attributes::kept).collect::<Result<Vec<_>, _>>()?;
+    room(&rows, settings)?;
     let activation = first!(given, ActivationDate);
     let active = activation.is_some_and(|date| date <= attributes::now());
     Ok(Wanted {
@@ -83,13 +86,44 @@ pub(super) fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
         extractable: first!(given, Extractable).unwrap_or(true),
         sensitive: first!(given, Sensitive).unwrap_or(false),
         fresh: first!(given, Fresh).unwrap_or(true),
-        rows: rows.map(attributes::kept).collect::<Result<_, _>>()?,
+        rows,
         active,
         dated: (activation.is_some() && !active)
             || first!(given, DeactivationDate).is_some()
             || first!(given, ProtectStopDate).is_some(),
         given,
     })
+}
+
+/// Whether an object may have so many attributes: asked before they are looked at one by one (decision 0060).
+pub(super) fn few(count: usize, settings: &Settings) -> Result<(), Refusal> {
+    if count <= settings.most_attributes {
+        return Ok(());
+    }
+    let why = format!(
+        "an object has at most {} attributes here",
+        settings.most_attributes
+    );
+    Err(refusal(ResultReason::ServerLimitExceeded, why))
+}
+
+/// Whether an object may have these attributes.
+pub(super) fn room(rows: &[Attribute], settings: &Settings) -> Result<(), Refusal> {
+    few(rows.len(), settings)?;
+    if attribute_bytes(rows) <= settings.most_attribute_bytes {
+        return Ok(());
+    }
+    let why = format!(
+        "the attributes of an object have at most {} bytes here",
+        settings.most_attribute_bytes
+    );
+    Err(refusal(ResultReason::ServerLimitExceeded, why))
+}
+
+pub(super) fn attribute_bytes(rows: &[Attribute]) -> usize {
+    rows.iter()
+        .map(|row| row.name.len() + row.value.len())
+        .sum()
 }
 
 pub(super) fn missing(what: &str, name: &str) -> Refusal {
@@ -284,7 +318,7 @@ impl Core {
                 if request.protection_storage_masks.is_some() {
                     return Err(no_masks());
                 }
-                let mut wanted = wanted(&request.attributes)?;
+                let mut wanted = wanted(&request.attributes, &self.settings)?;
                 let key = key_wanted(&wanted.given)?;
                 made_here(&mut wanted)?;
                 if wanted.dated && self.keeps_state() {
@@ -319,8 +353,8 @@ impl Core {
         let request = CreateKey::new(id.clone(), spec, usage, wanted.extractable);
         let now = attributes::now();
         let object = |created: &Created| {
-            // What the backend made, which is what it was asked for
-            // (`checked` sees to it).
+            // What the backend says it made, which the contract lets
+            // differ from what it was asked for.
             let facts = &created.facts;
             let algorithm = facts.spec.algorithm.unwrap_or(algorithm.into());
             let length = i32::try_from(facts.spec.length_bits).unwrap_or(0);
@@ -745,13 +779,29 @@ impl Core {
         if request.protection_storage_masks.is_some() {
             return Err(no_masks());
         }
+        few(request.attributes.len(), &self.settings)?;
         let brought = material::brought(&request.object)?;
         let said = &brought.said;
+        // A name of a certificate may have what no attribute can.
+        for said in said {
+            attributes::kept(said)?;
+        }
         // What a request says twice, in its attributes and in its object,
         // it says alike. Then it is the object that is heard: those are
         // attributes the server sets.
         let mut asked = Vec::new();
-        for attribute in &request.attributes {
+        for (place, attribute) in request.attributes.iter().enumerate() {
+            // Before what the object says too is left out.
+            let tag = attribute.tag();
+            let once = tag.known().and_then(attributes::single).is_some();
+            if once
+                && request.attributes[..place]
+                    .iter()
+                    .any(|other| other.tag() == tag)
+            {
+                let why = format!("the attribute {tag} is given more than once");
+                return Err(refusal(ResultReason::AttributeSingleValued, why));
+            }
             let read = match attribute {
                 Given::CryptographicAlgorithm(named) => {
                     Given::CryptographicAlgorithm(material::of_a_key(*named))
@@ -770,17 +820,30 @@ impl Core {
                 }
             }
         }
-        let wanted = wanted(&asked)?;
+        let wanted = wanted(&asked, &self.settings)?;
         let given = &wanted.given;
         let algorithm =
             first!(said, CryptographicAlgorithm).or(first!(given, CryptographicAlgorithm));
         let length = first!(said, CryptographicLength).or(first!(given, CryptographicLength));
         let usage = first!(given, CryptographicUsageMask);
+        // What is not read in the object is the client's word: it is one
+        // that can be true.
+        if let Some(length) = length {
+            bits(length)?;
+        }
+        if algorithm.is_some_and(|named| named.known().is_none()) {
+            let why = "unknown Cryptographic Algorithm";
+            return Err(refusal(ResultReason::InvalidAttributeValue, why));
+        }
+        // KMIP 2.1, section 4.16: they are of public and private keys.
+        let of_a_pair = matches!(
+            brought.object_type,
+            ObjectType::PublicKey | ObjectType::PrivateKey
+        );
         if first!(given, CryptographicDomainParameters).is_some()
-            && (brought.object_type == ObjectType::SymmetricKey
-                || algorithm.is_some_and(|named| named == CryptographicAlgorithm::Rsa))
+            && (!of_a_pair || algorithm.is_some_and(|named| named == CryptographicAlgorithm::Rsa))
         {
-            let why = "this key has no Cryptographic Domain Parameters";
+            let why = "this object has no Cryptographic Domain Parameters";
             return Err(refusal(ResultReason::InvalidAttribute, why));
         }
         // Section 6.1.43, table 293: a key is registered with the three;

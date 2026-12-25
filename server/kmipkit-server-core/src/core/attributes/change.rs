@@ -15,7 +15,9 @@ use kmipkit::s2c::Refusal;
 use kmipkit::spec::{AdjustmentType, Enumeration, ResultReason, State, Tag};
 use kmipkit::ttlv::{Ttlv, Value};
 
-use super::{By, Change, KEPT_AS, Rule, VENDOR, heard, kept, read, refusal, row_name, rule, set};
+use super::{
+    By, Change, KEPT_AS, Rule, VENDOR, heard, kept, read, refusal, row_name, rule, set, vendor_id,
+};
 use crate::core::catalogue_refusal;
 use crate::store::Attribute;
 
@@ -146,6 +148,7 @@ impl Reasons {
                 vendor_identification: id,
                 attribute_name: name,
             } => {
+                vendor_id(id)?;
                 let name = format!("{id}:{name}");
                 match id.as_str() {
                     // Section 4.60: those of the server.
@@ -163,6 +166,22 @@ impl Reasons {
             }
         }
     }
+}
+
+/// The places of the rows a client means with an attribute it gives, which
+/// is kept as `kept`. In KMIP 3.0 each kind of link is an attribute of its
+/// own, and here they are all rows of one name.
+fn places_of(rows: &[Attribute], given: &Given, kept: &Given) -> Vec<usize> {
+    let mut places = places(rows, &row_name(kept));
+    if !matches!(given, Given::Link(_))
+        && let Some(asked) = given.as_link()
+    {
+        places.retain(|place| {
+            let had = read(&rows[*place]).and_then(|had| had.as_link());
+            had.is_some_and(|had| had.link_type == asked.link_type)
+        });
+    }
+    places
 }
 
 /// The places of the rows of an attribute.
@@ -291,7 +310,6 @@ fn zero(tag: Tag) -> Option<Given> {
         Value::Integer(0),
         Value::LongInteger(0),
         Value::Interval(0),
-        Value::DateTime(0),
         Value::Boolean(false),
     ];
     zeros.into_iter().find_map(|zero| {
@@ -334,11 +352,13 @@ fn adjusted(
         Some(AdjustmentValue::Interval(amount)) => i64::from(amount),
         Some(_) => return Err(wrong()),
     };
-    let amount = match how {
-        AdjustmentType::Decrement => amount.checked_neg().ok_or_else(range)?,
-        _ => amount,
+    let moved = |number: i64| {
+        let moved = match how {
+            AdjustmentType::Decrement => number.checked_sub(amount),
+            _ => number.checked_add(amount),
+        };
+        moved.ok_or_else(range)
     };
-    let moved = |number: i64| number.checked_add(amount).ok_or_else(range);
     let value = match (how, value) {
         (AdjustmentType::Negate, Value::Boolean(flag)) => Value::Boolean(!flag),
         (AdjustmentType::Negate, Value::Integer(number)) => {
@@ -388,15 +408,18 @@ pub(in crate::core) fn apply(
             let (new, rule) = ADD.known(new)?;
             add(rows, new, &rule, at, &ADD)?
         }
-        Asked::Modify { current, new } => {
-            let (new, rule) = MODIFY.known(new)?;
+        Asked::Modify {
+            current,
+            new: given,
+        } => {
+            let (new, rule) = MODIFY.known(given)?;
             let name = row_name(&new);
             // Before the object is looked at: what no client changes is
             // read-only whether this object has it or not.
             if rule.change == Change::Never {
                 return Err(MODIFY.read_only(&name));
             }
-            let of_it = places(rows, &name);
+            let of_it = places_of(rows, given, &new);
             let missing = || {
                 let why = format!("the object has no attribute {name}");
                 refusal(ResultReason::AttributeNotFound, why)
@@ -417,7 +440,9 @@ pub(in crate::core) fn apply(
                 },
                 Some(current) => {
                     let (current, _) = MODIFY.known(current)?;
-                    if row_name(&current) != name {
+                    let kind = |given: &Given| given.as_link().map(|link| link.link_type);
+                    let one_kind = matches!(given, Given::Link(_)) || kind(&current) == kind(&new);
+                    if row_name(&current) != name || !one_kind {
                         let why = "Current Attribute and New Attribute are two attributes";
                         return Err(refusal(ResultReason::InvalidField, why));
                     }
@@ -434,9 +459,9 @@ pub(in crate::core) fn apply(
             };
             put(rows, place, new, &rule, at, &MODIFY)?
         }
-        Asked::Set(new) => {
-            let (new, rule) = SET.known(new)?;
-            match places(rows, &row_name(&new))[..] {
+        Asked::Set(given) => {
+            let (new, rule) = SET.known(given)?;
+            match places_of(rows, given, &new)[..] {
                 [] => add(rows, new, &rule, at, &SET)?,
                 [one] => put(rows, one, new, &rule, at, &SET)?,
                 _ => return Err(several(&row_name(&new))),
@@ -863,5 +888,96 @@ mod tests {
             reference: Some(reference("x", "a")),
         };
         assert_eq!(asked.tag(), None);
+    }
+
+    #[test]
+    fn a_kind_of_link_of_3_0_is_an_attribute_of_its_own() {
+        use kmipkit::protocol::Identifier;
+        use kmipkit::protocol::attributes::Link;
+        use kmipkit::spec::LinkType;
+        let id = |id: &str| Identifier::Id(id.to_owned());
+        let kept = |kind, to: Identifier| Given::Link(Link::new(kind, to));
+        let private = kept(LinkType::PrivateKeyLink, id("private"));
+        let certificate = kept(LinkType::CertificateLink, id("certificate"));
+        // Another kind goes beside the one there is, and not in its place.
+        let set = Asked::Set(Given::CertificateLink(id("certificate")));
+        assert_eq!(
+            after(std::slice::from_ref(&private), &set, &AT),
+            Ok(vec![private.clone(), certificate.clone()])
+        );
+        let both = [private.clone(), certificate];
+        let modify = |current: Option<Given>, new| {
+            let asked = Asked::Modify { current, new };
+            after(&both, &asked, &AT)
+        };
+        let new = Given::CertificateLink(id("another"));
+        let another = kept(LinkType::CertificateLink, id("another"));
+        assert_eq!(
+            modify(None, new.clone()),
+            Ok(vec![private.clone(), another])
+        );
+        assert_eq!(
+            modify(Some(Given::PrivateKeyLink(id("private"))), new),
+            Err(ResultReason::InvalidField)
+        );
+        // One that names its object by its name is of the same attribute.
+        let by_name = Given::PrivateKeyLink(Identifier::Name("private".to_owned()));
+        let asked = Asked::Modify {
+            current: Some(Given::PrivateKeyLink(id("private"))),
+            new: by_name.clone(),
+        };
+        let had = std::slice::from_ref(&private);
+        assert_eq!(after(had, &asked, &AT), Ok(vec![by_name.clone()]));
+        assert_eq!(
+            after(had, &Asked::Set(by_name.clone()), &AT),
+            Ok(vec![by_name])
+        );
+        // In 2.x they are one attribute, whose values are changed one for
+        // another.
+        let public = kept(LinkType::PublicKeyLink, id("public"));
+        assert_eq!(
+            after(had, &Asked::Set(public.clone()), &AT),
+            Ok(vec![public])
+        );
+    }
+
+    #[test]
+    fn a_vendor_identification_that_cannot_be_names_no_attribute_of_another() {
+        let had = [vendor("x", "a:b", Value::Integer(1))];
+        let delete = Asked::Delete {
+            current: None,
+            reference: Some(reference("x:a", "b")),
+        };
+        let adjust = Asked::Adjust {
+            reference: reference("x:a", "b"),
+            how: AdjustmentType::Increment,
+            by: None,
+        };
+        for asked in [delete, adjust] {
+            assert_eq!(
+                after(&had, &asked, &AT),
+                Err(ResultReason::InvalidAttributeValue)
+            );
+        }
+    }
+
+    #[test]
+    fn a_decrement_is_a_subtraction_and_a_date_does_not_begin_at_zero() {
+        let count = |number| vendor("x", "count", Value::LongInteger(number));
+        let least = Asked::Adjust {
+            reference: reference("x", "count"),
+            how: AdjustmentType::Decrement,
+            by: Some(AdjustmentValue::LongInteger(i64::MIN)),
+        };
+        assert_eq!(
+            after(&[count(-10)], &least, &AT),
+            Ok(vec![count(i64::MAX - 9)])
+        );
+        let date = Asked::Adjust {
+            reference: Tag::ActivationDate.into(),
+            how: AdjustmentType::Increment,
+            by: Some(AdjustmentValue::Interval(60)),
+        };
+        assert_eq!(after(&[], &date, &AT), Err(ResultReason::InvalidDataType));
     }
 }

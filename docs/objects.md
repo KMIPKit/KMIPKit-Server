@@ -295,7 +295,11 @@ it once the object exists.
   and an attribute it does not have, *Attribute Not Found*. The whole
   table is in decision 0022.
 - **A date out of its time** is *Wrong Key Lifecycle State*, and
-  *Permission Denied* to a client of KMIP 2.0.
+  *Permission Denied* to a client of KMIP 2.0. A *Process Start Date* or a
+  *Protect Stop Date* that has arrived is read-only, in every version.
+- **In KMIP 3.0 each kind of link is an attribute of its own**: a *Set* or a
+  *Modify* of one leaves the others as they are. In 2.x they are the values
+  of one attribute, *Link*.
 - **A change is of any state otherwise**, of a destroyed object too.
 - **Every change sets the *Last Change Date*** and writes its line in the
   audit trail. The line never has a value.
@@ -322,7 +326,9 @@ it once the object exists.
 4.32). A name is of one object of the server that is not destroyed,
 whoever owns it, and *Create*, *Register*, *Add Attribute*, *Modify
 Attribute* and *Set Attribute* answer *Non Unique Name Attribute* to a
-name that is taken, the object's own too. The catalogue decides: of two
+name that is taken. An *Add* of a name the object has already is refused
+too; a *Modify* or a *Set* that leaves it the name it has is not. The
+catalogue decides: of two
 requests at once, one gets the name.
 
 - A destroyed object keeps its names as attributes, and they are free
@@ -461,7 +467,7 @@ the request names, the most recently created first
 |---|---|
 | No attribute | Every object |
 | A text, a number, an enumeration, a boolean | The objects that have exactly that value. A *Name* is found by its text |
-| A vendor attribute | The objects that have one with that *Vendor Identification*, that *Attribute Name* and that value |
+| A vendor attribute | The objects that have one with that *Vendor Identification*, that *Attribute Name* and that value, of that type: an *Integer* 1 is not a *Boolean* true |
 | A date once | The objects with that very date |
 | A date twice | The objects whose date is between the two, both included |
 | The largest date there is | Nothing is asked: "it is equivalent to an undefined attribute" |

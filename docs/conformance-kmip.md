@@ -215,10 +215,10 @@ server does not have, and says so.
 
 | Configuration | Checks | Pass | Pass, flexible only | Server refuses | Library error | Wrong result | Not in this version | Transport error |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2.0 TTLV/TLS | 629 | 287 | 0 | 258 | 1 | 18 | 65 | 0 |
-| 2.1 TTLV/TLS | 629 | 287 | 0 | 286 | 1 | 18 | 37 | 0 |
-| 3.0 TTLV/TLS | 629 | 277 | 0 | 315 | 1 | 27 | 9 | 0 |
-| **Total** | 1887 | 851 | 0 | 859 | 3 | 63 | 111 | 0 |
+| 2.0 TTLV/TLS | 629 | 290 | 0 | 258 | 1 | 15 | 65 | 0 |
+| 2.1 TTLV/TLS | 629 | 290 | 0 | 286 | 1 | 15 | 37 | 0 |
+| 3.0 TTLV/TLS | 629 | 280 | 0 | 315 | 1 | 24 | 9 | 0 |
+| **Total** | 1887 | 860 | 0 | 859 | 3 | 54 | 111 | 0 |
 
 *Flexible only*: it passed with an option of the library for servers that
 depart from the standard. *Not in this version*: that version of KMIP does
@@ -244,8 +244,6 @@ says of each what it expected; run it to read it.
 | Get / a Deactivated key | 3.0 |
 | Profile Information / returned by Query Profiles | 2.0, 2.1, 3.0 |
 | Quantum Safe: AES-128 for 13 years is refused (QS-M-2) / Protection Level High, Protection Period 409968000 seconds, Quantum Safe true | 2.0, 2.1, 3.0 |
-| Query / operations, objects, server information | 2.0, 2.1, 3.0 |
-| Query Objects: only object types of the version / the answer in this version | 2.0, 2.1, 3.0 |
 | RNG Parameters / returned by Query RNGs | 2.0, 2.1, 3.0 |
 | RSA Private Key: PKCS#1 / the default format of Get | 2.0, 2.1, 3.0 |
 | RSA Public Key: PKCS#1 / the default format of Get | 2.0, 2.1, 3.0 |
