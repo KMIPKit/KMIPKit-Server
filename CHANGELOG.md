@@ -500,3 +500,5 @@ released yet.
   - The guide of systemd closes `/etc/kmipkit-server` to other users, and puts
     the user of the server in the group of the plugin, which `check-plugin`
     needs by hand.
+  - `run` and `validate` warn if any user of the machine can read the
+    configuration file: the `settings` of a plugin may have a secret.

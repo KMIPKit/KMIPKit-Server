@@ -467,6 +467,25 @@ fn what_would_not_start_or_not_serve_is_not_valid() {
     }
 }
 
+/// A warning and no more: a file with no secret may be of everybody.
+#[test]
+fn a_file_that_any_user_can_read_is_said() {
+    let folder = Folder::new();
+    let valid = folder.configuration();
+    for command in ["validate", "run"] {
+        for (mode, is_said) in [(0o644, true), (0o604, true), (0o640, false), (0o600, false)] {
+            // With no PostgreSQL there, `run` ends after it.
+            let mut server = folder.command(command, &valid);
+            folder.write("server.yaml", &valid, mode);
+            let output = server.output().unwrap();
+            assert_eq!(output.status.success(), command == "validate");
+            let said = String::from_utf8(output.stderr).unwrap();
+            let line = "server.yaml: any user of this machine can read it";
+            assert_eq!(said.matches(line).count(), usize::from(is_said), "{said}");
+        }
+    }
+}
+
 /// As the guide writes the commands: from the folder of the file.
 #[test]
 fn a_file_named_from_its_own_folder_is_read() {
