@@ -10,7 +10,7 @@ permissions, its audit trail, KMIP 3.0.
 
 | | Tried | Not tried |
 |---|---|---|
-| Cosmian KMS 5.30.0 | The whole checker of the contract, the tests of the bridge, the journal cut at each step and the OASIS cases. In the continuous integration | |
+| Cosmian KMS 5.30.0 | The whole checker of the contract, with its endurance part and connections that are cut, the tests of the bridge, the journal cut at each step and the OASIS cases. In the continuous integration | |
 | Utimaco ESKM 8.54.9 | The spike this bridge comes from: eleven checks of contract 0.1 | **This bridge**: its pairs, signatures and MACs. [How](#with-an-eskm) |
 | Another server | This one, as the server at the other side: lost answers, silence, wrong certificates, keys that change there | Any other |
 | A server of KMIP 3.0 alone | | It does not open: the bridge speaks 2.1 and 2.0 |

@@ -131,6 +131,21 @@ impl Run<'_> {
         Ok(*self.backend.crypt(ctx, id, key, &decrypt)?.data == clear)
     }
 
+    /// Looks for the key of a creation that was refused: `Unavailable`
+    /// promises that nothing was done. After `OutcomeUnknown` there may be
+    /// one, which is destroyed when the check ends.
+    fn look_for(&mut self, id: &ObjectId, what: &str, error: &BackendError) -> Checked {
+        let found = ok("find_key", self.backend.find_key(&self.ctx(), id))?;
+        let left = !found.is_empty();
+        let found = found.into_iter().map(|found| (id.clone(), found.key));
+        self.made.extend(found);
+        ensure!(
+            !left || error.kind == ErrorKind::OutcomeUnknown,
+            "{what} answered {error}, and left a key in the backend"
+        );
+        Ok(())
+    }
+
     /// A context whose deadline is so far from now.
     fn within(&self, time: Duration) -> Context<'static> {
         let mut ctx = self.ctx();
@@ -270,7 +285,8 @@ fn short_deadlines(run: &mut Run<'_>, until: Instant) -> Checked {
 
     let (mut done, mut cut) = (0_u32, 0_u32);
     let mut latest = Duration::ZERO;
-    loop {
+    let mut cuts = Vec::new();
+    while cuts.len() < MOST_LEFT {
         for time in [1, 2, 5, 10, 20, 50, 100, 250].map(Duration::from_millis) {
             let mut in_time = |what: &str, started: Instant| {
                 let late = started.elapsed().saturating_sub(time);
@@ -315,18 +331,7 @@ fn short_deadlines(run: &mut Run<'_>, until: Instant) -> Checked {
                 }
                 Err(error) if absent(&error) => {
                     cut += 1;
-                    if !run.declares(Call::FindKey) {
-                        continue;
-                    }
-                    // `Unavailable` promises that nothing was done.
-                    let found = ok("find_key", run.backend.find_key(&run.ctx(), &id))?;
-                    let left = !found.is_empty();
-                    let found = found.into_iter().map(|found| (id.clone(), found.key));
-                    run.made.extend(found);
-                    ensure!(
-                        !left || error.kind == ErrorKind::OutcomeUnknown,
-                        "a creation with a deadline of {time:?} answered {error}, and left a key"
-                    );
+                    cuts.push((id, time, error));
                 }
                 Err(error) => {
                     return fail(format!(
@@ -339,6 +344,17 @@ fn short_deadlines(run: &mut Run<'_>, until: Instant) -> Checked {
         if Instant::now() >= until {
             break;
         }
+    }
+    // What was cut may still be under way: a request that left is done a
+    // little later, or never.
+    if !cuts.is_empty() && run.declares(Call::FindKey) {
+        thread::sleep(AT_ONCE);
+        for (id, time, error) in cuts {
+            let what = format!("a creation with a deadline of {time:?}");
+            run.look_for(&id, &what, &error)?;
+        }
+    } else if !cuts.is_empty() {
+        run.note("find_key is not declared: what was cut may have left keys in the backend");
     }
     run.note(format!(
         "of the calls with a deadline of 1 to 250 ms, {done} were done and {cut} were not; the \
@@ -535,7 +551,10 @@ fn goes_and_comes_back(run: &mut Run<'_>, until: Instant) -> Checked {
     if let Err(why) = switch.turn(true) {
         return fail(format!("the backend was not brought back: {why}"));
     }
-    let gone = gone.unwrap_or_else(|panic| fail(crate::message(panic)));
+    let mut refused = None;
+    let gone = gone
+        .unwrap_or_else(|panic| fail(crate::message(panic)))
+        .map(|creation| refused = creation);
 
     let back = Instant::now();
     let until = until.max(back + RETURN);
@@ -577,11 +596,8 @@ fn goes_and_comes_back(run: &mut Run<'_>, until: Instant) -> Checked {
     ));
 
     // What was refused as `Unavailable` was not done.
-    if run.declares(Call::FindKey) {
-        run.left_nothing(
-            &id,
-            "a creation that was refused while the backend was away",
-        )?;
+    if let Some(error) = refused.filter(|_| run.declares(Call::FindKey)) {
+        run.look_for(&id, "a creation while the backend was away", &error)?;
     }
     // Long data half way goes on, or is known no more.
     if let (Some(Ok(mut long)), Some(mode)) = (long, &used.mode) {
@@ -612,8 +628,9 @@ fn goes_and_comes_back(run: &mut Run<'_>, until: Instant) -> Checked {
 }
 
 /// The calls while the backend is not there: `Unavailable`, or
-/// `OutcomeUnknown` if something may have been done, and in time.
-fn while_away(run: &mut Run<'_>, used: &Used, id: &ObjectId) -> Checked {
+/// `OutcomeUnknown` if something may have been done, and in time. Gives what
+/// a creation answered, if it was refused.
+fn while_away(run: &mut Run<'_>, used: &Used, id: &ObjectId) -> Result<Option<BackendError>, Stop> {
     let time = Duration::from_secs(2);
     let answer = |what: &str, started: Instant, error: Option<BackendError>| {
         let late = started.elapsed().saturating_sub(time);
@@ -633,6 +650,7 @@ fn while_away(run: &mut Run<'_>, used: &Used, id: &ObjectId) -> Checked {
     let error = run.once(&run.within(time), used, 0).err();
     let mut refused = answer("a use of a key", started, error)?;
 
+    let mut creation = None;
     let started = Instant::now();
     if let Some((_, created)) = run.request(&run.within(time), id, false) {
         let error = match created {
@@ -642,7 +660,8 @@ fn while_away(run: &mut Run<'_>, used: &Used, id: &ObjectId) -> Checked {
             }
             Err(error) => Some(error),
         };
-        refused |= answer("a creation", started, error)?;
+        refused |= answer("a creation", started, error.clone())?;
+        creation = error;
     }
     if !refused {
         return not_tried(
@@ -659,7 +678,7 @@ fn while_away(run: &mut Run<'_>, used: &Used, id: &ObjectId) -> Checked {
         );
         thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
+    Ok(creation)
 }
 
 // --- 19 -----------------------------------------------------------------------
