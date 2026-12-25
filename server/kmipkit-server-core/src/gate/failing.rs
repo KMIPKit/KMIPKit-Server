@@ -1,6 +1,6 @@
 //! A backend that fails on purpose, to test what a failure leaves behind.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kmipkit::Secret;
@@ -34,6 +34,39 @@ pub enum Cut {
     /// The backend makes the pair and does not say its public key: a
     /// plugin that is wrong. For `create_key_pair`; any other call is made.
     NoPublicKey,
+    /// The call is made, cut as the next cut of its name says if there is
+    /// one, and its answer waits until the test lets it go: one side of a
+    /// race, stopped where it matters.
+    Stopped(Stop),
+}
+
+/// Where a call cut with [`Cut::Stopped`] waits, and what lets it go.
+#[derive(Debug, Clone, Default)]
+pub struct Stop(Arc<(Mutex<(bool, bool)>, Condvar)>);
+
+impl Stop {
+    /// Waits until the call has been made and is stopped.
+    pub fn wait(&self) {
+        let (state, changed) = &*self.0;
+        let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(changed.wait_while(state, |(there, _)| !*there));
+    }
+
+    /// Lets the call answer.
+    pub fn go(&self) {
+        let (state, changed) = &*self.0;
+        state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        changed.notify_all();
+    }
+
+    /// The call is here: says so, and waits to be let go.
+    fn here(&self) {
+        let (state, changed) = &*self.0;
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = true;
+        changed.notify_all();
+        drop(changed.wait_while(state, |(_, go)| !*go));
+    }
 }
 
 /// A [`Backend`] around another one, which cuts the calls it is told to.
@@ -87,7 +120,14 @@ impl FailingBackend {
         call: &'static str,
         work: impl FnOnce() -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        Self::apply(self.cuts.take(call), work)
+        match self.cuts.take(call) {
+            Some(Cut::Stopped(stop)) => {
+                let answer = Self::apply(self.cuts.take(call), work);
+                stop.here();
+                answer
+            }
+            cut => Self::apply(cut, work),
+        }
     }
 
     fn apply<T>(
@@ -95,7 +135,7 @@ impl FailingBackend {
         work: impl FnOnce() -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
         match cut {
-            None | Some(Cut::NoPublicKey) => work(),
+            None | Some(Cut::NoPublicKey | Cut::Stopped(_)) => work(),
             Some(Cut::Refused(kind)) => Err(BackendError::new(kind, "refused on purpose")),
             Some(Cut::RequestLost | Cut::Late(_)) => Err(unknown()),
             Some(Cut::AnswerLost) => {
