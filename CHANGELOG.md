@@ -549,3 +549,9 @@ released yet.
     connections that said nothing took every place. The TLS handshakes under way
     of one address (of one /64 in IPv6) are half of `limits.max_connections` at
     most. Several machines at once are for a firewall.
+  - **The PKCS#11 plugin does not load a library that others can write.** The
+    page said that only root may, and nobody looked: whoever ran code as the
+    user of the server could have it load any file, beside the PIN. The file and
+    each folder of its path must be of root or of the user the plugin runs as,
+    and closed to writing by their group and by others. **A plugin whose library
+    is in such a folder does not open now**, and says which one it is.

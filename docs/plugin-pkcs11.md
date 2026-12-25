@@ -141,7 +141,7 @@ that is not here is an error, and so is a value out of its range.
 
 | Setting | Default | Range | What it is |
 |---|---|---|---|
-| `library` | none: it must be given | a path from the root | The PKCS#11 library of the token, a `.so` of its vendor. It runs in the process of the plugin: it must be a file only root can write |
+| `library` | none: it must be given | a path from the root | The PKCS#11 library of the token, a `.so` of its vendor. It runs in the process of the plugin, beside the PIN. **Nobody but root and the user the plugin runs as may write it, nor any folder of its path**, links followed: else it is not loaded. A folder with the sticky bit, as `/tmp`, is not enough |
 | `token` | none: it must be given | a text | The label of the token |
 | `serial` | none | a text | Its serial number. Needed if two tokens have that label |
 | `pin_file` | none: one of the two | a path from the root | The file of the PIN, of the user of the plugin and mode 0600 |
@@ -310,7 +310,7 @@ plugin:
 
 | Kind | When |
 |---|---|
-| `BadSettings` | The plugin does not open: settings that cannot be, a library that does not load, a file of the PIN that is open to others, a PIN the token refuses, few sessions |
+| `BadSettings` | The plugin does not open: settings that cannot be, a library that does not load or that others can write, a file of the PIN that is open to others, a PIN the token refuses, few sessions |
 | `Unavailable` | No token, no login, a device that fails while it reads. A key the token knew when the call looked for it and not when it used it: destroyed meanwhile, or the login ended, and the next call says which. Also, a call that arrives after its deadline |
 | `KeyNotFound` | The token has no key with that `CKA_ID`. Or the reference is of another token |
 | `Denied` | The label of the key is of another object, or the token says that the key is not for this use, cannot be changed or cannot be destroyed |
