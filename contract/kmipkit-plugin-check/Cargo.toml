@@ -13,6 +13,9 @@ kmipkit-plugin = { path = "../kmipkit-plugin" }
 # Looks at a signature and at a MAC without the backend that made them.
 # `kmipkit` brings it already (docs/decisions/0032).
 openssl = "0.10"
+# Writes the report as JSON. `kmipkit` brings it already too
+# (docs/decisions/0041).
+serde_json = "1"
 
 [dev-dependencies]
 kmipkit-plugin-fake = { path = "../kmipkit-plugin-fake" }

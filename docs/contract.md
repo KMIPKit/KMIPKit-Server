@@ -489,8 +489,8 @@ reasons.
 
 `kmipkit-plugin-check` is the checker a plugin must pass. It takes a
 plugin and its configuration, calls the backend as the server would, and
-writes a report of fourteen checks. A check is skipped when the backend does
-not declare what it is about.
+writes a report of fourteen checks: each passed, failed, was not declared by
+the backend, or was not tried ([`plugin-report.md`](plugin-report.md)).
 [`contract-checks.md`](contract-checks.md) takes this page promise by
 promise: the check that looks at each, the broken backend that proves the
 check, or why nothing can look.
@@ -521,8 +521,8 @@ create.
    it answers `KeyNotFound`, and `find_key` does not find it.
 6. What is encrypted decrypts to the same, and impossible parameters are
    refused. The tag travels apart, and a wrong one is `CryptoFailure`, as are
-   wrong additional data. With
-   no IV the backend chooses one, gives it, and never the same twice.
+   wrong additional data. With no IV the backend chooses one, gives it, and
+   never the same twice.
 7. A feature the backend does not understand is refused.
 8. A call after its deadline returns at once, and neither creates nor
    destroys.

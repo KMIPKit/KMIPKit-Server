@@ -12,7 +12,7 @@ use kmipkit_plugin::{
     KeyFacts, KeyRef, KeySpec, Listing, LoadedLibrary, Material, ObjectId, Plugin, PluginInfo,
     Sign, Signed, StateChange, Storage, Support, Verified, Verify, VerifyMac,
 };
-use kmipkit_plugin_check::{Options, Outcome, Report, check, check_with};
+use kmipkit_plugin_check::{FileHash, Options, Outcome, Report, check, check_with};
 use kmipkit_plugin_fake::{FakePlugin, Fault};
 
 fn run(plugin: &dyn Plugin) -> Report {
@@ -74,10 +74,115 @@ fn the_fake_passes_the_fourteen_checks_and_none_is_skipped() {
     assert_eq!(report.contract, CONTRACT);
 
     let text = report.to_string();
+    assert!(
+        text.ends_with("14 passed, 0 failed, 0 not declared, 0 not tried"),
+        "{text}"
+    );
+}
+
+/// The first line: what was tried, with what and when, and what it is not.
+#[test]
+fn the_first_line_says_what_was_tried_and_what_it_is_not() {
+    let report = run(&FakePlugin::new());
+    let text = report.to_string();
     let first = text.lines().next().unwrap();
-    assert!(first.contains("contract 0.2:"), "{text}");
-    assert!(first.contains("the plugin fake"), "{text}");
-    assert!(text.ends_with("14 passed, 0 failed, 0 skipped"), "{text}");
+    assert_eq!(first, report.headline());
+    let version = env!("CARGO_PKG_VERSION");
+    for said in [
+        &format!("kmipkit-plugin-check {version}: the plugin fake 0.1.0, by KMIPKit,"),
+        "tried against contract 0.2 of KMIPKit-Server",
+        &format!("on {} (UTC)", report.date),
+        "No KMIP was spoken",
+        "Libraries the plugin says it loaded: none.",
+        "The core of KMIPKit-Server has had no external audit.",
+    ] {
+        assert!(first.contains(said), "{said}: {first}");
+    }
+    // A day, as 2026-12-25.
+    let date: Vec<&str> = report.date.split('-').collect();
+    let lengths: Vec<usize> = date.iter().map(|part| part.len()).collect();
+    assert_eq!(lengths, [4, 2, 2], "{}", report.date);
+    assert!(date.iter().all(|part| part.parse::<u32>().is_ok()));
+    assert!(
+        text.lines()
+            .nth(1)
+            .unwrap()
+            .contains("Nothing in it is signed")
+    );
+}
+
+/// No word that promises more than it is: a report is what a program saw
+/// one day, and it does not call a plugin any of these.
+#[test]
+fn the_report_promises_nothing() {
+    let failing = FakePlugin::new().with_fault(Fault::IgnoresTag);
+    let narrow = FakePlugin::new().with_capabilities(only_creates());
+    for plugin in [FakePlugin::new(), failing, narrow] {
+        let report = run(&plugin);
+        for text in [report.to_string(), report.to_json()] {
+            let text = text.to_lowercase();
+            for word in [
+                "verified",
+                "certif",
+                "secure",
+                "safe",
+                "complian",
+                "approved",
+                "guarant",
+                "trusted",
+                "validated",
+            ] {
+                assert!(!text.contains(word), "{word}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_report_as_json_says_the_same() {
+    let report = run(&FakePlugin::new().with_capabilities(only_creates()));
+    let json = report.to_json();
+    assert!(!json.contains('\n'), "{json}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["report"], "kmipkit-plugin-check");
+    assert_eq!(json["format"], 1);
+    assert_eq!(json["checker"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["contract"], "0.2");
+    assert_eq!(json["kmip_spoken"], false);
+    assert_eq!(json["date"], report.date.as_str());
+    assert_eq!(json["plugin"]["name"], "fake");
+    assert_eq!(json["plugin"]["contract"][0], "0.2");
+    assert_eq!(json["core_externally_audited"], false);
+    assert_eq!(json["signed"], false);
+    assert_eq!(json["no_check_failed"], true);
+    let totals = serde_json::json!({
+        "passed": 8, "failed": 0, "not_declared": 6, "not_tried": 0
+    });
+    assert_eq!(json["totals"], totals);
+    let checks = json["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 14);
+    assert_eq!(checks[0]["number"], 1);
+    assert_eq!(checks[0]["outcome"], "passed");
+    assert_eq!(checks[0]["why"], serde_json::Value::Null);
+    assert_eq!(checks[5]["outcome"], "not_declared");
+    assert_eq!(checks[5]["why"], "crypt is not declared");
+    assert!(
+        checks[13]["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("were read")
+    );
+
+    let report = run(&FakePlugin::new().with_fault(Fault::IgnoresTag));
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+    assert_eq!(json["no_check_failed"], false);
+    assert_eq!(json["checks"][5]["outcome"], "failed");
+    assert!(
+        json["checks"][5]["why"]
+            .as_str()
+            .unwrap()
+            .contains("a tag with a bit changed")
+    );
 }
 
 #[test]
@@ -97,7 +202,14 @@ fn the_report_says_what_was_skipped_because_it_is_not_declared() {
     ] {
         assert!(text.contains(why), "{why}: {text}");
     }
-    assert!(text.ends_with("8 passed, 0 failed, 6 skipped"), "{text}");
+    assert!(
+        text.ends_with("8 passed, 0 failed, 6 not declared, 0 not tried"),
+        "{text}"
+    );
+    assert!(
+        text.contains(" 6  not declared What is encrypted"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -319,6 +431,14 @@ fn a_library_is_declared_with_the_hash_of_its_file() {
     let report = declares(right, me);
     assert!(report.passed(), "{report}");
     assert!(report.checks[0].notes.is_empty(), "{report}");
+    // The first line names it, with its hash and what the file has.
+    let hex: String = right.iter().map(|byte| format!("{byte:02x}")).collect();
+    let said = format!("loaded: {me} (SHA-256 {hex}; the file has it).");
+    assert!(report.headline().contains(&said), "{report}");
+    assert_eq!(report.libraries[0].file, FileHash::Same);
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+    assert_eq!(json["libraries"][0]["sha256"], hex.as_str());
+    assert_eq!(json["libraries"][0]["file"], "same");
 
     let report = declares([7; 32], me);
     assert_eq!(failed(&report), [1], "{report}");
@@ -483,8 +603,141 @@ fn a_backend_of_coarse_declarations_fails_nothing_for_what_it_does_not_have() {
     });
     assert_eq!(failed(&report), [0_u8; 0], "{report}");
     assert_eq!(report.checks[11].outcome, Outcome::Passed, "{report}");
+    // Declared, and not tried: the report tells it from what is not declared.
     let why = "the backend does not verify the one MAC the checker knows";
-    assert!(matches!(&report.checks[12].outcome, Outcome::Skipped(said) if said.contains(why)));
+    assert!(matches!(&report.checks[12].outcome, Outcome::NotTried(said) if said.contains(why)));
+    assert!(
+        matches!(&report.checks[5].outcome, Outcome::Skipped(_)),
+        "{report}"
+    );
+    let text = report.to_string();
+    assert!(
+        text.contains("13  not tried    A MAC is the right one"),
+        "{text}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+    assert_eq!(json["checks"][12]["outcome"], "not_tried");
+    assert_eq!(json["totals"]["not_tried"], 1);
+}
+
+/// A plugin that says in its errors what it was given in secret: its
+/// settings, or the material of a key.
+struct Leaks {
+    settings: bool,
+}
+
+impl Plugin for Leaks {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new("leaks", "nobody", "0")
+    }
+    fn open(&self, config: &Config) -> Result<Box<dyn Backend>, BackendError> {
+        let settings = config.settings.as_str();
+        match self.settings && settings != "{}" {
+            true => Err(BackendError::new(ErrorKind::Internal, settings)),
+            false => Ok(kmipkit_plugin::checked(Box::new(LeaksMaterial))),
+        }
+    }
+}
+
+struct LeaksMaterial;
+
+impl Backend for LeaksMaterial {
+    fn capabilities(&self) -> Capabilities {
+        let mut capabilities =
+            Capabilities::new(Storage::Resident, ProtectionStorageMask::SOFTWARE, 1, 4096);
+        capabilities.supports = vec![Support::new(Call::ImportKey)];
+        capabilities
+    }
+    fn health(&self, _: Instant) -> Health {
+        Health::Ok
+    }
+    fn describe_key(
+        &self,
+        _: &Context<'_>,
+        _: &ObjectId,
+        _: &KeyRef,
+    ) -> Result<KeyFacts, BackendError> {
+        Err(BackendError::new(ErrorKind::KeyNotFound, "no key"))
+    }
+    fn destroy_key(
+        &self,
+        _: &Context<'_>,
+        _: &ObjectId,
+        _: &KeyRef,
+    ) -> Result<Destroyed, BackendError> {
+        Ok(Destroyed::Now)
+    }
+    fn import_key(&self, _: &Context<'_>, req: &ImportKey) -> Result<Created, BackendError> {
+        let hex: String = req
+            .material
+            .bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let detail = format!("no room for the key {hex}");
+        Err(BackendError::new(ErrorKind::NoSpace, detail))
+    }
+}
+
+/// A report is pasted where anybody reads it. What a plugin must not show,
+/// and shows in an error, is said by check 14 and is not repeated by the
+/// check that quotes the error.
+#[test]
+fn the_report_does_not_repeat_what_an_error_must_not_show() {
+    // The secret the checker puts in settings that are not settings.
+    let report = run(&Leaks { settings: true });
+    assert!(failed(&report).contains(&1), "{report}");
+    for text in [report.to_string(), report.to_json()] {
+        assert!(
+            text.contains("these are not settings, and <hidden> is a secret"),
+            "{text}"
+        );
+        assert!(!text.contains("kmipkit-plugin-check-secret-"), "{text}");
+    }
+
+    // The material of a key.
+    let report = run(&Leaks { settings: false });
+    assert_eq!(failed(&report)[0], 1, "{report}");
+    for text in [report.to_string(), report.to_json()] {
+        assert!(text.contains("no room for the key <hidden>"), "{text}");
+        assert!(!text.contains("no room for the key 0"), "{text}");
+    }
+
+    // The faults of the fake that do it fail check 14 alone, and the report
+    // does not say what they showed either.
+    for fault in [
+        Fault::SettingsInError,
+        Fault::MaterialInError,
+        Fault::DataInError,
+    ] {
+        let report = run(&FakePlugin::new().with_fault(fault));
+        assert_eq!(failed(&report), [14], "{report}");
+        let text = report.to_string() + &report.to_json();
+        assert!(!text.contains("kmipkit-plugin-check-secret-"), "{text}");
+        let digits = text.split(|letter: char| !letter.is_ascii_hexdigit());
+        let longest = digits.map(str::len).max().unwrap_or(0);
+        assert!(
+            longest < 32,
+            "{longest} hexadecimal digits in a row: {text}"
+        );
+    }
+
+    // A secret the author named, in an error that stops everything.
+    let mut options = Options::default();
+    options.secrets.push("hunter2".to_owned().into());
+    let plugin = Broken {
+        contract: CONTRACT,
+        open: || {
+            Err(BackendError::new(
+                ErrorKind::BadSettings,
+                "the password hunter2 is wrong",
+            ))
+        },
+    };
+    let report = check_with(&plugin, &Config::new("{}"), &options);
+    let text = report.to_string();
+    assert!(text.contains("the password <hidden> is wrong"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
 }
 
 /// A backend with no key, which says its PIN when it is asked how it is.

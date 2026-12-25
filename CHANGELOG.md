@@ -364,6 +364,18 @@ released yet.
 - The fake backend no longer loses the long data of a key to a call about
   another key that uses its reference, and takes as an EC key on P-256 only
   a key on that curve.
+- **The report of the checker says what it is, and what it is not**
+  (decision 0041, [`docs/plugin-report.md`](docs/plugin-report.md)). Its
+  first line has the checker and its version, the plugin, its version and
+  its author, the contract, the day, each library the plugin said it loaded
+  with its SHA-256, that no KMIP was spoken, and that the core has had no
+  external audit. A check ends in one of four ways: `Outcome::Skipped` is
+  "not declared", and the new `Outcome::NotTried` is what the plugin
+  declares and the checker does not know how to try. `Report::to_json`
+  writes it for a machine, and `kmipkit-server check-plugin <file> --json
+  <file>` to a file. What a backend must not show, and shows in an error, is
+  `<hidden>` in the report. **The last line changed**: `9 passed, 0 failed,
+  5 not declared, 0 not tried`.
 - **The KMIP bridge says `KeyNotFound` of a key that is gone, whatever the
   other server said first.** A server may say of a destroyed key that it
   does not leave, or that it is not in the state for it. After such a
