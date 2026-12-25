@@ -70,8 +70,7 @@ why.
 11. **A pair is two objects there and one key here.** To destroy it the public
     one goes first. If it is cut between the two, the private one still has the
     name, and the journal finds it and finishes. The other way, nothing would
-    find the public one again. (In a token both have the label, so the PKCS#11
-    plugin does it the other way.)
+    find the public one again.
 12. **An *Active* key is not destroyed.** The other server would refuse, and
     the bridge looks before it touches the public object. It does not revoke
     the key by itself to get rid of it: somebody made it *Active* there, and

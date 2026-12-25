@@ -4,39 +4,14 @@
 # run until its line is taken out. A new line cites the specification or a
 # decision record (docs/decisions/0036-the-kmip-bridge.md).
 
-# A key that is Active from the start.
-BL-M-3-20 It makes or registers a key with an *Activation Date*. This server is not able yet to take that date to a backend that keeps the state of its keys, and says so with Feature Not Supported (decision 0019). *Create* and then *Activate* does work
-BL-M-4-20 As BL-M-3-20
-BL-M-5-20 As BL-M-3-20
-BL-M-7-20 As BL-M-3-20
-BL-M-11-20 As BL-M-3-20
-CS-AC-M-1-20 As BL-M-3-20
-CS-AC-M-3-20 As BL-M-3-20
-CS-AC-M-4-20 As BL-M-3-20
-CS-AC-M-5-20 As BL-M-3-20
-CS-AC-M-6-20 As BL-M-3-20
-CS-AC-M-8-20 As BL-M-3-20
-CS-BC-M-1-20 As BL-M-3-20
-CS-BC-M-2-20 As BL-M-3-20
-CS-BC-M-3-20 As BL-M-3-20
-CS-BC-M-4-20 As BL-M-3-20
-CS-BC-M-5-20 As BL-M-3-20
-CS-BC-M-6-20 As BL-M-3-20
-CS-BC-M-7-20 As BL-M-3-20
-CS-BC-M-8-20 As BL-M-3-20
-CS-BC-M-9-20 As BL-M-3-20
-CS-BC-M-10-20 As BL-M-3-20
-CS-BC-M-11-20 As BL-M-3-20
-CS-BC-M-12-20 As BL-M-3-20
-CS-BC-M-13-20 As BL-M-3-20
-CS-BC-M-14-20 As BL-M-3-20
-CS-BC-M-CHACHA20-1-20 As BL-M-3-20
-CS-BC-M-CHACHA20-2-20 As BL-M-3-20
-CS-BC-M-CHACHA20-3-20 As BL-M-3-20
-CS-BC-M-CHACHA20POLY1305-1-20 As BL-M-3-20
-CS-BC-M-GCM-1-20 As BL-M-3-20
-CS-BC-M-GCM-2-20 As BL-M-3-20
-CS-BC-M-GCM-3-20 As BL-M-3-20
+# A date that is still to be told.
+BL-M-4-20 It registers a key with a *Protect Stop Date* or a *Deactivation Date*. This server is not able yet to take such a date to a backend that keeps the state of its keys, and says so with Feature Not Supported (decision 0037). An *Activation Date* that has come is taken
+BL-M-7-20 As BL-M-4-20
+CS-AC-M-8-20 As BL-M-4-20
+CS-BC-M-14-20 As BL-M-4-20
+
+# An opaque object that is Active.
+BL-M-5-20 It registers an *Opaque Object* with an *Activation Date*. Cosmian KMS 5.30.0 does not activate one: it answers Invalid Object Type to *Activate*, though the operation is for any managed object (KMIP 2.1, section 6.1.1). So the object is undone, and the client is refused (decision 0037)
 
 # A digest that is not passed on.
 AKLC-M-1-20 It asks the *Digest* of a key the other server made. Cosmian KMS 5.30.0 gives one that is not of the key material, so the bridge does not pass it on (decision 0036)
@@ -55,3 +30,7 @@ BL-M-2-20 It undoes an *Activate* in a batch. The other server has the state, an
 
 # What the bridge does not take.
 BL-M-13-20 It registers a DSA key. The bridge takes private keys of RSA and of the curves (decision 0036)
+
+# As with the software plugin.
+CS-AC-M-6-20 The player, not the server. The case asks a MAC, and then verifies `$MAC_DATA`; it does not write that symbol where the MAC came, so nothing says that they are the same. The player puts bytes of its own in place of a symbol nobody gave a value, "a reasonable appearing datum of the expected type" (KMIP Profiles 2.0, section 4), and the server answers Invalid, which is right. The MAC of the step before is the one of the case, and CS-AC-M-5 verifies that same one (decision 0034)
+CS-BC-M-13-20 The player, not the server. The case asks for a random IV and has as the answer the IV and the data of one run. The profiles let both vary, where "the operation inherently contains variable output" (KMIP Profiles 2.0, section 4.1.1), and the player lets them vary only for a key the server made. The same case of 2.1 and 3.0 has symbols in their place, and passes (decision 0026)

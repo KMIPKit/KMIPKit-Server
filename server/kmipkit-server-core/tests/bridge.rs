@@ -490,6 +490,8 @@ fn the_journal_leaves_nothing_in_the_other_server() {
     assert_eq!(other.there(), 0);
     makings::a_destruction_that_is_cut_is_finished(&near);
     assert_eq!(other.there(), 0);
+    makings::a_key_is_born_active_or_is_not_left(&near);
+    assert_eq!(other.there(), 0);
 }
 
 /// And cut on the way to the other server, not on the way to the plugin.
@@ -821,4 +823,5 @@ fn the_journal_leaves_nothing_in_a_real_server() {
     println!("bridge: {} keys were there before", lab.others.len());
     makings::a_key_that_is_made_and_not_saved_is_not_left(&lab);
     makings::a_destruction_that_is_cut_is_finished(&lab);
+    makings::a_key_is_born_active_or_is_not_left(&lab);
 }
