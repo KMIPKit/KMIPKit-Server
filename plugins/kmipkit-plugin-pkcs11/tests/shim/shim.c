@@ -213,11 +213,13 @@ CK_RV C_Login(S, CK_USER_TYPE user, IN(pin)) {
 CK_RV C_GetAttributeValue(S, O, CK_ATTRIBUTE_PTR t, CK_ULONG n) {
     CK_RV answer;
     if (!enter("C_GetAttributeValue", GONE, &answer)) return answer;
-    if (n == 1 && t[0].type == CKA_PUBLIC_EXPONENT && ordered("no-exponent", NULL, NULL)) {
-        t[0].ulValueLen = CK_UNAVAILABLE_INFORMATION;
-        return leave("C_GetAttributeValue", CKR_ATTRIBUTE_TYPE_INVALID);
-    }
     answer = real->C_GetAttributeValue(s, o, t, n);
+    if (ordered("no-exponent", NULL, NULL))
+        for (CK_ULONG i = 0; i < n; i++)
+            if (t[i].type == CKA_PUBLIC_EXPONENT) {
+                t[i].ulValueLen = CK_UNAVAILABLE_INFORMATION;
+                if (answer == CKR_OK) answer = CKR_ATTRIBUTE_TYPE_INVALID;
+            }
     if (ordered("extractable", NULL, NULL))
         for (CK_ULONG i = 0; i < n; i++)
             if (t[i].type == CKA_EXTRACTABLE && t[i].pValue) *(CK_BBOOL *)t[i].pValue = CK_TRUE;
