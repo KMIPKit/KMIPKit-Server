@@ -146,6 +146,8 @@ log_level: info
 - **The file holds no secret.** The private key, the password of the
   catalogue and the master key of the software plugin are in files of
   their own, and the file names them. It can be kept in a repository.
+  The `settings` of a plugin of another maker may have a secret: `run` and
+  `validate` warn if any user of the machine can read the file, and go on.
 - **A file with a secret that others can open is refused.** `key_file`,
   `password_file` and a master key must be files that only their owner can
   read or write (`chmod 600`).
