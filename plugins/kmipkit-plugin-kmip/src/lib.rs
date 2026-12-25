@@ -554,7 +554,8 @@ impl Backend for Bridge {
             Err(denied) if self.is_cosmian && denied.kind == ErrorKind::Denied => {
                 let mut request = talk.client.export(key.uid.as_str()).into_request();
                 request.key_format_type = format;
-                talk.ask(&request).and_then(|got| keys::material(&got.object))
+                talk.ask(&request)
+                    .and_then(|got| keys::material(&got.object))
             }
             Err(failed) => Err(failed),
         };

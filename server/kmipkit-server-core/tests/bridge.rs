@@ -360,8 +360,10 @@ fn a_key_that_changed_in_the_other_server() {
     let (there, key) = made();
     revoke(&there, RevocationReasonCode::Unspecified);
     other.lab.destroy(&there).unwrap();
+    // The other server says that it is not in the state for it; the bridge
+    // looks, and says that it is gone.
     let refused = encrypt(&key).unwrap_err();
-    assert_eq!(refused, ResultReason::WrongKeyLifecycleState);
+    assert_eq!(refused, ResultReason::KeyValueNotPresent);
     assert_eq!(near.state(&key), State::Active, "nobody told the catalogue");
     // A destroyed key may still be found to be compromised, there as here.
     near.revoke(
