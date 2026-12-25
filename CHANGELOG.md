@@ -540,3 +540,8 @@ released yet.
   bits from a backend that keeps masks, and *Locate* no longer finds it by a
   mask of no bits.
 - An identifier with a zero byte is *Object Not Found*, not *General Failure*.
+- **What a second audit found.**
+  - **The KMIP bridge finds a key pair that was destroyed by half.** If the
+    undo of a *Create Key Pair* was cut after the public object was destroyed,
+    the private key stayed in the other server for ever, and nothing looked
+    for it again. The journal finds it by its name and destroys it.

@@ -76,7 +76,9 @@ impl<'a> Talk<'a> {
         keys::seen(uid, answer.attributes)
     }
 
-    /// The object, with its public key if it is of a pair.
+    /// The object, with its public key if it is of a pair. If the public
+    /// object is gone the private one is still a key: `destroy` was cut
+    /// between the two, and what looks for it by its name must find it.
     pub fn whole(&mut self, uid: &str) -> Result<Option<Seen>, BackendError> {
         let Some(seen) = self.read(uid)? else {
             return Ok(None);
@@ -84,9 +86,15 @@ impl<'a> Talk<'a> {
         let Some(public) = seen.reference.public_uid.clone() else {
             return Ok(Some(seen));
         };
-        let request = self.client.get(public).into_request();
-        let object = self.ask(&request)?.object;
-        seen.with_public_key(keys::public_key(&object)?).map(Some)
+        let request = self.client.get(public.as_str()).into_request();
+        match self.ask(&request) {
+            Ok(answer) => seen
+                .with_public_key(keys::public_key(&answer.object)?)
+                .map(Some),
+            Err(gone) if gone.kind == ErrorKind::KeyNotFound => Ok(Some(seen)),
+            Err(_) if self.is_gone(&public) => Ok(Some(seen)),
+            Err(failed) => Err(failed),
+        }
     }
 
     /// The facts of a key the server has a reference of: the public key is
