@@ -1,7 +1,7 @@
 //! The executable, as an operator runs it: the configuration file it
 //! takes and refuses, what it says when it starts, and how it stops.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
@@ -1503,6 +1503,40 @@ fn health_is_a_server_that_attends_and_not_a_port_that_is_open() {
     let hangs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     assert_eq!(health(&hangs.local_addr().unwrap().to_string()), Some(1));
     assert_eq!(health("localhost"), Some(1));
+    // Another program, which speaks first.
+    let speaks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = speaks.local_addr().unwrap().to_string();
+    let speaker = std::thread::spawn(move || {
+        let (mut client, _) = speaks.accept().unwrap();
+        client.write_all(b"SSH-2.0-another\r\n").unwrap();
+        client
+    });
+    assert_eq!(health(&address), Some(1));
+    speaker.join().unwrap();
+}
+
+/// No command reads a secret while another process of its user could read
+/// its memory: a process whose memory is not dumped is of root in `/proc`.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_memory_is_closed_before_the_file_is_read() {
+    use std::os::unix::fs::MetadataExt;
+    let folder = Folder::new();
+    // Nobody writes in it: the command waits where it opens the file.
+    let file = folder.path.join("server.yaml");
+    let made = Command::new("mkfifo").arg(&file).status().unwrap();
+    assert!(made.success());
+    for command in ["validate", "run", "check-plugin"] {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+        let server = server.arg(command).arg(&file).stderr(Stdio::null());
+        let server = Running(server.spawn().unwrap());
+        let memory = format!("/proc/{}/environ", server.id());
+        let start = std::time::Instant::now();
+        while std::fs::metadata(&memory).unwrap().uid() != 0 {
+            assert!(start.elapsed().as_secs() < 5, "{command}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
 
 #[test]
@@ -1992,7 +2026,15 @@ fn a_lab_starts_the_program_of_a_plugin_and_ends_it() {
     let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
     program(&folder, "software");
     let plugin = "plugin:\n  name: software\n  program: software\n";
-    let (server, said, mut log, port) = listening(folder.lab(&catalogue, plugin));
+    // A temporary folder that is a symbolic link, as that of macOS.
+    let (place, mut lab) = (Place::new("tmp"), folder.lab(&catalogue, plugin));
+    let real = place.0.join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, place.0.join("link")).unwrap();
+    lab.env("TMPDIR", place.0.join("link"));
+    let (server, said, mut log, port) = listening(lab);
+    let folders = || std::fs::read_dir(&real).unwrap().count();
+    assert_eq!(folders(), 1);
     let of = folder.path.join("lab/clients");
     let tls = TlsConfig::new()
         .ca_file(of.join("test-ca.pem"))
@@ -2003,13 +2045,11 @@ fn a_lab_starts_the_program_of_a_plugin_and_ends_it() {
     let usage = CryptographicUsageMask::ENCRYPT;
     let key = key.cryptographic_usage_mask(usage).send().unwrap();
     client.get(key.unique_identifier).send().unwrap();
-    let id = server.id();
     stop(server, said, &mut log);
     assert!(log.contains("the plugin was started here, as the process"));
     assert!(log.contains("connected to the plugin software"), "{log}");
     assert!(!log.contains("ERROR"), "{log}");
-    let left = std::env::temp_dir().join(format!("kmipkit-lab-{id}"));
-    assert!(!left.exists());
+    assert_eq!(folders(), 0);
 
     // A server that is not a lab starts no plugin.
     let configuration = folder.configuration();

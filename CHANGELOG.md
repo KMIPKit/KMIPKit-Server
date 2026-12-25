@@ -490,3 +490,13 @@ released yet.
     it ends the row it is at, and the next start takes the rest. With many
     rows, or a request that hung, the system killed it.
     `deploy/compose.yaml` gives it 45 seconds.
+  - Every command of the server turns its core dumps off before it reads
+    anything. `create-master-key` and `validate` did not, and the others did
+    after they had read their secrets.
+  - `kmipkit-server health` fails if another program is at that address and
+    says something first.
+  - The folder of a plugin that a lab starts has a random name, and not the
+    number of the process, which another user could take before.
+  - The guide of systemd closes `/etc/kmipkit-server` to other users, and puts
+    the user of the server in the group of the plugin, which `check-plugin`
+    needs by hand.

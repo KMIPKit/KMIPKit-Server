@@ -28,6 +28,9 @@ rustix = { version = "1.1", features = ["process"] }
 # (docs/decisions/0017-the-journal-and-the-gate.md). In the build already,
 # through the software plugin.
 serde_json = "1"
+# Names the folder of the plugin of a lab. In the build already, through the
+# core.
+openssl = "0.10"
 # docs/decisions/0015-the-dependencies-of-the-door.md
 log = "0.4"
 saphyr-parser = "0.4.1"
@@ -42,9 +45,6 @@ kmipkit-server-postgres = { path = "../kmipkit-server-postgres", features = ["te
 # that has every call.
 kmipkit-plugin-fake = { path = "../../contract/kmipkit-plugin-fake" }
 kmipkit-plugin-process = { path = "../../contract/kmipkit-plugin-process" }
-# Makes the private keys of the tests. In the build already, through the
-# core.
-openssl = "0.10"
 
 [lints]
 workspace = true
