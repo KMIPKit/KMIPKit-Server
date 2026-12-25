@@ -217,7 +217,7 @@ attribute".
 
 | Attribute | Section | Set by | Values | Notes |
 |---|---|---|---|---|
-| Activation Date | 4.1 | Client | One | See "The state". Refused when the backend keeps *State* |
+| Activation Date | 4.1 | Client | One | See "The state". When the backend keeps *State*, only one that has already come, given when the object is made |
 | Alternative Name | 4.2 | Client | Many | |
 | Always Sensitive | 4.3 | Server | One | The first value of *Sensitive* |
 | Certificate Subject CN, O, OU, Email, C, ST, L, UID, Serial Number, Title, DC, DN Qualifier; and the same of the issuer | 4.6 | Server | Many | Read from a certificate when it is registered. A part that is not text is left out |
@@ -430,9 +430,18 @@ it asks (section 4.57; KMIP 2.0, section 4.50; KMIP 3.0, section 4.67).
 
 **A backend with states of its own.** A plugin that keeps *State* is told
 of a change when an operation makes it, and nothing tells it that a date
-has come. With such a plugin a request that gives an *Activation Date*, a
-*Deactivation Date* or a *Protect Stop Date* is answered *Feature Not
-Supported*. The software plugin keeps no state, and takes them.
+has come. So for a key such a plugin has:
+
+- An *Activation Date* that has already come is taken when the key is made
+  (*Create*, *Create Key Pair*, *Register*): the plugin is told to activate it,
+  and the client gets a key that is Active, or none
+  ([decision 0037](decisions/0037-a-key-that-is-born-active.md)).
+- An *Activation Date* that is still to come, a *Deactivation Date* and a
+  *Protect Stop Date* are answered *Feature Not Supported*. So is any of the
+  dates that is given later, with *Add Attribute* and the others.
+
+A public key and a certificate are of the catalogue, and take any date. The
+software plugin keeps no state, and takes them all.
 
 Such a plugin is told of *Activate* and of *Revoke* through the journal:
 [`journal.md`](journal.md), "A change of state", has what happens when

@@ -41,7 +41,10 @@ pub(super) struct Wanted {
     fresh: bool,
     /// Those the catalogue keeps as the client gave them.
     pub rows: Vec<Attribute>,
-    /// Whether one of them is a date that moves the state by itself.
+    /// Whether its *Activation Date* has come, by the clock of the server
+    /// when it was read: the object is born Active.
+    pub active: bool,
+    /// Whether one of them is a date that will move the state by itself.
     pub dated: bool,
 }
 
@@ -75,6 +78,8 @@ pub(super) fn wanted(attributes: &[Given], settings: &Settings) -> Result<Wanted
     let rows = given.iter().filter(|attribute| !written(attribute));
     let rows = rows.map(attributes::kept).collect::<Result<Vec<_>, _>>()?;
     room(&rows, settings)?;
+    let activation = first!(given, ActivationDate);
+    let active = activation.is_some_and(|date| date <= attributes::now());
     Ok(Wanted {
         // KMIP 2.1, sections 4.23, 4.55 and 4.24: true, false and true
         // "if not provided by the client".
@@ -82,12 +87,10 @@ pub(super) fn wanted(attributes: &[Given], settings: &Settings) -> Result<Wanted
         sensitive: first!(given, Sensitive).unwrap_or(false),
         fresh: first!(given, Fresh).unwrap_or(true),
         rows,
-        dated: given.iter().any(|attribute| {
-            matches!(
-                attribute,
-                Given::ActivationDate(_) | Given::DeactivationDate(_) | Given::ProtectStopDate(_)
-            )
-        }),
+        active,
+        dated: (activation.is_some() && !active)
+            || first!(given, DeactivationDate).is_some()
+            || first!(given, ProtectStopDate).is_some(),
         given,
     })
 }
@@ -211,15 +214,15 @@ fn key_wanted(
     Ok((algorithm, bits(length)?, usage))
 }
 
-/// The answer to a date that moves the state by itself, when the backend
-/// has states of its own.
+/// The answer to a date that will move the state by itself, when the
+/// backend has states of its own.
 // shortcut: a backend with states of its own is told of a change when an
 // operation makes it, and nothing tells it that a date has come. It gets
-// no such date until a task of the server does that: with the first
-// plugin that keeps State.
+// no such date until a task of the server does that. An Activation Date
+// that has come already is told in the creation itself (decision 0037).
 pub(super) fn no_dates() -> Refusal {
     let why = "the backend keeps the state of its keys, and this server does not move it by a \
-               date yet";
+               date that is still to come, nor by a Deactivation Date or a Protect Stop Date";
     refusal(ResultReason::FeatureNotSupported, why)
 }
 
@@ -384,6 +387,7 @@ impl Core {
             &journal::Asked::of(call),
             &id,
             JournalKind::Create,
+            wanted.active,
             |backend, context| backend.create_key(context, &request),
             object,
         )?;
@@ -422,10 +426,19 @@ impl Core {
         // Values of fixed types, and a Digest of the plugin: a row that
         // cannot be written is an attribute less, not a key lost.
         let made = made.iter().filter_map(|made| attributes::kept(made).ok());
+        // What a backend with states of its own was told is written: the
+        // journal compares the two. Any other state is counted from the
+        // dates when it is asked.
+        let told = wanted.active && body.key.is_some() && self.keeps_state();
         Object {
             id: id.clone(),
             object_type: body.object_type.into(),
-            state: State::PreActive.into(),
+            state: if told {
+                State::Active
+            } else {
+                State::PreActive
+            }
+            .into(),
             owner: call.client.to_owned(),
             key: body.key,
             class: body.class,
@@ -747,6 +760,7 @@ impl Core {
                     &journal::Asked::of(call),
                     &id,
                     JournalKind::Import,
+                    wanted.active,
                     |backend, context| backend.import_key(context, &request),
                     |created: &Created| {
                         let key = Some(created.key.clone());

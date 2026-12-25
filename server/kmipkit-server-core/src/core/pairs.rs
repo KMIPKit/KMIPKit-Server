@@ -178,9 +178,6 @@ impl Core {
             few(own.len(), &self.settings)?;
             let mut half = wanted(&attributes::merged(&common, &own), &self.settings)?;
             made_here(&mut half)?;
-            if half.dated && self.keeps_state() {
-                return Err(no_dates());
-            }
             let of_the_pair = |link: &Link| {
                 let known = link.link_type.known();
                 matches!(
@@ -197,6 +194,11 @@ impl Core {
         };
         let mut private = half(request.private_key_attributes)?;
         let mut public = half(request.public_key_attributes)?;
+        // The backend has the private key alone: the public one is of the
+        // catalogue, which counts any date.
+        if private.dated && self.keeps_state() {
+            return Err(no_dates());
+        }
         let pair = pair_wanted(&private, &public, self.settings.rsa_most_bits)?;
         same_parameters(&mut private, &mut public)?;
         // Together: a Name in the Common Attributes would be of two objects.
@@ -246,6 +248,7 @@ impl Core {
             &journal::Asked::of(call),
             &id,
             JournalKind::Create,
+            asked.private.active,
             |backend, context| backend.create_key_pair(context, &request),
             |created| self.pair_made(call, &asked, (&id, &public_id), created),
         )
