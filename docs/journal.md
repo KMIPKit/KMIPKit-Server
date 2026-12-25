@@ -240,11 +240,11 @@ answer is "nobody knows", and the table above says what each step does
 with that. `a_write_on_a_row_of_the_journal_waits_for_the_transaction_that_has_it`
 holds PostgreSQL to this.
 
-The task takes a row the same way before it destroys the keys of a
-creation, and ends the row in the same transaction. A request that is
-still alive in another server, and whose backend answers at last, cannot
-then save its object: both transactions end the same row, and the
-catalogue lets one pass
+The task saves that it takes a row before it destroys the keys of a
+creation, in a transaction of its own, and ends the row in another. A request
+that is still alive in another server, and whose backend answers at last, finds
+that the row has an attempt it did not make, and does not save its object: see
+"Two servers on one catalogue", above
 (`the_task_destroys_no_key_that_a_request_of_another_node_saves_meanwhile`).
 
 ## The three kinds of plugin
