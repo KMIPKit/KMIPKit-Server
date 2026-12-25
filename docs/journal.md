@@ -291,7 +291,7 @@ few seconds. Each pass:
    a pass takes (100), if the backend fell again, or if a row is still due:
    the catalogue failed, or a request had the object. While requests wait, a
    row that could not be settled is due at once, for its first three
-   attempts.
+   attempts. To take a row nobody had tried yet counts as one of them.
 
 The pass that finds the backend back first waits for the requests that were
 changing something when it fell, no longer than a call may take: until they
