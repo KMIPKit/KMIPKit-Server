@@ -280,6 +280,14 @@ const MACS: [(CryptographicAlgorithm, HashingAlgorithm); 8] = [
     ),
 ];
 
+/// The other MACs KMIP names, which this server does not make: a key of one
+/// is not a key of a cipher.
+const OTHER_MACS: [CryptographicAlgorithm; 3] = [
+    CryptographicAlgorithm::HmacSha1,
+    CryptographicAlgorithm::HmacMd5,
+    CryptographicAlgorithm::Poly1305,
+];
+
 /// The smallest key that makes a MAC, in bits (NIST SP 800-131A Rev. 2,
 /// section 10).
 const MAC_MAKES: i32 = 112;
@@ -304,7 +312,8 @@ fn settled_mac(
         let known = MACS.iter().find(|(known, _)| named == *known);
         known.map(|(_, hash)| *hash)
     };
-    let of_the_key = first!(kept, CryptographicAlgorithm).filter(|named| mac(*named).is_some());
+    let of_the_key = first!(kept, CryptographicAlgorithm)
+        .filter(|named| mac(*named).is_some() || OTHER_MACS.iter().any(|other| *named == *other));
     let named = said
         .cryptographic_algorithm
         .or(of_the_key)
@@ -972,6 +981,8 @@ mod tests {
             settled_mac(said, key, makes).map_err(|refused| refused.reason)
         };
         let (aes, hmac) = (key(A::Aes, 128), key(A::HmacSha256, 256));
+        // MACs this server does not make: a key of one makes no other.
+        let others = [A::HmacSha1, A::HmacMd5, A::Poly1305].map(|other| key(other, 256));
         let sha256 = Ok(mac(A::HmacSha256));
         let none = Parameters::default();
         let with_its_hash = Parameters {
@@ -986,6 +997,11 @@ mod tests {
                 (&with_its_hash, &aes),
             ] {
                 assert_eq!(settled(said, key, makes), sha256, "{said:?}");
+            }
+            for key in &others {
+                let bad = Err(R::BadCryptographicParameters);
+                assert_eq!(settled(&mac(A::HmacSha256), key, makes), bad);
+                assert_eq!(settled(&none, key, makes), bad);
             }
             // One name for every refusal (KMIP 2.1, tables 261 and 264).
             let with_another = Parameters {
