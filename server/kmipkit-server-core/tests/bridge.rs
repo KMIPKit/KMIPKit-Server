@@ -14,7 +14,7 @@ use kmipkit_plugin::{
     BackendError, CreateKey, Created, Crypt, Direction, Health, ImportKey, KeyClass, KeySpec, Mac,
     Material, Sign, Step, ToSign, VerifyMac,
 };
-use kmipkit_plugin_check::check;
+use kmipkit_plugin_check::{Options, Process, Switch, check_with};
 use kmipkit_plugin_kmip::BridgePlugin;
 use kmipkit_server_core::door::testing::Authority;
 use lab::makings;
@@ -107,9 +107,18 @@ fn gcm() -> CryptographicParameters {
 
 #[test]
 fn the_bridge_passes_the_checker() {
-    let other = Other::new();
+    let other = Arc::new(Other::new());
     drop(open(&other, &[]));
-    let report = check(&BridgePlugin, &Config::new(other.settings(&[])));
+    let there = Arc::clone(&other);
+    let mut options = Options::default();
+    options.endurance = Some(Duration::from_secs(10));
+    options.switch = Some(Switch::new(move |on| {
+        there.away(!on);
+        Ok(())
+    }));
+    // The other server is in this process too, and keeps what it was asked.
+    options.process = Process::Unknown;
+    let report = check_with(&BridgePlugin, &Config::new(other.settings(&[])), &options);
     println!("{report}");
     assert!(report.passed(), "{report}");
     assert_eq!(
