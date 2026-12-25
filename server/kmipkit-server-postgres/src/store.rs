@@ -166,7 +166,7 @@ impl Transaction for PgTransaction<'_> {
             );
             done.map_err(error)?;
             insert_attributes(client, tenant, object)?;
-            insert_names(client, tenant, object)
+            insert_names(client, tenant, object, Vec::new())
         })
     }
 
@@ -234,6 +234,10 @@ impl Transaction for PgTransaction<'_> {
                     &[&tenant, &object.id.0],
                 ));
             }
+            let had = client
+                .query(sql::NAMES_HAD, &[&tenant, &object.id.0, &UNIQUE_NAME])
+                .map_err(error)?;
+            let had = had.iter().map(|row| row.get(0)).collect();
             client
                 .execute(sql::DELETE_ATTRIBUTES, &[&tenant, &object.id.0])
                 .map_err(error)?;
@@ -241,7 +245,7 @@ impl Transaction for PgTransaction<'_> {
                 .execute(sql::DELETE_NAMES, &[&tenant, &object.id.0])
                 .map_err(error)?;
             insert_attributes(client, tenant, object)?;
-            insert_names(client, tenant, object)
+            insert_names(client, tenant, object, had)
         })
     }
 
@@ -590,8 +594,14 @@ fn insert_attributes(client: &mut Client, tenant: &str, object: &Object) -> Resu
 }
 
 /// The names of an object that no other object of its tenant may have
-/// (`store`, rule 7): one row for each, whose key refuses a second.
-fn insert_names(client: &mut Client, tenant: &str, object: &Object) -> Result<(), StoreError> {
+/// (`store`, rule 7): one row for each, whose key refuses a second. Not of
+/// a name the object `had`, once: that one is not taken now.
+fn insert_names(
+    client: &mut Client,
+    tenant: &str,
+    object: &Object,
+    mut had: Vec<String>,
+) -> Result<(), StoreError> {
     if matches!(
         object.state.known(),
         Some(State::Destroyed | State::DestroyedCompromised)
@@ -600,8 +610,15 @@ fn insert_names(client: &mut Client, tenant: &str, object: &Object) -> Result<()
     }
     for attribute in &object.attributes {
         if let (UNIQUE_NAME, SearchKey::Text(name)) = (attribute.name.as_str(), &attribute.key) {
+            let statement = match had.iter().position(|had| had == name) {
+                Some(place) => {
+                    had.swap_remove(place);
+                    sql::INSERT_NAME_AGAIN
+                }
+                None => sql::INSERT_NAME,
+            };
             client
-                .execute(sql::INSERT_NAME, &[&tenant, name, &object.id.0])
+                .execute(statement, &[&tenant, name, &object.id.0])
                 .map_err(error)?;
         }
     }

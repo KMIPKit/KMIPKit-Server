@@ -499,3 +499,23 @@ fn a_search_this_server_cannot_do_right_is_refused_and_each_has_its_line() {
     );
     lab.settled();
 }
+
+#[test]
+fn a_mask_of_no_bits_is_of_who_has_one_and_no_identifier_has_a_zero_byte() {
+    use kmipkit::protocol::objects::{KeyBlock, SecretData};
+    use kmipkit::spec::SecretDataType;
+    let lab = lab();
+    let with = key(&lab, vec![]);
+    let block = KeyBlock::new(KeyFormatType::Raw, b"password".to_vec());
+    let datum = ManagedObject::SecretData(SecretData::new(SecretDataType::Password, block));
+    lab.register(Version::V2_1, &datum, vec![]).unwrap();
+    let none = Attribute::CryptographicUsageMask(CryptographicUsageMask::default());
+    let zero = "abc\0def";
+    for version in Version::ALL {
+        assert_eq!(lab.locate(version, vec![none.clone()]), [with.as_str()]);
+        let id = Attribute::UniqueIdentifier(Identifier::Id(zero.to_owned()));
+        assert_eq!(lab.locate(version, vec![id]), [""; 0]);
+    }
+    assert_eq!(lab.destroy(zero), Err(ResultReason::ObjectNotFound));
+    lab.settled();
+}

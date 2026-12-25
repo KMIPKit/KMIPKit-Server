@@ -45,8 +45,13 @@ each, with its audit line, and nothing can be cut in between.
   to the plugin may take. After that it is *due*, and the task of the
   server takes it. Inside one server the task also knows which objects a
   request is working on, and leaves them alone however long it takes.
+- The task writes that it takes a row before it tells the backend anything
+  again. From then on the request that opened it, if it is still alive in
+  another server, does not end it as something that was not done.
 - While an object has an open row, another operation on it waits, until
-  its own deadline, and then fails.
+  its own deadline, and then fails, with its line in the audit trail. The
+  task can settle the row meanwhile
+  (`a_request_that_waits_lets_the_task_settle_what_it_waits_for`).
 - **The journal never repeats a creation.** It looks for the key and
   destroys it: "look, then undo". The client asks again, and gets another
   object.
@@ -135,10 +140,13 @@ that is refused because its state moved meanwhile is asked again too.
 | Step 1 is not saved | *General Failure* | Nothing changed | Nobody | `destroy_when_the_intention_is_not_saved_nothing_changes` |
 | The commit of step 1 is cut half way and the catalogue cannot be asked | *General Failure* | Perhaps an open row | The task **finishes** the destruction: the client asked for it | `destroy_when_the_commit_of_the_intention_is_cut_half_way_is_finished` |
 | The backend says no, `Unavailable` too | Its reason | Nothing changed | The request ends the row "failed". It is not left in a queue: the client asks again | `destroy_when_the_backend_says_no_nothing_is_left_to_do` |
+| The same, and the end of the row is not saved | *General Failure*: "nothing was done" would not be true for long | The object as it was. An open row | The task finishes the destruction | `a_refusal_the_catalogue_does_not_save_is_not_what_the_client_is_told` |
+| The same, and the task of another server had taken the row | *General Failure* | What the task leaves | The task | `a_request_that_is_refused_does_not_end_what_the_task_of_another_node_does` |
 | Nobody knows whether the backend destroyed | *General Failure* | The catalogue says the key exists; the backend may not have it | The task repeats `destroy_key`, which is not an error for a key that is gone, and the object becomes *Destroyed* | `destroy_when_nobody_knows_what_the_backend_did_is_finished` |
 | The backend destroyed and step 3 is not saved | *General Failure* | The same, for certain | The same | `destroy_when_the_catalogue_does_not_save_it_is_finished_by_the_task` |
 | The commit of step 3 is cut half way | Success if it was saved and can be read; else *General Failure* | The object is *Destroyed*, or the row is open | Nobody, or the task | `destroy_when_the_commit_is_cut_half_way` |
 | The task is refused for good by the backend (`Denied`...) | — | The object as it was, with its key | The task ends the row "failed": the backend did nothing | `destroy_that_the_backend_refuses_for_good_is_ended_by_the_task` |
+| The tasks of two servers are at one row: the backend destroys for one, and refuses the other, which ends the row first | — | The object is *Destroyed*, which is what is true of the key. The row says "failed" | Nobody | `a_key_that_was_destroyed_is_said_to_be_although_another_node_ended_the_row` |
 
 A client that was told a destruction failed may find the object destroyed
 a moment later. That is the rule: it asked to destroy it.
@@ -193,6 +201,8 @@ is settled by what the backend says:
 A *Revoke* that deactivated, and that the task finishes, **loses its
 reason**: only the request had it, and the client was told it failed
 (`a_deactivation_whose_answer_is_lost_is_finished_without_its_reason`).
+A request that finds its change made, and not its reason, is told it failed
+too.
 The object is Deactivated, with its date, and has no *Revocation Reason*.
 
 **The catalogue first**: a compromise, which is a *Revoke* with the
@@ -281,7 +291,7 @@ few seconds. Each pass:
    a pass takes (100), if the backend fell again, or if a row is still due:
    the catalogue failed, or a request had the object. While requests wait, a
    row that could not be settled is due at once, for its first three
-   attempts.
+   attempts. To take a row nobody had tried yet counts as one of them.
 
 The pass that finds the backend back first waits for the requests that were
 changing something when it fell, no longer than a call may take: until they
@@ -360,7 +370,9 @@ Every call to the plugin goes through `Gate`:
   `failed: ` and the name of the result reason, or `unknown: left to the
   journal`. A *Decrypt* that needed a special permission has the state of the
   key after it, as in `success (Deactivated key)`
-  ([decision 0028](decisions/0028-a-key-that-is-not-active.md)). Never the message of an error, a value or a reference.
+  ([decision 0028](decisions/0028-a-key-that-is-not-active.md)). Never the message of an error, a value or a reference: what the backend
+  said is in the row of the journal
+  (`what_a_backend_says_is_not_in_the_audit_trail`).
 - A request the door refuses whole, because it cannot be read, is in the
   log of the server and not in the audit trail: it has no client's item
   to audit.

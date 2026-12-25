@@ -415,17 +415,27 @@ impl Core {
         };
         let noted = self.transact(|tx| {
             match clear {
-                true => tx.journal_close(TENANT, row, JournalEnd::Failed, Some(&told(error)))?,
+                // A task that took the row may have been told otherwise: it
+                // is the one that ends it.
+                true => {
+                    still_ours(tx, id, row, 0)?;
+                    tx.journal_close(TENANT, row, JournalEnd::Failed, Some(&told(error)))?;
+                }
                 false => tx.journal_retry(TENANT, row, &told(error), AT_ONCE)?,
             }
             tx.audit(TENANT, std::slice::from_ref(&line))
         });
         if let Err(error) = noted {
-            // The row is open and will be due: the task settles it.
+            // The row is open and will be due: the task settles it. What
+            // the backend said has no line, and is not what the row will
+            // end as: of a destruction, the task finishes it.
             log::warn!(
                 "request {}: the row of {} stays open: {error}",
                 asked.correlation,
                 id.0
+            );
+            return catalogue_refusal(
+                "the catalogue failed after the backend answered: the server settles it",
             );
         }
         refusal
@@ -524,27 +534,31 @@ impl Core {
     ) -> Result<(Working<'_>, JournalId, T), Refusal> {
         let deadline = self.deadline();
         loop {
-            let opened = self
-                .work_on(id)
-                .map(|working| (working, self.open(asked, id, kind, &first)));
-            match opened {
-                Some((working, Saved::Yes(Ok((row, begun))))) => return Ok((working, row, begun)),
-                Some((_, Saved::Yes(Err(refusal)))) => return Err(refusal),
-                Some((_, Saved::No(StoreError::Busy))) | None => {
-                    if Instant::now() >= deadline {
-                        let why = "another operation on this object is not finished";
-                        return Err(catalogue_refusal(why));
+            // The object is this thread's while it asks, and no longer:
+            // the task that settles what the request waits for needs it.
+            if let Some(working) = self.work_on(id) {
+                match self.open(asked, id, kind, &first) {
+                    Saved::Yes(Ok((row, begun))) => return Ok((working, row, begun)),
+                    Saved::Yes(Err(refusal)) => return Err(refusal),
+                    Saved::No(StoreError::Busy) => {}
+                    Saved::No(error) | Saved::Unknown(error) => {
+                        // If the row was saved after all, the task settles
+                        // it: it finishes a destruction, and reads a change
+                        // of state from the backend or tells it of a
+                        // compromise.
+                        log::error!("request {}: the journal: {error}", asked.correlation);
+                        return Err(catalogue_refusal("the catalogue is not available"));
                     }
-                    std::thread::sleep(BUSY_EVERY);
-                }
-                Some((_, Saved::No(error) | Saved::Unknown(error))) => {
-                    // If the row was saved after all, the task settles it:
-                    // it finishes a destruction, and reads a change of
-                    // state from the backend or tells it of a compromise.
-                    log::error!("request {}: the journal: {error}", asked.correlation);
-                    return Err(catalogue_refusal("the catalogue is not available"));
                 }
             }
+            if Instant::now() >= deadline {
+                let why = "another operation on this object is not finished";
+                let refused = catalogue_refusal(why);
+                // A refusal has its line, or is the failure to write it.
+                self.audit_line(&asked.line(id, Some(outcome(Some(&refused)))))?;
+                return Err(refused);
+            }
+            std::thread::sleep(BUSY_EVERY);
         }
     }
 
@@ -628,6 +642,9 @@ impl Core {
                 entry.object.0,
                 entry.open_for.as_secs()
             );
+            if !self.take_row(entry) {
+                continue;
+            }
             match entry.kind {
                 JournalKind::Create | JournalKind::Import => self.settle_creation(entry),
                 JournalKind::Destroy => self.settle_destruction(entry),
@@ -641,9 +658,34 @@ impl Core {
             left.iter()
                 .any(|entry| due.iter().any(|before| before.id == entry.id))
         };
+        let whole = |page: &Vec<JournalEntry>| page.len() < PAGE as usize;
         !self.gate.is_down()
-            && due.len() < PAGE as usize
-            && (due.is_empty() || read().is_ok_and(|left| !still_due(left)))
+            && whole(&due)
+            && (due.is_empty() || read().is_ok_and(|left| whole(&left) && !still_due(left)))
+    }
+
+    /// Writes the row of an operation the backend is about to be told
+    /// again, before it is: from then on the request that opened it, if it
+    /// is still alive in another node, cannot end it as something that was
+    /// not done ([`still_ours`]). A creation is taken by
+    /// [`undo`](Core::undo), and one write is enough. Says whether the row
+    /// is still open.
+    fn take_row(&self, entry: &JournalEntry) -> bool {
+        let creation = matches!(entry.kind, JournalKind::Create | JournalKind::Import);
+        if creation || entry.attempts > 0 {
+            return true;
+        }
+        let taken =
+            self.transact(|tx| tx.journal_retry(&entry.tenant, entry.id, "settling", self.owned()));
+        match taken {
+            Ok(()) => true,
+            // Its request ended it.
+            Err(StoreError::Conflict) => false,
+            Err(error) => {
+                self.catalogue_failed(entry, &error);
+                false
+            }
+        }
     }
 
     /// A creation that was not answered "success": it is undone.
@@ -713,11 +755,8 @@ impl Core {
                      which refuses to destroy it: {error}",
                     id.0
                 );
-                let note = format!(
-                    "ORPHAN: the backend refuses to destroy it: {}",
-                    told(&error)
-                );
-                self.end(entry, JournalEnd::Failed, &note);
+                let note = "ORPHAN: the backend refuses to destroy it";
+                self.end_with(entry, JournalEnd::Failed, note, Some(&told(&error)));
             }
             // Another node of the server, or the request itself, got there
             // first: it is theirs.
@@ -796,20 +835,28 @@ impl Core {
             }
             Err(error) if passing(error.kind) => self.failed_for_now(entry, &error),
             // Its last word: it did nothing. The object stays as it was.
-            Err(error) => self.end(entry, JournalEnd::Failed, &told(&error)),
+            Err(error) => self.refused(entry, &error),
         }
     }
 
     /// Ends a row, with its line of the audit trail.
     fn end(&self, entry: &JournalEntry, end: JournalEnd, note: &str) {
+        self.end_with(entry, end, note, None);
+    }
+
+    /// [`end`](Core::end), with what somebody else said of it, such as the
+    /// message of an error: for the row alone. It may repeat what a client
+    /// sent, and the audit trail is not to have it.
+    fn end_with(&self, entry: &JournalEntry, end: JournalEnd, note: &str, said: Option<&str>) {
         let outcome = match end {
             JournalEnd::Done => "success",
             JournalEnd::Undone => "failed: undone",
             _ => "failed",
         };
         let line = own_line(own_request(), entry, &format!("{outcome}: {note}"));
+        let note = said.map_or(note.to_owned(), |said| format!("{note}: {said}"));
         let ended = self.transact(|tx| {
-            tx.journal_close(&entry.tenant, entry.id, end, Some(note))?;
+            tx.journal_close(&entry.tenant, entry.id, end, Some(&note))?;
             tx.audit(&entry.tenant, std::slice::from_ref(&line))
         });
         match ended {
@@ -818,6 +865,12 @@ impl Core {
             Err(StoreError::Conflict) => {}
             Err(error) => self.catalogue_failed(entry, &error),
         }
+    }
+
+    /// The backend has said its last word, and it is no.
+    fn refused(&self, entry: &JournalEntry, error: &BackendError) {
+        let note = "the backend refuses it";
+        self.end_with(entry, JournalEnd::Failed, note, Some(&told(error)));
     }
 
     /// Notes an attempt that settled nothing, to look again later: after
@@ -927,6 +980,10 @@ fn note_destroyed(
     // other change of the key away, and a change of the catalogue alone
     // must not be written over.
     let stored = tx.object(tenant, id)?.ok_or(StoreError::NotFound)?;
+    if !erase && stored.object.key.is_none() {
+        // Two were at it, and the other said so.
+        return tx.audit(tenant, std::slice::from_ref(line));
+    }
     if erase {
         tx.delete_object(tenant, stored.version, id)?;
     } else {
@@ -935,7 +992,12 @@ fn note_destroyed(
         tx.replace_object(tenant, stored.version, &object)?;
     }
     tx.audit(tenant, std::slice::from_ref(line))?;
-    tx.journal_close(tenant, row, JournalEnd::Done, None)
+    match tx.journal_open_on(tenant, id)? {
+        Some(entry) if entry.id == row => tx.journal_close(tenant, row, JournalEnd::Done, None),
+        // Another node was refused by the backend and ended the row. The
+        // key is gone all the same, and the catalogue says what is there.
+        _ => Ok(()),
+    }
 }
 
 /// The number of a request of the server itself: random, as nothing a

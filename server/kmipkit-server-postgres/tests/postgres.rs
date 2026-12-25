@@ -145,6 +145,86 @@ fn the_names_a_catalogue_already_has_are_of_the_older_object() {
     assert_eq!(of, ["older"]);
 }
 
+/// A catalogue of the first schema, with objects in it, opened by this
+/// program: the changes that follow are made on what is there, and what is
+/// there goes on being changed.
+#[test]
+fn a_catalogue_of_the_first_schema_is_brought_up_to_date_with_its_objects() {
+    let catalogue = TestCatalogue::new();
+    let store = catalogue.open("software").expect("the opening");
+    let row = |name: &str, key: SearchKey| Attribute {
+        name: name.to_owned(),
+        value: name.as_bytes().to_vec(),
+        key,
+    };
+    let object = |id: &str| Object {
+        id: ObjectId(id.to_owned()),
+        object_type: Enumerated::Known(ObjectType::SymmetricKey),
+        state: Enumerated::Known(State::PreActive),
+        owner: "alice".to_owned(),
+        key: None,
+        class: None,
+        format: None,
+        public: None,
+        attributes: vec![
+            row(UNIQUE_NAME, SearchKey::Text(id.to_owned())),
+            row("Cryptographic Usage Mask", SearchKey::Number(12)),
+            row("Activation Date", SearchKey::Number(50)),
+        ],
+    };
+    let mut transaction = store.begin().expect("begin");
+    for id in ["older", "newer"] {
+        transaction
+            .insert_object("default", &object(id))
+            .expect("added");
+    }
+    transaction.commit().expect("saved");
+    drop(store);
+    let mut client = catalogue.client();
+    let first = "UPDATE attributes SET text_key = 'shared' WHERE name = 'Name'; \
+                 DROP TABLE names; DROP INDEX objects_by_owner; \
+                 DROP STATISTICS attributes_numbers, attributes_texts; \
+                 ALTER TABLE objects DROP COLUMN activation_date, \
+                 DROP COLUMN deactivation_date, DROP COLUMN protect_stop_date, \
+                 DROP COLUMN usage_mask; \
+                 DELETE FROM schema_migrations WHERE version > 1";
+    client.batch_execute(first).expect("the first schema");
+
+    let store = catalogue.open("software").expect("brought up to date");
+    let changes: i64 = client
+        .query_one("SELECT count(*) FROM schema_migrations", &[])
+        .expect("the changes")
+        .get(0);
+    assert_eq!(changes, 3);
+    let filled = client
+        .query("SELECT usage_mask, activation_date FROM objects", &[])
+        .expect("the columns");
+    for row in &filled {
+        assert_eq!((row.get(0), row.get(1)), (Some(12_i64), Some(50_i64)));
+    }
+    // Both had the name. Either is changed in anything else, and the newer
+    // has it for good when the older is no more.
+    let change = |id: &str, state| {
+        let mut transaction = store.begin().expect("begin");
+        let id = ObjectId(id.to_owned());
+        let stored = transaction.object("default", &id).expect("read").unwrap();
+        let mut object = stored.object;
+        object.state = Enumerated::Known(state);
+        let changed = transaction.replace_object("default", stored.version, &object);
+        changed.and_then(|()| transaction.commit())
+    };
+    let mut owner = || -> Vec<String> {
+        let names = client.query("SELECT object_id FROM names", &[]);
+        names.unwrap().iter().map(|row| row.get(0)).collect()
+    };
+    assert_eq!(change("newer", State::Active), Ok(()));
+    assert_eq!(change("older", State::Active), Ok(()));
+    assert_eq!(owner(), ["older"]);
+    assert_eq!(change("older", State::Destroyed), Ok(()));
+    assert_eq!(change("newer", State::Compromised), Ok(()));
+    assert_eq!(owner(), ["newer"]);
+}
+
 #[test]
 fn a_schema_newer_than_the_program_is_refused() {
     let catalogue = TestCatalogue::new();

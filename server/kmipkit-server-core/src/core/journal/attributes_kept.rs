@@ -9,14 +9,15 @@
 //! that is left open is settled by what the backend says of the key:
 //! **the catalogue follows the backend.**
 
+use kmipkit::protocol::attributes::Attribute as Given;
 use kmipkit::s2c::Refusal;
-use kmipkit::spec::{Enumeration, ResultReason, Tag};
+use kmipkit::spec::{Enumeration, Mask, ResultReason, Tag};
 use kmipkit_plugin::AttributeChange;
 
 use super::{
     AT_ONCE, Asked, Core, JournalEnd, JournalEntry, JournalKind, Object, ObjectId, Saved,
-    StoreError, Stored, TENANT, Transaction, attributes, catalogue_refusal, open_row, outcome,
-    own_context, own_line, own_request, passing, told,
+    StoreError, Stored, TENANT, Transaction, attributes, catalogue_refusal, outcome, own_context,
+    own_line, own_request, passing,
 };
 use crate::core::attributes::Changed;
 
@@ -26,9 +27,9 @@ impl Core {
     ///
     /// `wanted` looks at what the catalogue has under `id` and answers the
     /// object as the change leaves it and what the change left of the
-    /// attribute, or why the client is refused. It is asked inside the
-    /// transaction that opens the row, and again in the one that saves
-    /// the object: no other operation has the object in between.
+    /// attribute, or why the client is refused. It is asked once, inside
+    /// the transaction that opens the row: what the backend did is saved
+    /// even if a date has come since that would have refused it.
     pub(in crate::core) fn journal_attribute(
         &self,
         asked: &Asked<'_>,
@@ -75,14 +76,30 @@ impl Core {
         let saved = self.save(
             |tx| {
                 let stored = tx.object(TENANT, id)?.ok_or(StoreError::NotFound)?;
-                let (object, _) = wanted(Some(&stored))
-                    .map_err(|refused| StoreError::Invalid(refused.message))?;
+                let mut object = stored.object;
+                let rows = &mut object.attributes;
+                rows.retain(|row| !change.delete.iter().any(|tag| row.name == tag.name()));
+                let now = Given::LastChangeDate(attributes::now());
+                for set in change.set.iter().chain([&now]) {
+                    attributes::set(rows, set)
+                        .map_err(|refused| StoreError::Invalid(refused.message))?;
+                }
                 tx.replace_object(TENANT, stored.version, &object)?;
                 tx.audit(TENANT, std::slice::from_ref(&line))?;
                 tx.journal_close(TENANT, row, JournalEnd::Done, None)
             },
             |tx, ()| self.hold(tx, row),
-            |tx, ()| Ok(open_row(tx, id)? != Some(row)),
+            // Not whether the row is open: a task may have ended it as
+            // something that was not done.
+            |tx, ()| {
+                let stored = tx.object(TENANT, id)?;
+                Ok(stored.is_some_and(|stored| {
+                    let rows = &stored.object.attributes;
+                    let gone = |tag: &Tag| !rows.iter().any(|row| row.name == tag.name());
+                    change.set.iter().all(|set| attributes::has(rows, set))
+                        && change.delete.iter().all(gone)
+                }))
+            },
         );
         match saved {
             Saved::Yes(()) => Ok(()),
@@ -128,7 +145,7 @@ impl Core {
         let theirs = match facts {
             Ok(facts) => facts.kept,
             Err(error) if passing(error.kind) => return self.failed_for_now(entry, &error),
-            Err(error) => return self.end(entry, JournalEnd::Failed, &told(&error)),
+            Err(error) => return self.refused(entry, &error),
         };
 
         // Each attribute the backend keeps that has one value, as the
@@ -141,11 +158,16 @@ impl Core {
                 continue;
             };
             let name = tag.name();
+            let has_none = !before.iter().any(|row| row.name == name);
             match theirs.iter().find(|kept| kept.tag() == tag) {
+                // A mask without a bit is what a backend says of a key that
+                // was given none: a secret datum, an opaque object.
+                Some(Given::CryptographicUsageMask(mask)) if has_none && mask.is_empty() => {}
                 Some(kept) => {
                     if let Err(refused) = attributes::set(&mut object.attributes, kept) {
-                        let note = format!("what the backend says of {name}: {}", refused.message);
-                        return self.end(entry, JournalEnd::Failed, &note);
+                        let note = format!("the backend has a {name} that cannot be kept");
+                        let said = Some(refused.message.as_str());
+                        return self.end_with(entry, JournalEnd::Failed, &note, said);
                     }
                 }
                 // Only what a client may delete was deleted by one.
@@ -164,7 +186,7 @@ impl Core {
                 self.later(entry, "the backend has not changed the attribute yet")
             };
         }
-        let now = kmipkit::protocol::attributes::Attribute::LastChangeDate(attributes::now());
+        let now = Given::LastChangeDate(attributes::now());
         if attributes::set(&mut object.attributes, &now).is_err() {
             return self.end(entry, JournalEnd::Failed, "the date of the change");
         }

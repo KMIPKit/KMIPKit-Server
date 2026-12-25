@@ -793,6 +793,33 @@ fn a_change_the_catalogue_does_not_save_is_finished_by_the_task() {
     lab.settled();
 }
 
+/// The commit of the result is cut and not saved, and another node ends the
+/// row as something that was not done before the request can look: that the
+/// row is no longer open does not say that the change is there.
+#[test]
+fn a_change_another_node_ended_as_failed_is_not_answered_as_a_success() {
+    let lab = Lab::keeping();
+    let (_store, cuts, other, _desk) = started(&lab.catalogue, lab.truth.clone(), &lab.settings);
+    let id = lab.create().unwrap();
+    lab.store.fail_at(*RESULT.end());
+    lab.store.and_go_away();
+    let told = std::thread::scope(|scope| {
+        let asked = scope.spawn(|| lab.change(&id, Change::Add(described("one"))));
+        while lab.store.writes() < *RESULT.end() {
+            std::thread::yield_now();
+        }
+        cuts.next("describe_key", Cut::Refused(ErrorKind::Denied));
+        lab.later(120);
+        other.pass();
+        assert_eq!(lab.phases().last().unwrap(), "failed");
+        lab.store.away(false);
+        asked.join().unwrap()
+    });
+    assert_eq!(told, Err(ResultReason::GeneralFailure));
+    assert_eq!(here(&lab, &id), None);
+    lab.settled();
+}
+
 #[test]
 fn an_object_has_so_many_attributes_and_so_many_bytes_of_them() {
     let settings = Settings {
@@ -830,5 +857,31 @@ fn an_object_has_so_many_attributes_and_so_many_bytes_of_them() {
     assert!(had.contains(&group(refused - 1)) && !had.contains(&group(refused)));
     change(Change::Delete(Some(group(0)), None)).unwrap();
     change(Change::Add(group(refused))).unwrap();
+    lab.settled();
+}
+
+/// A key with no mask has a mask without a bit in the backend: that is not
+/// the change that was asked, nor one at all.
+#[test]
+fn a_mask_nobody_gave_is_not_taken_from_the_backend() {
+    use kmipkit::protocol::objects::{KeyBlock, SecretData};
+    use kmipkit::spec::SecretDataType;
+    let lab = Lab::keeping();
+    let block = KeyBlock::new(KeyFormatType::Raw, b"password".to_vec());
+    let datum = ManagedObject::SecretData(SecretData::new(SecretDataType::Password, block));
+    let id = lab.register(Version::V2_1, &datum, vec![]).unwrap();
+    lab.cuts.next("set_attributes", Cut::RequestLost);
+    lab.change(&id, Change::Add(described("late"))).unwrap_err();
+    lab.pass();
+    assert_eq!(lab.phases().last().unwrap(), "open");
+    let mask = || values(&lab, Version::V2_1, &id, Tag::CryptographicUsageMask);
+    assert_eq!(mask(), []);
+    // It arrives, and is seen.
+    let descriptions = lab.descriptions.as_ref().unwrap();
+    let late = (id.clone(), "late".to_owned());
+    descriptions.lock().unwrap().extend([late]);
+    lab.pass();
+    assert_eq!(here(&lab, &id), Some("late".into()));
+    assert_eq!(mask(), []);
     lab.settled();
 }

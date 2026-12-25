@@ -113,7 +113,16 @@ impl Core {
             |tx, ()| self.hold(tx, row),
             |tx, ()| {
                 let stored = tx.object(TENANT, id)?;
-                Ok(stored.is_some_and(|stored| stored.object.state == change.state))
+                // If the task did it instead, the reason of a Revoke is
+                // lost, and the client is not told that it is there.
+                let reason = change
+                    .set
+                    .iter()
+                    .find(|set| matches!(set, Given::RevocationReason(_)));
+                Ok(stored.is_some_and(|stored| {
+                    let has = |reason| attributes::has(&stored.object.attributes, reason);
+                    stored.object.state == change.state && reason.is_none_or(has)
+                }))
             },
         );
         match saved {
@@ -162,7 +171,7 @@ impl Core {
                 _ => None,
             }),
             Err(error) if passing(error.kind) => return self.failed_for_now(entry, &error),
-            Err(error) => return self.end(entry, JournalEnd::Failed, &told(&error)),
+            Err(error) => return self.refused(entry, &error),
         };
         let ours = object.state.known();
 
@@ -190,8 +199,8 @@ impl Core {
                          catalogue says it is: {error}",
                         id.0
                     );
-                    let note = format!("THE BACKEND WAS NOT TOLD: it refuses: {}", told(&error));
-                    self.end(entry, JournalEnd::Failed, &note);
+                    let note = "THE BACKEND WAS NOT TOLD: it refuses";
+                    self.end_with(entry, JournalEnd::Failed, note, Some(&told(&error)));
                 }
             };
         }

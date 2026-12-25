@@ -50,6 +50,17 @@ pub(crate) const INSERT_NAME: &str = "\
     INSERT INTO names (tenant, name_hash, object_id) \
     VALUES ($1, sha256(convert_to($2, 'UTF8')), $3)";
 
+/// The same, for a name the object had already: if it is of another
+/// object since before a name was of one alone (schema change 3), it stays
+/// so.
+pub(crate) const INSERT_NAME_AGAIN: &str = "\
+    INSERT INTO names (tenant, name_hash, object_id) \
+    VALUES ($1, sha256(convert_to($2, 'UTF8')), $3) ON CONFLICT DO NOTHING";
+
+pub(crate) const NAMES_HAD: &str = "\
+    SELECT text_key FROM attributes \
+    WHERE tenant = $1 AND object_id = $2 AND name = $3 AND text_key IS NOT NULL";
+
 pub(crate) const DELETE_NAMES: &str = "DELETE FROM names WHERE tenant = $1 AND object_id = $2";
 
 pub(crate) const NAME_TAKEN: &str = "\
@@ -86,8 +97,8 @@ pub(crate) const FIND_STATE_AT: &str = "\
         WHEN o.state = $5 THEN $6 \
         ELSE o.state END = $4";
 /// The two together, with the mask in both parameters: `mask & asked =
-/// asked`. A mask that is not there has no bit.
-pub(crate) const FIND_USAGE: &str = " AND coalesce(o.usage_mask, 0) & $";
+/// asked`. A mask that is not there is not found.
+pub(crate) const FIND_USAGE: &str = " AND o.usage_mask & $";
 pub(crate) const FIND_USAGE_IS: &str = " = $";
 /// Each followed by the number of its parameter.
 pub(crate) const FIND_ID: &str = " AND o.id = $";

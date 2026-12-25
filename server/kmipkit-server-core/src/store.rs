@@ -39,7 +39,9 @@
 //!    to it, not a look before a write: of two transactions that give two
 //!    objects one name at once, one is saved and the other answers
 //!    [`StoreError::NameTaken`] or [`StoreError::Conflict`]. An object
-//!    cannot have the same name twice either.
+//!    cannot have the same name twice either. Of two objects that had one
+//!    name before there was this rule, the newer keeps its attribute, and
+//!    is changed in everything else as any other.
 //!
 //! # Key material
 //!
@@ -330,7 +332,8 @@ pub struct Search {
     /// which is the number of its attribute of that name: "a matching
     /// candidate object has all of the bits set in its mask that are set
     /// in the requested mask, but MAY have additional bits set" (KMIP 2.1,
-    /// section 6.1.28). An object with no such attribute has no bit.
+    /// section 6.1.28). An object with no such attribute does not match,
+    /// nor does it a mask of no bits.
     pub usage: Option<i64>,
     /// With an attribute for each of these.
     pub conditions: Vec<Condition>,
