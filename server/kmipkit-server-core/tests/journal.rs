@@ -761,13 +761,10 @@ fn cutting_the_commit(to: (String, u16), cut: usize) -> u16 {
     port
 }
 
-/// The catalogue is still at the commit when the connection is lost, and
-/// saves it later. To read at once would say "not saved", and destroy the
-/// key of an object that then exists.
-#[test]
-fn a_commit_that_lands_late_is_waited_for() {
+/// A lab whose catalogue is still at the commit of an object when the
+/// connection is lost, and saves it a second later.
+fn landing_late(statement_timeout: Duration) -> Lab {
     let mut lab = Lab::new();
-    // The commit of an object takes a while.
     let slow = "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql \
                 AS $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$; \
                 CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON objects \
@@ -776,15 +773,37 @@ fn a_commit_that_lands_late_is_waited_for() {
     // The first commit of the server is that of the intention, and the
     // second that of the object.
     let mut config = lab.catalogue.config().clone();
+    config.statement_timeout = statement_timeout;
     config.port = cutting_the_commit((config.host.clone(), config.port), 2);
     let catalogue = PgStore::open(&config, "fake").unwrap();
     let (store, cuts, core, desk) = started_on(catalogue, lab.truth.clone(), &lab.settings);
     (lab.store, lab.cuts, lab.core, lab.desk) = (store, cuts, core, desk);
+    lab
+}
 
+/// To read at once would say "not saved", and destroy the key of an object
+/// that then exists.
+#[test]
+fn a_commit_that_lands_late_is_waited_for() {
+    let lab = landing_late(Duration::from_secs(30));
     let asked = Instant::now();
     let key = lab.create().unwrap();
     assert!(asked.elapsed() >= Duration::from_secs(1), "it was cut");
     assert_eq!(lab.objects(), [(key, State::PreActive, true)]);
+    assert_eq!(lab.phases(), ["done"]);
+    lab.settled();
+}
+
+/// The wait has an end, and then nobody knows: the client is not told that
+/// it was saved, and the key is not touched.
+#[test]
+fn a_commit_that_lands_after_the_wait_is_not_known() {
+    let lab = landing_late(Duration::from_millis(100));
+    assert_eq!(lab.create().unwrap_err(), ResultReason::GeneralFailure);
+    assert!(lab.objects().is_empty(), "it has not landed yet");
+    assert_eq!(lab.keys().len(), 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(lab.objects().len(), 1);
     assert_eq!(lab.phases(), ["done"]);
     lab.settled();
 }

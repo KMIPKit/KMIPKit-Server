@@ -564,3 +564,7 @@ released yet.
   - `max_streams` of the KMIP bridge is 64 unless told, and not 16: one client
     could take every long data of the bridge. In the PKCS#11 plugin it is still
     16, because each needs a session of the token. Its page says what to do.
+  - **PostgreSQL cancels a statement of the server that takes more than 30
+    seconds**, and nothing of its change is saved. A new setting,
+    `catalogue.statement_timeout_seconds`. There was no limit. A commit and the
+    changes of the schema have none.

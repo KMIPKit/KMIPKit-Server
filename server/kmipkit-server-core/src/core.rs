@@ -360,9 +360,8 @@ impl Core {
             if attempt > 0 {
                 std::thread::sleep(READ_AGAIN_EVERY);
             }
-            // shortcut: this waits for as long as the catalogue takes to
-            // give up a connection that died, since a statement of the
-            // catalogue has no deadline; it gets one with that setting.
+            // It waits for as long as one statement of the catalogue may
+            // take. Then nobody knows what became of the commit.
             let over = self.store.begin().and_then(|mut transaction| {
                 // Dropped, not saved: it was only to wait.
                 match held(&mut *transaction, &value) {

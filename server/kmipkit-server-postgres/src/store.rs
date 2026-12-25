@@ -57,7 +57,15 @@ impl PgStore {
         name("the name of the plugin", plugin)?;
         let connection = config.connection()?;
         let mut client = connection.connect()?;
+        // A change of the schema takes what it takes, and so does waiting for
+        // another server that makes it.
+        client
+            .batch_execute("SET statement_timeout = 0")
+            .map_err(unavailable)?;
         schema::prepare(&mut client, &config.schema, plugin)?;
+        client
+            .batch_execute("RESET statement_timeout")
+            .map_err(unavailable)?;
         Ok(PgStore {
             connection,
             idle: Mutex::new(vec![client]),

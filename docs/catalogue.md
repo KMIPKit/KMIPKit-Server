@@ -271,7 +271,8 @@ With the feature `testing`:
 - A search of the objects of several owners reads all it finds before it
   answers a page.
 - A statement is prepared each time it runs.
-- No limit to how long a statement may take.
+- No limit to how long a request may keep the database: each statement has one
+  (`catalogue.statement_timeout_seconds`), and a request may have 64 items.
 - No certificate of its own for the server to show PostgreSQL.
 - Nothing stops who administers the database from changing a row, the
   audit trail included.

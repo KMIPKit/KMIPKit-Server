@@ -95,6 +95,7 @@ catalogue:
   schema: kmipkit
   ca_file: catalogue-ca.pem
   connect_timeout_seconds: 10
+  statement_timeout_seconds: 30
   idle_connections: 4
 
 plugin:
@@ -303,6 +304,7 @@ The server opens it before the plugin, and does not start without it.
 | `schema` | `kmipkit` | The schema of the catalogue, made if it is not there. One catalogue per schema |
 | `ca_file` | none | The authorities that may have signed the certificate of PostgreSQL, in PEM. Added to those of the system. Giving it asks for TLS with a local server too |
 | `connect_timeout_seconds` | 10 | How long connecting may take |
+| `statement_timeout_seconds` | 30 | How long PostgreSQL may take for one statement. Then PostgreSQL cancels it: nothing of the change is saved, and the client is answered *General Failure*. It is of each statement, and a request has several. A commit has no limit, nor do the changes of the schema when the server starts |
 | `idle_connections` | 4 | How many connections stay open when nobody uses them. With more requests at once than this, the server opens a connection for each of the rest and is slower ([`performance.md`](performance.md)) |
 
 **Set `idle_connections` to how many requests you expect at once.** With 16
