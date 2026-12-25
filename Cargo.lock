@@ -480,9 +480,9 @@ dependencies = [
 
 [[package]]
 name = "kmipkit"
-version = "1.1.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69ea37c8635fa7d7a13ebeae694a2899c4274b068f2ea6079380043c4281de8b"
+checksum = "5abadc148cb2024572a98e7c8d5cae4c8a71ce0dd273d46ec88fc6de6825c1fd"
 dependencies = [
  "log",
  "openssl",

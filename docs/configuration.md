@@ -161,7 +161,7 @@ log_level: info
 
 Messages are TTLV, straight over TLS. Every client must show a
 certificate. TLS is 1.2 or later, with the cipher suites of the `kmipkit`
-library; a setting for both arrives with `kmipkit` 1.2.0.
+library; there is no setting for either yet.
 
 ## `limits`: how much a client may take
 
@@ -516,13 +516,11 @@ with it.
 
 ## What it does not do yet
 
-- **No time limit for a whole request.** A client that sends a request a
-  little at a time, never silent for `idle_timeout_seconds`, keeps its
-  connection. It is one of the client's own, within
-  `max_connections_per_client`: only an enrolled client reaches that
-  point. The listener of `kmipkit` has no such limit to set.
-- No setting for the version of TLS or its cipher suites, until `kmipkit`
-  1.2.0.
+- **No setting for how long a whole message may take.** The limit is that
+  of the listener of `kmipkit`: 120 seconds from its first byte to its last,
+  or `idle_timeout_seconds` if that is more. A client that sends a request a
+  little at a time is cut then.
+- No setting for the version of TLS or its cipher suites.
 - No encrypted private key, and no PKCS#12.
 - No reload: a change to the file needs a restart.
 - No list of revoked certificates. A client is taken out of the file.
