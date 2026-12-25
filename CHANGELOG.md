@@ -22,7 +22,8 @@ released yet.
   that has the label, not one; the checker activates a key before it
   encrypts with it, and the fake backend uses a key only while it is
   Active; `checked` refuses an IV that AES cannot have in CBC, CFB or OFB.
-  [`docs/contract-notes.md`](docs/contract-notes.md) has the reasons.
+  [`docs/contract-notes.md`](docs/contract-notes.md) has the reasons. The KMIP
+  bridge below took its place, and it is gone.
 - The PKCS#11 spike (`spikes/spike-softhsm`): a second throwaway plugin,
   which keeps AES keys in a PKCS#11 token through the crate `cryptoki`
   (decision 0008). It is tried with SoftHSM 2.6.1, in continuous
@@ -325,5 +326,17 @@ released yet.
   put in again is found by itself. **It was tried with SoftHSM 2.6.1 and with
   no HSM.** [`docs/conformance-pkcs11.md`](docs/conformance-pkcs11.md) has what
   the OASIS cases and the battery say of it.
+- **The KMIP bridge** (`plugins/kmipkit-plugin-kmip`, decision 0036,
+  [`docs/plugin-kmip.md`](docs/plugin-kmip.md)): `plugin.name: kmip`. The keys
+  are made in another KMIP server and are used there: symmetric keys, RSA and
+  EC pairs, signatures, MACs, what its *Query* says that it does. The state of a
+  key is kept in both, and the other server is told first. The certificate of
+  the other server is always checked. Every signature is verified before it is
+  given. An answer that is lost is an outcome nobody knows only if something may
+  have changed, and the journal settles it. The number of each request goes in
+  its *Client Correlation Value*. **It was tried with Cosmian KMS 5.30.0.** A key
+  cannot be created with an *Activation Date* through it yet: create it, and then
+  *Activate* it. [`docs/conformance-kmip.md`](docs/conformance-kmip.md) has the
+  OASIS cases. A lab takes `name: kmip` too.
 - `cargo xtask conformance` takes the plugin as a fourth argument, and writes
   the page of each.

@@ -1,0 +1,688 @@
+//! The KMIP bridge of KMIPKit-Server: the keys live in another KMIP server,
+//! and this one is its client.
+//!
+//! `docs/plugin-kmip.md` is for who installs it, and decision 0036 has the
+//! reasons.
+//!
+//! | Contract | In the other server |
+//! |---|---|
+//! | What it can do | What its *Query* says, when the bridge opens |
+//! | The reference | The *Unique Identifier* of the key; for a pair, that of its public object too, and the public key |
+//! | The label | The *Name* of the key is the `ObjectId` |
+//! | A key | *Create*, *Create Key Pair* or *Register*, then *Get Attributes*: what is not what was asked for is destroyed |
+//! | A pair | Two objects. The contract sees one key |
+//! | States | *Activate* and *Revoke*, before this server writes them in its catalogue |
+//! | To destroy | *Destroy* of the public object, and then of the private one |
+//! | To encrypt, and a MAC | The same operation there, in pieces too |
+//! | A signature | *Sign*, and it is verified here before it is given to anybody |
+//! | The number of the request in the audit | The *Client Correlation Value* |
+//! | An answer that is lost | `OutcomeUnknown` if a change was asked for, and `Unavailable` if not |
+
+mod failure;
+mod keys;
+mod settings;
+mod talk;
+mod uses;
+
+use std::time::{Duration, Instant};
+
+use kmipkit_plugin::kmipkit::client::{CallOptions, Pool};
+use kmipkit_plugin::kmipkit::protocol::attributes::{
+    Attribute, CryptographicDomainParameters, Name, RevocationReason,
+};
+use kmipkit_plugin::kmipkit::protocol::operations::{
+    QueryRequest, QueryResponse, RngRetrieveRequest,
+};
+use kmipkit_plugin::kmipkit::spec::{
+    CryptographicAlgorithm as Algorithm, CryptographicUsageMask as Usage, KeyFormatType, Mask as _,
+    ObjectType, Operation, ProtectionStorageMask, QueryFunction, RevocationReasonCode, Tag,
+};
+use kmipkit_plugin::kmipkit::{Error, Secret};
+use kmipkit_plugin::{
+    Backend, BackendError, Call, Capabilities, Config, Context, CreateKey, Created, Crypt, Crypted,
+    Cursor, Destroyed, ErrorKind, Found, Health, ImportKey, KeyClass, KeyFacts, KeyPage, KeyRef,
+    KeySpec, Listing, Mac, Maced, Material, MaterialForm, ObjectId, Plugin, PluginInfo, Sign,
+    Signed, StateChange, Storage, Support, Verified, Verify, VerifyMac, checked,
+};
+use kmipkit_plugin_common::signature;
+use kmipkit_plugin_common::streams::Streams;
+
+use failure::{bad, error, failure, opening, unsupported};
+use keys::{Reference, Seen};
+use settings::wrong;
+use talk::{Asked, Talk};
+use uses::{MACS, Work};
+
+pub use settings::Settings;
+
+/// The KMIP bridge. Its name, for the catalogue of the server, is `kmip`.
+///
+/// Its settings are those of [`Settings::from_json`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BridgePlugin;
+
+impl Plugin for BridgePlugin {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new("kmip", "KMIPKit", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Asks the other server what it does. One that cannot be reached is
+    /// `Unavailable`, and one that will not do is `BadSettings`.
+    fn open(&self, config: &Config) -> Result<Box<dyn Backend>, BackendError> {
+        if !self.info().contract.contains(&config.core) {
+            return Err(error(
+                ErrorKind::NotSupported,
+                format!("the KMIP bridge does not speak contract {}", config.core),
+            ));
+        }
+        let settings = Settings::from_json(&config.settings)?;
+        // One more than the calls it takes: to know if the other server is
+        // well does not wait for them.
+        let pool = settings
+            .builder()?
+            .pool_wait(Some(settings.connect))
+            .pool(settings.connections as usize + 1);
+        let said = query(&pool, settings.connect).map_err(|failed| opening(&failed))?;
+        let able = Able::of(&said, &settings)?;
+        let mut capabilities = Capabilities::new(
+            Storage::Resident,
+            // Where it is, and all that this server can say of it: how the
+            // other one keeps it is for the other one.
+            ProtectionStorageMask::OFF_SYSTEM,
+            settings.connections,
+            settings.max_message_bytes,
+        );
+        capabilities.labels = true;
+        capabilities.listing = Listing::Full;
+        capabilities.keeps = vec![Tag::State];
+        capabilities.supports = able.supports();
+        Ok(checked(Box::new(Bridge {
+            pool,
+            streams: Streams::new(settings.max_streams, settings.stream_idle),
+            types: able.types,
+            is_cosmian: settings.is_of("cosmian_kms"),
+            capabilities,
+        })))
+    }
+}
+
+fn query(pool: &Pool, limit: Duration) -> Result<QueryResponse, Error> {
+    let request = QueryRequest {
+        query_functions: vec![
+            QueryFunction::QueryOperations.into(),
+            QueryFunction::QueryObjects.into(),
+        ],
+        object_groups: None,
+    };
+    let options = CallOptions::new().timeout(Some(limit));
+    pool.get()?.send_with(&request, &options)
+}
+
+/// What the other server says that it does.
+struct Able {
+    operations: Vec<Operation>,
+    /// The types of object it has that are keys of the contract.
+    types: Vec<ObjectType>,
+    curves: bool,
+}
+
+impl Able {
+    fn of(said: &QueryResponse, settings: &Settings) -> Result<Able, BackendError> {
+        let operations = said.operations.iter().filter_map(|known| known.known());
+        let operations: Vec<Operation> = operations.collect();
+        // Query Objects "SHALL list all the object types that the server
+        // supports" (KMIP 2.1, section 6.1.38), and there are servers that
+        // list none, this one among them. Then the operations say it: one
+        // that creates keys has them. Of the other two nothing is known, so
+        // the bridge does not say that it takes them.
+        let implied = |of: &ObjectType| match of {
+            ObjectType::SymmetricKey => operations.contains(&Operation::Create),
+            ObjectType::PrivateKey => operations.contains(&Operation::CreateKeyPair),
+            _ => false,
+        };
+        let has = |of: &ObjectType| match said.object_types.is_empty() {
+            true => implied(of),
+            false => said.object_types.iter().any(|said| *said == *of),
+        };
+        let able = Able {
+            types: [
+                ObjectType::SymmetricKey,
+                ObjectType::PrivateKey,
+                ObjectType::SecretData,
+                ObjectType::OpaqueObject,
+            ]
+            .into_iter()
+            .filter(has)
+            .collect(),
+            operations: operations.clone(),
+            // INTEROP 2026-12-24, Utimaco ESKM 8.54.9.
+            // Change:   with its profile the bridge does not say that it
+            //           creates pairs on a curve. It imports them.
+            // Reason:   its Create Key Pair of EC does not work, however it
+            //           is asked for (E6 of the report of KMIPKit on it).
+            // Standard: KMIP 2.1, section 6.1.8, and its Query says that it
+            //           has the operation.
+            curves: !settings.is_of("utimaco_eskm"),
+        };
+        // Without these there is no key that can be found, watched and
+        // finished with.
+        let needed = [
+            Operation::GetAttributes,
+            Operation::Locate,
+            Operation::Activate,
+            Operation::Revoke,
+            Operation::Destroy,
+        ];
+        let missing = needed.iter().filter(|needed| !able.does(**needed));
+        let missing: Vec<String> = missing.map(|missing| format!("{missing:?}")).collect();
+        match missing.is_empty() {
+            true => Ok(able),
+            false => Err(wrong(format!(
+                "the other server does not have, or does not let the bridge use: {}",
+                missing.join(", ")
+            ))),
+        }
+    }
+
+    fn does(&self, operation: Operation) -> bool {
+        self.operations.contains(&operation)
+    }
+
+    /// The calls to declare. It is what the server looks at before it asks:
+    /// what a KMIP server does with each algorithm no *Query* says, and it
+    /// refuses the rest when it comes.
+    fn supports(&self) -> Vec<Support> {
+        let mut supports = vec![
+            Support::new(Call::ListKeys),
+            Support::new(Call::FindKey),
+            Support::keys(
+                Call::Verify,
+                KeyClass::Private,
+                Some(Algorithm::Rsa.into()),
+                &[],
+            ),
+            Support::keys(
+                Call::Verify,
+                KeyClass::Private,
+                Some(Algorithm::Ec.into()),
+                &[],
+            ),
+        ];
+        let has = |of: ObjectType| self.types.contains(&of);
+        let mut add = |call, class, algorithm: Option<Algorithm>| {
+            supports.push(Support::keys(call, class, algorithm.map(Into::into), &[]));
+        };
+        if has(ObjectType::SymmetricKey) {
+            if self.does(Operation::Create) {
+                add(Call::CreateKey, KeyClass::Symmetric, None);
+            }
+            if self.does(Operation::Encrypt) && self.does(Operation::Decrypt) {
+                add(Call::Crypt, KeyClass::Symmetric, None);
+            }
+            for (algorithm, _) in MACS {
+                if self.does(Operation::Mac) {
+                    add(Call::Mac, KeyClass::Symmetric, Some(algorithm));
+                }
+                if self.does(Operation::MacVerify) {
+                    add(Call::VerifyMac, KeyClass::Symmetric, Some(algorithm));
+                }
+            }
+        }
+        if has(ObjectType::PrivateKey) {
+            for algorithm in [Algorithm::Rsa, Algorithm::Ec] {
+                let creates = algorithm == Algorithm::Rsa || self.curves;
+                if self.does(Operation::CreateKeyPair) && creates {
+                    add(Call::CreateKeyPair, KeyClass::Private, Some(algorithm));
+                }
+                if self.does(Operation::Sign) {
+                    add(Call::Sign, KeyClass::Private, Some(algorithm));
+                }
+            }
+        }
+        for of in &self.types {
+            let (class, algorithms): (_, &[Option<Algorithm>]) = match of {
+                ObjectType::SymmetricKey => (KeyClass::Symmetric, &[None]),
+                ObjectType::PrivateKey => (
+                    KeyClass::Private,
+                    &[Some(Algorithm::Rsa), Some(Algorithm::Ec)],
+                ),
+                ObjectType::SecretData => (KeyClass::SecretData, &[None]),
+                _ => (KeyClass::Opaque, &[None]),
+            };
+            for algorithm in algorithms {
+                if self.does(Operation::Register) {
+                    add(Call::ImportKey, class, *algorithm);
+                }
+                if self.does(Operation::Get) {
+                    add(Call::ExportKey, class, *algorithm);
+                }
+            }
+        }
+        if self.does(Operation::RngRetrieve) {
+            supports.push(Support::new(Call::Random));
+        }
+        supports
+    }
+}
+
+struct Bridge {
+    pool: Pool,
+    streams: Streams<Work>,
+    types: Vec<ObjectType>,
+    is_cosmian: bool,
+    capabilities: Capabilities,
+}
+
+impl Bridge {
+    /// Starts a call. After its deadline a call does nothing.
+    ///
+    /// shortcut: to open a connection takes `connect_seconds` at most, and
+    /// not what is left of the deadline, which the library has no way to be
+    /// told for one connection. The server stops waiting at its deadline.
+    fn talk<'a>(&self, ctx: &'a Context<'a>) -> Result<Talk<'a>, BackendError> {
+        if ctx.remaining().is_zero() {
+            return Err(error(ErrorKind::Unavailable, "the deadline had passed"));
+        }
+        let client = self.pool.get();
+        let client = client.map_err(|lost| failure(&lost, false, false, ErrorKind::Internal))?;
+        Ok(Talk::new(client, ctx))
+    }
+
+    /// Makes a key, or a pair, and looks at what was made.
+    ///
+    /// Not one step: KMIP asks a server for names that are unique, and not
+    /// all keep to it, so the bridge looks first.
+    fn create(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        asked: &Asked<'_>,
+        make: impl FnOnce(&mut Talk<'_>) -> Result<Reference, BackendError>,
+    ) -> Result<Created, BackendError> {
+        let mut talk = self.talk(ctx)?;
+        if !talk.named(id)?.is_empty() {
+            return Err(error(
+                ErrorKind::AlreadyExists,
+                "a key of the other server has this name",
+            ));
+        }
+        let made = make(&mut talk)?;
+        let seen = talk.made(made, asked)?;
+        Ok(Created::new(seen.reference.write()?, self.said(seen.facts)))
+    }
+
+    /// The facts of a key, as this server can say them again.
+    ///
+    /// INTEROP 2026-12-24, Cosmian KMS 5.30.0.
+    /// Change:   with its profile, the *Digest* it says is not passed on.
+    /// Reason:   that of the AES and RSA keys it makes is not of their key
+    ///           material (D33 of the report of KMIPKit on that server).
+    /// Standard: KMIP 2.1, section 4.21: "calculated on the key material".
+    fn said(&self, mut facts: KeyFacts) -> KeyFacts {
+        if self.is_cosmian {
+            facts.digests.clear();
+        }
+        facts
+    }
+
+    fn as_found(&self, seen: Seen) -> Result<Found, BackendError> {
+        let label = seen.label();
+        Ok(Found::new(
+            seen.reference.write()?,
+            label,
+            self.said(seen.facts),
+        ))
+    }
+}
+
+/// The name of a key, and whether it may leave: what both ways to make one
+/// say. No date is said, so the key is Pre-Active (KMIP 2.1, section 4.57).
+fn attributes(id: &ObjectId, extractable: bool, usage: Usage) -> Vec<Attribute> {
+    vec![
+        Attribute::Name(Name::new(id.0.as_str())),
+        Attribute::Extractable(extractable),
+        Attribute::CryptographicUsageMask(usage),
+    ]
+}
+
+/// The use of the public key for that of the private one.
+fn counterpart(usage: Usage) -> Usage {
+    let pairs = [
+        (Usage::SIGN, Usage::VERIFY),
+        (Usage::DECRYPT, Usage::ENCRYPT),
+        (Usage::UNWRAP_KEY, Usage::WRAP_KEY),
+        (Usage::KEY_AGREEMENT, Usage::KEY_AGREEMENT),
+    ];
+    let mine = pairs
+        .into_iter()
+        .filter(|(private, _)| usage.contains(*private));
+    mine.fold(Usage::default(), |all, (_, public)| all | public)
+}
+
+fn algorithm(spec: &KeySpec) -> Result<Attribute, BackendError> {
+    let algorithm = spec
+        .algorithm
+        .ok_or_else(|| bad("a key without an algorithm"))?;
+    Ok(Attribute::CryptographicAlgorithm(algorithm))
+}
+
+impl Backend for Bridge {
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+
+    fn health(&self, deadline: Instant) -> Health {
+        self.streams.expire();
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Health::Down("the deadline had passed".to_owned());
+        }
+        match query(&self.pool, left) {
+            Ok(_) => Health::Ok,
+            Err(failed) => Health::Down(failed.to_string()),
+        }
+    }
+
+    fn describe_key(
+        &self,
+        ctx: &Context<'_>,
+        _id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<KeyFacts, BackendError> {
+        let key = Reference::read(key)?;
+        self.talk(ctx)?.facts(&key).map(|facts| self.said(facts))
+    }
+
+    fn destroy_key(
+        &self,
+        ctx: &Context<'_>,
+        _id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Destroyed, BackendError> {
+        let key = Reference::read(key)?;
+        self.talk(ctx)?.destroy(&key)?;
+        Ok(Destroyed::Now)
+    }
+
+    fn create_key(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        if req.spec.class != KeyClass::Symmetric {
+            return Err(unsupported("the bridge creates symmetric keys, and pairs"));
+        }
+        let mut made = attributes(&req.id, req.extractable, req.usage);
+        made.push(algorithm(&req.spec)?);
+        made.push(Attribute::CryptographicLength(keys::length(&req.spec)?));
+        let asked = Asked {
+            spec: &req.spec,
+            extractable: req.extractable,
+        };
+        self.create(ctx, &req.id, &asked, |talk| {
+            let create = talk.client.create(ObjectType::SymmetricKey);
+            let mut request = create.into_request();
+            request.attributes = made;
+            let uid = talk.change(&request)?.unique_identifier;
+            Ok(Reference::of(uid.to_string()))
+        })
+    }
+
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        if req.spec.class != KeyClass::Private {
+            return Err(bad("the request of a pair is of its private key"));
+        }
+        let mut common = vec![
+            algorithm(&req.spec)?,
+            Attribute::CryptographicLength(keys::length(&req.spec)?),
+        ];
+        // The curve is always said: a length alone has two at least.
+        common.extend(req.spec.curve.map(|curve| {
+            Attribute::CryptographicDomainParameters(CryptographicDomainParameters::curve(curve))
+        }));
+        let private = attributes(&req.id, req.extractable, req.usage);
+        let public = Attribute::CryptographicUsageMask(counterpart(req.usage));
+        let asked = Asked {
+            spec: &req.spec,
+            extractable: req.extractable,
+        };
+        self.create(ctx, &req.id, &asked, |talk| {
+            let made = talk.change(
+                &kmipkit_plugin::kmipkit::protocol::operations::CreateKeyPairRequest {
+                    common_attributes: Some(common),
+                    private_key_attributes: Some(private),
+                    public_key_attributes: Some(vec![public]),
+                    ..Default::default()
+                },
+            )?;
+            Ok(Reference {
+                public_uid: Some(made.public_key_unique_identifier.to_string()),
+                ..Reference::of(made.private_key_unique_identifier.to_string())
+            })
+        })
+    }
+
+    fn import_key(&self, ctx: &Context<'_>, req: &ImportKey) -> Result<Created, BackendError> {
+        if !matches!(req.material.form, MaterialForm::Clear) {
+            return Err(unsupported("the bridge takes material in the clear"));
+        }
+        if req.material.class != req.spec.class {
+            return Err(bad("the material is not what the request says"));
+        }
+        let (object, public_key) = keys::object(req)?;
+        let mut given = attributes(&req.id, req.extractable, req.usage);
+        // INTEROP 2026-12-25, Cosmian KMS 5.30.0.
+        // Change:   a symmetric key that is registered says its algorithm and
+        //           its length in the attributes, besides the Key Block.
+        // Reason:   it does not read those of the Key Block, and keeps an HMAC
+        //           or a 3DES key as one of AES.
+        // Standard: KMIP 2.1, section 6.1.43: they "MAY be omitted only if this
+        //           information is encapsulated in the Key Block".
+        if req.spec.class == KeyClass::Symmetric {
+            given.push(algorithm(&req.spec)?);
+            given.push(Attribute::CryptographicLength(keys::length(&req.spec)?));
+        }
+        let asked = Asked {
+            spec: &req.spec,
+            extractable: req.extractable,
+        };
+        self.create(ctx, &req.id, &asked, |talk| {
+            let mut request = talk.client.register(object).into_request();
+            request.attributes = given;
+            let uid = talk.change(&request)?.unique_identifier;
+            Ok(Reference {
+                public_key,
+                ..Reference::of(uid.to_string())
+            })
+        })
+    }
+
+    fn export_key(
+        &self,
+        ctx: &Context<'_>,
+        _id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Material, BackendError> {
+        let key = Reference::read(key)?;
+        let mut talk = self.talk(ctx)?;
+        // Of any other class it is the server that has one format.
+        let format = key
+            .public_key
+            .is_some()
+            .then(|| KeyFormatType::Pkcs8.into());
+        let mut request = talk.client.get(key.uid.as_str()).into_request();
+        request.key_format_type = format;
+        match talk.ask(&request) {
+            Ok(got) => keys::material(&got.object),
+            // INTEROP 2026-12-24, Cosmian KMS 5.30.0.
+            // Change:   with its profile, a Get that is denied is asked for
+            //           again as an Export.
+            // Reason:   it denies the Get of a key that is Deactivated or
+            //           Compromised, and its documentation says to use
+            //           Export (D17 of the report of KMIPKit on it).
+            // Standard: KMIP 2.1, section 6.1.21: Get has no such rule, and
+            //           this server applies its own before it asks.
+            Err(denied) if self.is_cosmian && denied.kind == ErrorKind::Denied => {
+                let mut request = talk.client.export(key.uid.as_str()).into_request();
+                request.key_format_type = format;
+                keys::material(&talk.ask(&request)?.object)
+            }
+            Err(failed) => Err(failed),
+        }
+    }
+
+    fn set_state(
+        &self,
+        ctx: &Context<'_>,
+        _id: &ObjectId,
+        key: &KeyRef,
+        change: &StateChange,
+    ) -> Result<(), BackendError> {
+        let key = Reference::read(key)?;
+        let mut talk = self.talk(ctx)?;
+        match change {
+            StateChange::Activate => {
+                let request = talk.client.activate(key.uid.as_str()).into_request();
+                talk.change(&request).map(drop)
+            }
+            // KMIP 2.0 and 2.1 have no operation to deactivate: a Revoke
+            // whose reason is not a compromise does it (2.1, section
+            // 6.1.49).
+            StateChange::Deactivate => {
+                let reason = RevocationReason::new(RevocationReasonCode::Unspecified);
+                talk.revoke(&key.uid, reason, None)
+            }
+            StateChange::Revoke {
+                reason,
+                compromised_at,
+                message,
+            } => {
+                let mut revocation = RevocationReason::new(*reason);
+                revocation.message.clone_from(message);
+                talk.revoke(&key.uid, revocation, *compromised_at)
+            }
+            _ => Err(error(
+                ErrorKind::NotSupported,
+                "the bridge does not know this change of state",
+            )),
+        }
+    }
+
+    fn crypt(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Crypt<'_>,
+    ) -> Result<Crypted, BackendError> {
+        let key = Reference::read(key)?;
+        uses::crypt(&mut self.talk(ctx)?, &self.streams, (id, &key), req)
+    }
+
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        let key = Reference::read(key)?;
+        uses::sign(|| self.talk(ctx), &self.streams, (id, &key), req)
+    }
+
+    /// Done here: it takes no secret.
+    fn verify(&self, _ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        signature::verify(&self.streams, req)
+    }
+
+    fn mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Mac<'_>,
+    ) -> Result<Maced, BackendError> {
+        let key = Reference::read(key)?;
+        uses::mac(&mut self.talk(ctx)?, &self.streams, (id, &key), req)
+    }
+
+    fn verify_mac(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        let key = Reference::read(key)?;
+        uses::verify_mac(&mut self.talk(ctx)?, &self.streams, (id, &key), req)
+    }
+
+    /// A server may give fewer bytes than it is asked for (KMIP 2.1, section
+    /// 6.1.51): it is asked again for the rest.
+    fn random(&self, ctx: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
+        let bytes = bytes as usize;
+        let mut talk = self.talk(ctx)?;
+        let (mut parts, mut got) = (Vec::new(), 0);
+        while got < bytes {
+            let data_length =
+                i32::try_from(bytes - got).map_err(|_| unsupported("too many random bytes"))?;
+            let part = talk.ask(&RngRetrieveRequest { data_length })?.data;
+            if part.is_empty() || part.len() > bytes - got {
+                return Err(error(
+                    ErrorKind::Internal,
+                    "the other server gave no random bytes, or more than it was asked for",
+                ));
+            }
+            got += part.len();
+            parts.push(part);
+        }
+        // Whole from the start: one that grows leaves copies behind.
+        let mut random = Vec::with_capacity(bytes);
+        parts.iter().for_each(|part| random.extend_from_slice(part));
+        Ok(random.into())
+    }
+
+    /// The keys are shown in the order of their identifiers, and the cursor
+    /// is the last one that was looked at: a key that is made or destroyed
+    /// between two pages does not move the others.
+    ///
+    /// shortcut: each page asks for every identifier, because KMIP has no
+    /// order to ask for and no cursor. It is enough for some thousands of
+    /// keys; for more, keep the list between pages.
+    fn list_keys(
+        &self,
+        ctx: &Context<'_>,
+        after: Option<&Cursor>,
+        limit: u32,
+    ) -> Result<KeyPage, BackendError> {
+        let after = match after {
+            None => "",
+            Some(cursor) => std::str::from_utf8(&cursor.0)
+                .map_err(|_| bad("not a cursor of the KMIP bridge"))?,
+        };
+        let mut talk = self.talk(ctx)?;
+        let mut uids = Vec::new();
+        for of in &self.types {
+            uids.extend(talk.located(&Attribute::ObjectType((*of).into()))?);
+        }
+        uids.retain(|uid| uid.as_str() > after);
+        uids.sort_unstable();
+        uids.dedup();
+        let mut keys = Vec::new();
+        let mut uids = uids.into_iter().peekable();
+        while let Some(uid) = uids.next() {
+            match talk.whole(&uid) {
+                Ok(Some(seen)) => keys.push(self.as_found(seen)?),
+                Ok(None) => {}
+                // Destroyed, or gone since the Locate.
+                Err(gone) if gone.kind == ErrorKind::KeyNotFound => {}
+                Err(failed) => return Err(failed),
+            }
+            if keys.len() >= limit as usize && uids.peek().is_some() {
+                return Ok(KeyPage::new(keys, Some(Cursor(uid.into_bytes()))));
+            }
+        }
+        Ok(KeyPage::new(keys, None))
+    }
+
+    fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
+        let named = self.talk(ctx)?.named(id)?;
+        named.into_iter().map(|seen| self.as_found(seen)).collect()
+    }
+}
