@@ -564,8 +564,12 @@ fn a_use_has_its_line_and_no_line_says_what_was_signed() {
     assert_eq!(lines, expected);
 
     // And what cannot be written is not answered.
-    lab.store.fail_at(1);
-    assert!(lab.sign(&sign(&pair.private, DATA)).is_err());
+    // The first write is the look at the key; these are its two lines.
+    for at in [2, 3] {
+        lab.store.fail_at(at);
+        let refused = lab.sign(&sign(&pair.private, DATA)).unwrap_err();
+        assert_eq!(refused, ResultReason::GeneralFailure, "{at}");
+    }
     lab.settled();
 }
 

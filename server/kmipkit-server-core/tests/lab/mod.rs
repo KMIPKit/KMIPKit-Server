@@ -41,7 +41,7 @@ pub mod other;
 pub use keeper::{Descriptions, Keeper};
 pub use kmipkit_server_core::core::{Core, Settings};
 pub use kmipkit_server_core::door::testing::Desk;
-pub use kmipkit_server_core::door::{Operations, WrittenPermissions};
+pub use kmipkit_server_core::door::{Operations, Permissions, WrittenPermissions};
 pub use kmipkit_server_core::gate::{Cut, Cuts, FailingBackend, Gate, Stop};
 pub use kmipkit_server_core::store::{
     FailingStore, JournalEnd, JournalKind, Object, Store, Transaction,
