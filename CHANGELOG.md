@@ -555,3 +555,6 @@ released yet.
     each folder of its path must be of root or of the user the plugin runs as,
     and closed to writing by their group and by others. **A plugin whose library
     is in such a folder does not open now**, and says which one it is.
+  - Every *Get* looks at the object again before it gives the key. Only the
+    first one of each object did: a later one gave a key that was destroyed,
+    obliterated or made sensitive while the backend answered.
