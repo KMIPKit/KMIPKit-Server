@@ -13,7 +13,7 @@ an HSM, and it claims none.
 | | Tried with SoftHSM 2.6.1, in the continuous integration | Not tried |
 |---|---|---|
 | Tokens | SoftHSM | **Any HSM**, a smart card, a token in the network |
-| Contract | The fourteen checks, in the process and through it. One is skipped: the plugin keeps no states | |
+| Contract | The first fourteen checks, in the process and through it. One is not declared: the plugin keeps no states | |
 | Ciphers | AES and 3DES, each mode of the table below, against OpenSSL, whole and in pieces | |
 | Signatures | RSA of 2048 and 3072 bits, and the three curves, verified by OpenSSL | RSA of 4096 bits and more. PSS with a mask of another hash: SoftHSM refuses it |
 | MACs | The four HMAC, against OpenSSL | |

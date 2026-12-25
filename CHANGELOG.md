@@ -421,6 +421,36 @@ released yet.
   and does not encrypt.
 - A response that had a key or the data of a client left copies in memory that
   were not erased.
+- **The report of the checker says what it is, and what it is not**
+  (decision 0041, [`docs/plugin-report.md`](docs/plugin-report.md)). Its
+  first line has the checker and its version, the plugin, its version and
+  its author, the contract, the day, each library the plugin said it loaded
+  with its SHA-256, that no KMIP was spoken, and that the core has had no
+  external audit. A check ends in one of four ways: `Outcome::Skipped` is
+  "not declared", and the new `Outcome::NotTried` is what the plugin
+  declares and the checker does not know how to try. `Report::to_json`
+  writes it for a machine, and `kmipkit-server check-plugin <file> --json
+  <file>` to a file. What a backend must not show, and shows in an error, is
+  `<hidden>` in the report. **The last line changed**: `9 passed, 0 failed,
+  5 not declared, 5 not tried`.
+- **The endurance part of the checker: checks 15 to 19** (decision 0042,
+  [`docs/plugin-report.md`](docs/plugin-report.md#the-endurance-part)). Many
+  uses of one key at the same time, up to `max_concurrent` and over it; short
+  deadlines; long data that are crossed and left half way; a backend that
+  goes away and comes back; and memory, files and threads that grow. They are
+  tried when the author gives them a time, `Options::endurance` or
+  `check-plugin --endurance <seconds>`, and are "not tried" without it. The
+  fake backend goes away with `FakePlugin::set_away`, and has 17 faults more,
+  in `Fault::ENDURANCE`.
+- **A call about another key no longer ends long data**, in the software
+  plugin, the PKCS#11 one and the KMIP bridge. It was refused, and the long
+  data was lost with it.
+- **The KMIP bridge says `KeyNotFound` of a key that is gone, whatever the
+  other server said first.** A server may say of a destroyed key that it
+  does not leave, or that it is not in the state for it. After such a
+  refusal the bridge looks at the key. A client that encrypts with a key
+  the other server destroyed is answered *Key Value Not Present*, and no
+  longer *Wrong Key Lifecycle State*. The new check 5 found it.
 - With two servers on one catalogue, a *Destroy* the backend refused to one of
   them, while the task of the other destroyed the key, left an object with no
   key that no operation could use or destroy.
@@ -435,6 +465,6 @@ released yet.
 - What a backend says of a failure is no longer in the audit trail. It is in the
   row of the journal.
 - A key that was given no *Cryptographic Usage Mask* no longer gets one of no
-  bits from a backend that keeps masks, and *Locate* no longer finds it by a mask of
-  no bits.
+  bits from a backend that keeps masks, and *Locate* no longer finds it by a
+  mask of no bits.
 - An identifier with a zero byte is *Object Not Found*, not *General Failure*.

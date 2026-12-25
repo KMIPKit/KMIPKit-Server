@@ -51,7 +51,9 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -208,11 +210,50 @@ pub enum Fault {
     /// A creation that arrives after its deadline is refused, two seconds
     /// later (8).
     SlowWhenLate,
+    /// Uses of a key that come together get the data of one another (15).
+    MixesCalls,
+    /// After more calls at the same time than it declares, the backend
+    /// takes no more (15).
+    StaysFull,
+    /// A creation with a short deadline answers long after it (16).
+    SlowWhenShort,
+    /// A creation with a short deadline is refused, and the key is made all
+    /// the same (16).
+    CreatesWhenShort,
+    /// A deadline that is far is taken for one that has passed (16).
+    FarIsPast,
+    /// The long data of a key goes on with another (17).
+    CrossesStreams,
+    /// A call about another key that uses its reference ends long data (17).
+    LosesCrossedStream,
+    /// Long data that begins ends the one there was (17).
+    OneStream,
+    /// Long data half way take the place of other calls (17).
+    StreamsTakePlaces,
+    /// While the backend is away, no key is found (18).
+    NotFoundWhenAway,
+    /// A creation while the backend is away is refused, and the key is made
+    /// all the same (18).
+    CreatesWhenAway,
+    /// While the backend is away, a call answers long after its deadline
+    /// (18).
+    SlowWhenAway,
+    /// While the backend is away, `health` says that all is well (18).
+    WellWhenAway,
+    /// A backend that comes back is not seen until it is opened again (18).
+    StaysAway,
+    /// A backend that went away comes back without its keys (18).
+    ForgetsWhenAway,
+    /// Each key that is made takes memory for good (19).
+    LeaksMemory,
+    /// Each opening takes a file for good (19).
+    LeaksFiles,
 }
 
 impl Fault {
-    /// Every fault there is: a test of the checker goes through them, so
-    /// that none is left without a check that notices it.
+    /// Every fault the first fourteen checks see: a test of the checker goes
+    /// through them, so that none is left without a check that notices it.
+    /// The others are in [`Fault::ENDURANCE`].
     pub const ALL: [Fault; 51] = [
         Fault::ShortRandom,
         Fault::SettingsAsInternal,
@@ -268,7 +309,38 @@ impl Fault {
     ];
 }
 
-/// The fake plugin. It holds the keys; the backends it opens share them.
+impl Fault {
+    /// The ways of being wrong that show only in the endurance part of the
+    /// checker, and are not in [`Fault::ALL`].
+    pub const ENDURANCE: [Fault; 17] = [
+        Fault::MixesCalls,
+        Fault::StaysFull,
+        Fault::SlowWhenShort,
+        Fault::CreatesWhenShort,
+        Fault::FarIsPast,
+        Fault::CrossesStreams,
+        Fault::LosesCrossedStream,
+        Fault::OneStream,
+        Fault::StreamsTakePlaces,
+        Fault::NotFoundWhenAway,
+        Fault::CreatesWhenAway,
+        Fault::SlowWhenAway,
+        Fault::WellWhenAway,
+        Fault::StaysAway,
+        Fault::ForgetsWhenAway,
+        Fault::LeaksMemory,
+        Fault::LeaksFiles,
+    ];
+}
+
+/// Less than this is a short deadline, for a fault.
+const SHORT: Duration = Duration::from_millis(300);
+/// The long data half way that take every place, with a fault.
+const PLACES: usize = 20;
+
+/// The fake plugin. It holds the keys; the backends it opens share them,
+/// and so does a clone of it.
+#[derive(Clone)]
 pub struct FakePlugin {
     store: Arc<Mutex<Store>>,
     capabilities: Capabilities,
@@ -300,6 +372,19 @@ impl FakePlugin {
     pub fn with_capabilities(mut self, capabilities: Capabilities) -> FakePlugin {
         self.capabilities = capabilities;
         self
+    }
+
+    /// Takes the backend away, as a device that is turned off, or brings it
+    /// back. The keys stay, and the long data half way are lost.
+    pub fn set_away(&self, away: bool) {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store.streams.clear();
+        store.held.clear();
+        if self.fault == Some(Fault::ForgetsWhenAway) {
+            store.keys.clear();
+        }
+        // With this fault it is seen again when it is opened again.
+        store.away = away || self.fault == Some(Fault::StaysAway);
     }
 
     /// What the fake declares unless told otherwise: every optional call,
@@ -395,11 +480,21 @@ impl Plugin for FakePlugin {
             store.opened += 1;
             capabilities.max_message_bytes += store.opened;
         }
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store.away &= self.fault != Some(Fault::StaysAway);
+            if self.fault == Some(Fault::LeaksFiles) {
+                let file = std::env::current_exe().and_then(File::open);
+                store.files.extend(file.ok());
+            }
+        }
         let backend = Box::new(FakeBackend {
             store: Arc::clone(&self.store),
             capabilities,
             fault: self.fault,
             busy: Mutex::new(()),
+            inside: AtomicU32::new(0),
+            full: AtomicBool::new(false),
         });
         Ok(match self.fault {
             Some(Fault::Unwrapped) => backend,
@@ -438,6 +533,11 @@ struct Store {
     opened: u32,
     /// The keys whose first reference a fault made stale.
     stale: Vec<u64>,
+    /// Whether the backend is away ([`FakePlugin::set_away`]).
+    away: bool,
+    /// What a fault never gives back.
+    memory: Vec<Vec<u8>>,
+    files: Vec<File>,
 }
 
 struct Key {
@@ -758,6 +858,10 @@ struct FakeBackend {
     fault: Option<Fault>,
     /// Held by the one caller `Fault::OneCallAtATime` lets in.
     busy: Mutex<()>,
+    /// The calls of `crypt` there are now, for the faults that count them.
+    inside: AtomicU32,
+    /// Set for good by `Fault::StaysFull`.
+    full: AtomicBool,
 }
 
 impl FakeBackend {
@@ -775,7 +879,46 @@ impl FakeBackend {
         if ctx.remaining().is_zero() && !self.has(Fault::IgnoresDeadline) {
             return Err(error(ErrorKind::Unavailable, "the deadline had passed"));
         }
-        Ok(())
+        if self.has(Fault::FarIsPast) && ctx.remaining() > Duration::from_secs(24 * 60 * 60) {
+            return Err(error(ErrorKind::Unavailable, "the deadline had passed"));
+        }
+        if !self.store().away {
+            return Ok(());
+        }
+        if self.has(Fault::SlowWhenAway) {
+            thread::sleep(Duration::from_secs(8));
+        }
+        Err(match self.has(Fault::NotFoundWhenAway) {
+            true => not_found(),
+            false => error(ErrorKind::Unavailable, "the fake is away"),
+        })
+    }
+
+    /// Whether a fault makes the key of a creation that will be refused.
+    fn refuses_and_creates(&self, ctx: &Context<'_>) -> bool {
+        let left = ctx.remaining();
+        match self.fault {
+            Some(Fault::RefusesAndCreates) => left.is_zero(),
+            Some(Fault::CreatesWhenShort) => !left.is_zero() && left < SHORT,
+            Some(Fault::CreatesWhenAway) => self.store().away,
+            _ => false,
+        }
+    }
+
+    /// What goes wrong when the calls of `crypt` come together; and whether
+    /// this one gets the data of another.
+    fn crowded(&self, inside: u32) -> Result<bool, BackendError> {
+        if self.has(Fault::MixesCalls) || self.has(Fault::StaysFull) {
+            // Long enough for the callers to collide.
+            thread::sleep(Duration::from_millis(5));
+        }
+        if self.has(Fault::StaysFull) && inside >= self.capabilities.max_concurrent {
+            self.full.store(true, Ordering::Relaxed);
+        }
+        match self.full.load(Ordering::Relaxed) {
+            true => Err(error(ErrorKind::Unavailable, "the fake has no place left")),
+            false => Ok(self.has(Fault::MixesCalls) && inside > 0),
+        }
     }
 
     fn facts(&self, number: u64, key: &Key) -> KeyFacts {
@@ -951,7 +1094,10 @@ impl Backend for FakeBackend {
     }
 
     fn health(&self, _deadline: Instant) -> Health {
-        Health::Ok
+        match self.store().away && !self.has(Fault::WellWhenAway) {
+            true => Health::Down("the fake is away".to_owned()),
+            false => Health::Ok,
+        }
     }
 
     fn describe_key(
@@ -1021,9 +1167,19 @@ impl Backend for FakeBackend {
     }
 
     fn create_key(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
-        if self.has(Fault::RefusesAndCreates) && ctx.remaining().is_zero() {
+        if self.refuses_and_creates(ctx) {
             let material = random_bytes(req.spec.length_bits as usize / 8);
             self.keep(&req.id, &req.spec, req.usage, false, material, None)?;
+            return Err(error(
+                ErrorKind::Unavailable,
+                "the fake did it all the same",
+            ));
+        }
+        if self.has(Fault::SlowWhenShort) && !ctx.remaining().is_zero() && ctx.remaining() < SHORT {
+            thread::sleep(Duration::from_secs(6));
+        }
+        if self.has(Fault::LeaksMemory) {
+            self.store().memory.push(vec![1; 64 * 1024]);
         }
         if self.has(Fault::SlowWhenLate) && ctx.remaining().is_zero() {
             thread::sleep(Duration::from_secs(2));
@@ -1234,7 +1390,16 @@ impl Backend for FakeBackend {
         req: &Crypt<'_>,
     ) -> Result<Crypted, BackendError> {
         self.enter(ctx)?;
+        let mixed = self.crowded(self.inside.fetch_add(1, Ordering::Relaxed));
+        self.inside.fetch_sub(1, Ordering::Relaxed);
+        let mixed = mixed?;
         let mut store = self.store();
+        if self.has(Fault::StreamsTakePlaces)
+            && req.step == Step::Whole
+            && store.streams.len() >= PLACES
+        {
+            return Err(error(ErrorKind::Unavailable, "the fake has no place left"));
+        }
         let needed = match req.direction {
             Direction::Encrypt => CryptographicUsageMask::ENCRYPT,
             Direction::Decrypt => CryptographicUsageMask::DECRYPT,
@@ -1277,11 +1442,19 @@ impl Backend for FakeBackend {
             }
             Step::Continue(stream) | Step::Finish(stream) => {
                 // Looked at before it is taken: the long data of another key stay.
-                let own =
-                    |stream: &Stream| stream.key == number && stream.direction == req.direction;
-                let stream = <[u8; 8]>::try_from(stream.0.as_slice())
+                let any_key = self.has(Fault::CrossesStreams);
+                let own = |stream: &Stream| {
+                    (stream.key == number || any_key) && stream.direction == req.direction
+                };
+                let name = <[u8; 8]>::try_from(stream.0.as_slice())
                     .ok()
-                    .map(u64::from_be_bytes)
+                    .map(u64::from_be_bytes);
+                if self.has(Fault::LosesCrossedStream) {
+                    store
+                        .streams
+                        .retain(|stream, of| Some(*stream) != name || of.key == number);
+                }
+                let stream = name
                     .filter(|stream| store.streams.get(stream).is_some_and(own))
                     .and_then(|stream| store.streams.remove(&stream))
                     .filter(|stream| stream.started.elapsed() < STREAM_LIFE);
@@ -1304,6 +1477,9 @@ impl Backend for FakeBackend {
         if self.has(Fault::DecryptsWrong) && req.direction == Direction::Decrypt {
             data.iter_mut().for_each(|byte| *byte = !*byte);
         }
+        if mixed {
+            data.iter_mut().for_each(|byte| *byte = 0x5A);
+        }
         if self.has(Fault::BreaksPieces) && matches!(req.step, Step::Continue(_)) {
             data.iter_mut().for_each(|byte| *byte = 0);
         }
@@ -1316,6 +1492,9 @@ impl Backend for FakeBackend {
                 store
                     .streams
                     .retain(|_, stream| stream.started.elapsed() < STREAM_LIFE);
+                if self.has(Fault::OneStream) {
+                    store.streams.clear();
+                }
                 store.last_stream += 1;
                 let stream = store.last_stream;
                 store.streams.insert(
