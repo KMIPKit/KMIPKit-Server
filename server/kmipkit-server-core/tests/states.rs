@@ -8,6 +8,7 @@
 mod lab;
 
 use lab::RevocationReasonCode as Code;
+use lab::makings::{self, COME, pair_with};
 use lab::*;
 
 use ResultReason::{ObjectDestroyed, WrongKeyLifecycleState as Wrong};
@@ -233,6 +234,29 @@ fn revoke_in_3_0_compromises_whatever_the_reason_and_without_one() {
     lab.revoke(Version::V2_0, &id, Some(Code::Superseded), None)
         .unwrap();
     assert_eq!(lab.state(&id), State::Deactivated);
+    lab.settled();
+}
+
+#[test]
+fn a_reason_the_server_does_not_know_revokes_nothing() {
+    let lab = lab();
+    // It may be a compromise: in KMIP 2.x it would have deactivated.
+    for version in [V21, Version::V3_0] {
+        let id = lab.create().unwrap();
+        lab.activate(&id).unwrap();
+        let request = RevokeRequest {
+            unique_identifier: Some(Identifier::Id(id.clone())),
+            revocation_reason: Some(RevocationReason {
+                code: kmipkit::protocol::Enumerated::Unknown(0x8000_0001),
+                message: None,
+            }),
+            compromise_occurrence_date: None,
+        };
+        let item = RequestBatchItem::new(Operation::Revoke, request.encode(version).unwrap());
+        let refused = lab.one("lab", version, item).unwrap_err();
+        assert_eq!(refused, ResultReason::InvalidField);
+        assert_eq!(lab.state(&id), State::Active);
+    }
     lab.settled();
 }
 
@@ -720,5 +744,52 @@ fn while_a_compromise_is_being_told_the_object_is_not_destroyed() {
     lab.pass();
     lab.destroy(&id).unwrap();
     assert_eq!(lab.state(&id), State::DestroyedCompromised);
+    lab.settled();
+}
+
+// --- A key that is born Active (decision 0037) -----------------------------------
+
+#[test]
+fn a_key_is_born_active_in_the_backend_too_or_is_not_left() {
+    makings::a_key_is_born_active_or_is_not_left(&Lab::new());
+}
+
+/// The backend has the private key alone: the dates of the public one are of
+/// the catalogue, whatever they are.
+#[test]
+fn the_two_keys_of_a_pair_have_a_date_each() {
+    let lab = Lab::new();
+    let (come, later) = (
+        || vec![Attribute::ActivationDate(COME)],
+        || vec![Attribute::ActivationDate(now() + 3600)],
+    );
+    let (private, public) = pair_with(&lab, come(), later()).unwrap();
+    assert_eq!(lab.state(&private), State::Active);
+    assert_eq!(lab.backend_state(&private), State::Active);
+    assert_eq!(lab.state(&public), State::PreActive);
+
+    let (private, public) = pair_with(&lab, vec![], come()).unwrap();
+    assert_eq!(lab.state(&private), State::PreActive);
+    assert_eq!(lab.backend_state(&private), State::PreActive);
+    assert_eq!(lab.state(&public), State::Active);
+
+    let refused = pair_with(&lab, later(), come());
+    assert_eq!(refused, Err(ResultReason::FeatureNotSupported));
+    lab.settled();
+}
+
+/// A server that fell between the two calls: the one that starts finds the
+/// key, and it is Active.
+#[test]
+fn a_server_that_starts_undoes_a_key_that_was_born_active() {
+    let mut lab = Lab::new();
+    let come = vec![Attribute::ActivationDate(COME)];
+    lab.cuts.next("set_state", Cut::AnswerLost);
+    lab.create_with(V21, come).unwrap_err();
+    assert!(lab.rows()[0].2.contains("cut on purpose"));
+    lab.restart();
+    lab.pass();
+    assert!(lab.keys().is_empty());
+    assert_eq!(lab.phases(), ["undone"]);
     lab.settled();
 }

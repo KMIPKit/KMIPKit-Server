@@ -184,6 +184,10 @@ pub trait Transaction {
     /// The row stays open and is due again after `again`. The errors of
     /// [`journal_close`](Transaction::journal_close).
     ///
+    /// It always adds one to [`attempts`](JournalEntry::attempts), and
+    /// nothing takes from it: that is how whoever has a row finds out that
+    /// someone else wrote it.
+    ///
     /// This is how the server keeps looking for some time: a backend that
     /// says "no such key" right after a call whose outcome nobody knows
     /// may still create it.

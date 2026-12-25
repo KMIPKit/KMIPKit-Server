@@ -461,3 +461,62 @@ fn an_obliterate_that_is_cut_leaves_the_object_destroyed_and_is_asked_again() {
         lab.settled();
     }
 }
+
+#[test]
+fn an_obliterate_whose_answer_would_not_fit_removes_nothing() {
+    let lab = Lab::new();
+    let id = lab.register(V30, &key(), vec![usage()]).unwrap();
+    let mut request = RequestMessage::new(V30, vec![obliterate_item(V30, &id)]);
+    request.header.maximum_response_size = Some(100);
+    let response = lab.ask_as("lab", &request);
+    assert_eq!(
+        answer_of(&response, 0).unwrap_err(),
+        ResultReason::ResponseTooLarge
+    );
+    // What a client is told failed is still there, with its key.
+    assert_eq!(lab.objects(), [(id.clone(), State::PreActive, true)]);
+    assert_eq!(lab.keys().len(), 1);
+    assert_eq!(lab.obliterate("lab", &id), Ok(()));
+    lab.settled();
+}
+
+#[test]
+fn a_backend_that_destroys_later_has_nothing_removed_through_kmip() {
+    let lab = Lab::declaring(|capabilities| {
+        capabilities.destroy = kmipkit_plugin::DestroyKind::Scheduled;
+    });
+    let id = lab.register(V30, &key(), vec![usage()]).unwrap();
+    assert_eq!(
+        lab.obliterate("lab", &id),
+        Err(ResultReason::OperationNotSupported)
+    );
+    assert_eq!(lab.objects(), [(id, State::PreActive, true)]);
+    assert_eq!(lab.keys().len(), 1);
+}
+
+#[test]
+fn a_get_that_waited_for_a_destroy_gives_nothing() {
+    let lab = Lab::new();
+    let id = lab.create().unwrap();
+    // The Get has read the object and has its key from the backend, and
+    // stops there. The Destroy is then done whole.
+    let stop = Stop::default();
+    lab.cuts.next("export_key", Cut::Stopped(stop.clone()));
+    let given = std::thread::scope(|scope| {
+        let get = scope.spawn(|| lab.get(V21, &id, None));
+        stop.wait();
+        lab.destroy(&id).unwrap();
+        stop.go();
+        get.join().unwrap()
+    });
+    assert_eq!(given, Err(ResultReason::ObjectDestroyed));
+    // The line says so, and nothing was written on the destroyed object.
+    let lines = lab.audit();
+    let last = lines.last().unwrap();
+    assert_eq!(
+        (last.1.as_str(), last.3.as_str()),
+        ("Get", "failed: ObjectDestroyed")
+    );
+    assert_eq!(fresh(&lab, &id), Some(true));
+    lab.settled();
+}
