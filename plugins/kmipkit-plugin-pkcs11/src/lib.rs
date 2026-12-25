@@ -38,11 +38,11 @@ use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::kmipkit::protocol::attributes::{Attribute as Kmip, CryptographicParameters};
 use kmipkit_plugin::kmipkit::spec::{CryptographicUsageMask, ProtectionStorageMask, Tag};
 use kmipkit_plugin::{
-    AttributeChange, Backend, BackendError, Capabilities, Config, Context, CreateKey, Created,
-    Crypt, Crypted, Cursor, Destroyed, ErrorKind, Found, Health, ImportKey, KeyClass, KeyFacts,
-    KeyPage, KeyRef, KeySpec, Listing, LoadedLibrary, Mac, Maced, MaterialForm, ObjectId, Plugin,
-    PluginInfo, RequestId, Sign, Signed, Step, Storage, StreamRef, Verified, Verify, VerifyMac,
-    checked,
+    AttributeChange, Backend, BackendError, Call, Capabilities, Config, Context, CreateKey,
+    Created, Crypt, Crypted, Cursor, Destroyed, ErrorKind, Found, Health, ImportKey, KeyClass,
+    KeyFacts, KeyPage, KeyRef, KeySpec, Listing, LoadedLibrary, Mac, Maced, MaterialForm, ObjectId,
+    Plugin, PluginInfo, RequestId, Sign, Signed, Step, Storage, StreamRef, Verified, Verify,
+    VerifyMac, checked,
 };
 use kmipkit_plugin_common::signature::{self as signatures, Hashed, Hashing, Input, Plan};
 use kmipkit_plugin_common::streams::{Streams, other_use};
@@ -85,7 +85,15 @@ impl Plugin for Pkcs11Plugin {
             path: settings.library.display().to_string(),
             sha256: fingerprint(&settings.library)?,
         };
-        let token = Token::open(&settings, Arc::clone(&self.refused))?;
+        let streams = Arc::new(Streams::new(settings.max_streams, settings.stream_idle));
+        // The token does not keep the long data alive: the backend does.
+        let kept = Arc::downgrade(&streams);
+        let lost = move || {
+            if let Some(streams) = kept.upgrade() {
+                streams.clear();
+            }
+        };
+        let token = Token::open(&settings, Arc::clone(&self.refused), Box::new(lost))?;
         let slot = token.slot();
         let about = token.library().get_token_info(slot).map_err(read)?;
         let able = Able::ask(token.library(), slot, about.rng())?;
@@ -110,7 +118,7 @@ impl Plugin for Pkcs11Plugin {
         capabilities.supports = able.supports(settings.import);
         capabilities.loaded = vec![loaded];
         Ok(checked(Box::new(Pkcs11Backend {
-            streams: Streams::new(settings.max_streams, settings.stream_idle),
+            streams,
             token,
             able,
             import: settings.import,
@@ -146,8 +154,9 @@ impl TryFrom<Work> for Hashing {
 }
 
 struct Pkcs11Backend {
-    // Before the token: its sessions are closed first.
-    streams: Streams<Work>,
+    // Before the token: its sessions are closed first. The token forgets
+    // them all when it loses its own.
+    streams: Arc<Streams<Work>>,
     token: Token,
     able: Able,
     import: bool,
@@ -195,67 +204,101 @@ fn handle(
 }
 
 /// The keys a search finds, each as the contract sees it.
+///
+/// One that cannot be read is not left out: it was destroyed since the
+/// search, or the login ended and every key looks so. Who asks again learns
+/// which, and the journal undoes a creation by what it finds here.
 fn seen(session: &Session, template: &[Attribute]) -> Result<Vec<Seen>, BackendError> {
     let mut keys = Vec::new();
     for handle in search(session, template)? {
-        match keys::see(session, handle) {
-            Ok(key) => keys.extend(key),
-            // Destroyed since the search.
-            Err(gone) if gone.kind == ErrorKind::KeyNotFound => {}
-            Err(failed) => return Err(failed),
-        }
+        keys.extend(keys::see(session, handle)?);
     }
     Ok(keys)
 }
 
 /// Every key with this label, of either class.
+///
+/// And what is left of a pair whose private object is gone: its public
+/// object, as the key it was of. A creation or a destruction that was cut
+/// between the two leaves it, and who destroys what is found here, as the
+/// journal does, takes it away (decision 0050).
 fn labelled(session: &Session, id: &ObjectId) -> Result<Vec<Seen>, BackendError> {
-    let mut keys = Vec::new();
-    for class in [ObjectClass::SECRET_KEY, ObjectClass::PRIVATE_KEY] {
-        let search = [
+    let of = |class| {
+        [
             Attribute::Class(class),
             Attribute::Token(true),
             Attribute::Label(id.0.clone().into_bytes()),
-        ];
-        keys.extend(seen(session, &search)?);
+        ]
+    };
+    let mut keys = Vec::new();
+    for class in [ObjectClass::SECRET_KEY, ObjectClass::PRIVATE_KEY] {
+        keys.extend(seen(session, &of(class))?);
+    }
+    for public in search(session, &of(ObjectClass::PUBLIC_KEY))? {
+        let left = keys::left(session, public)?;
+        let whole = |left: &Seen| keys.iter().any(|key| key.reference == left.reference);
+        keys.extend(left.filter(|left| !whole(left)));
     }
     Ok(keys)
 }
 
 /// Undoes what a creation left, after `failed`. If it cannot, nobody knows
-/// what the token has.
+/// what the token has. Each object is tried, the key first, whatever
+/// happened to the one before: the journal finds by its label what stays.
 fn undo(session: &Session, objects: &[ObjectHandle], failed: BackendError) -> BackendError {
-    for object in objects {
-        if let Err(stays) = session.destroy_object(*object) {
+    let destroyed = objects.iter().map(|object| session.destroy_object(*object));
+    match destroyed.filter_map(Result::err).last() {
+        None => failed,
+        Some(stays) => {
             let detail = format!("{}, and it was not undone: {}", failed.detail, read(stays));
-            return error(ErrorKind::OutcomeUnknown, detail);
+            error(ErrorKind::OutcomeUnknown, detail)
         }
     }
-    failed
 }
 
-/// The place of a key in a list: of its class, `CKA_ID` and label, which
-/// together tell two keys apart. It is a hash because a label may be longer
-/// than a cursor. `None`: destroyed since the search.
+/// The place of a key in a list: of its class, its type, its `CKA_ID` and
+/// its label, which are what the plugin looks for a key by. It is a hash
+/// because a label may be longer
+/// than a cursor. `None`: destroyed since the search, which a token with
+/// many keys cannot be asked again for; but not if the login ended, when
+/// every key looks so.
 fn place(
     session: &Session,
     class: usize,
     handle: ObjectHandle,
 ) -> Result<Option<[u8; 32]>, BackendError> {
     use cryptoki::object::AttributeType as T;
-    let said = match session.get_attributes(handle, &[T::Id, T::Label]) {
+    let said = match session.get_attributes(handle, &[T::KeyType, T::Id, T::Label]) {
         Ok(said) => said,
-        Err(Error::Pkcs11(RvError::ObjectHandleInvalid, _)) => return Ok(None),
+        Err(Error::Pkcs11(RvError::ObjectHandleInvalid, _)) => {
+            return logged_in(session).map(|()| None);
+        }
         Err(failed) => return Err(read(failed)),
     };
+    Ok(Some(placed(class, &said)))
+}
+
+/// The hash of what was read of a key for its place. Each part says what it
+/// is: a `CKA_ID` is not read as a label, in a key that has only one.
+///
+/// shortcut: two keys with one class, type, `CKA_ID` and label have one
+/// place, and at the edge of a page the second is not listed. The plugin
+/// uses neither (`handle`); to list both, the cursor needs how many of a
+/// place were given.
+fn placed(class: usize, said: &[Attribute]) -> [u8; 32] {
     let mut bytes = vec![class as u8];
     for attribute in said {
-        if let Attribute::Id(value) | Attribute::Label(value) = attribute {
-            bytes.extend(value.len().to_be_bytes());
-            bytes.extend(value);
-        }
+        let (part, value) = match attribute {
+            Attribute::KeyType(kind) => (1, kind.to_be_bytes().to_vec()),
+            Attribute::Id(value) => (2, value.clone()),
+            Attribute::Label(value) => (3, value.clone()),
+            _ => continue,
+        };
+        bytes.push(part);
+        bytes.extend(value.len().to_be_bytes());
+        bytes.extend(value);
     }
-    Ok(Some(openssl::sha::sha256(&bytes)))
+    openssl::sha::sha256(&bytes)
 }
 
 impl Pkcs11Backend {
@@ -298,11 +341,14 @@ impl Pkcs11Backend {
         id: &ObjectId,
         spec: &KeySpec,
         usage: CryptographicUsageMask,
-        made: bool,
+        call: Call,
         make: impl FnOnce(&Session, Template, Vec<Attribute>) -> Result<Vec<ObjectHandle>, BackendError>,
     ) -> Result<Created, BackendError> {
         let kind = Kind::of(spec)
+            .filter(|_| able::declared(&self.capabilities.supports, call, spec))
             .ok_or_else(|| unsupported(format!("the plugin keeps no key like {spec:?}")))?;
+        // The token made the key: it never was anywhere else.
+        let made = call != Call::ImportKey;
         // Before the token is asked for anything.
         keys::usage_template(kind.class(), usage)?;
         self.token.with(ctx, |session| {
@@ -326,7 +372,10 @@ impl Pkcs11Backend {
                 }
                 keys::see(session, objects[0])?
                     .filter(|key| key.facts.spec == *spec)
-                    .filter(|key| kind != Kind::Ec || key.facts.public_key.is_some())
+                    // Of a pair the contract promises the public key.
+                    .filter(|key| {
+                        kind.class() != ObjectClass::PRIVATE_KEY || key.facts.public_key.is_some()
+                    })
                     .ok_or_else(|| {
                         unsupported("the token does not say of the key it made that it is the one")
                     })
@@ -461,7 +510,9 @@ impl Backend for Pkcs11Backend {
     }
 
     /// The private object goes first: after it the key is gone, whatever
-    /// happens to the public one. A repeat takes away what was left.
+    /// happens to the public one. A repeat takes away what was left, and so
+    /// does one with the reference `find_key` gives for a public object that
+    /// was left alone.
     fn destroy_key(
         &self,
         ctx: &Context<'_>,
@@ -514,7 +565,7 @@ impl Backend for Pkcs11Backend {
             let made = session.generate_key(&mechanism, &template.0);
             Ok(vec![made.map_err(change)?])
         };
-        self.create(ctx, &req.id, &req.spec, req.usage, true, make)
+        self.create(ctx, &req.id, &req.spec, req.usage, Call::CreateKey, make)
     }
 
     fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
@@ -533,7 +584,14 @@ impl Backend for Pkcs11Backend {
             let (public, private) = made.map_err(change)?;
             Ok(vec![private, public])
         };
-        self.create(ctx, &req.id, &req.spec, req.usage, true, make)
+        self.create(
+            ctx,
+            &req.id,
+            &req.spec,
+            req.usage,
+            Call::CreateKeyPair,
+            make,
+        )
     }
 
     /// A key that comes from outside is held as any other from here on, and
@@ -587,7 +645,7 @@ impl Backend for Pkcs11Backend {
                 Err(failed) => Err(undo(session, &[key], change(failed))),
             }
         };
-        self.create(ctx, &req.id, spec, req.usage, false, make)
+        self.create(ctx, &req.id, spec, req.usage, Call::ImportKey, make)
     }
 
     fn set_attributes(
@@ -782,11 +840,8 @@ impl Backend for Pkcs11Backend {
             let mut keys = Vec::new();
             for (_, handle) in places {
                 in_time(ctx)?;
-                match keys::see(session, handle) {
-                    Ok(key) => keys.extend(key.map(|key| self.as_found(key))),
-                    Err(gone) if gone.kind == ErrorKind::KeyNotFound => {}
-                    Err(failed) => return Err(failed),
-                }
+                let key = keys::see(session, handle)?;
+                keys.extend(key.map(|key| self.as_found(key)));
             }
             Ok(KeyPage::new(keys, next))
         })
@@ -798,5 +853,32 @@ impl Backend for Pkcs11Backend {
             let keys = labelled(session, id)?;
             Ok(keys.into_iter().map(|key| self.as_found(key)).collect())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cryptoki::object::KeyType;
+
+    use super::*;
+
+    #[test]
+    fn two_keys_the_plugin_tells_apart_have_two_places_in_a_list() {
+        let same = || b"same".to_vec();
+        let (aes, des3) = (KeyType::AES, KeyType::DES3);
+        let whole = |kind| {
+            [
+                Attribute::KeyType(kind),
+                Attribute::Id(same()),
+                Attribute::Label(same()),
+            ]
+        };
+        assert_eq!(placed(0, &whole(aes)), placed(0, &whole(aes)));
+        assert_ne!(placed(0, &whole(aes)), placed(0, &whole(des3)));
+        assert_ne!(placed(0, &whole(aes)), placed(1, &whole(aes)));
+        // One has only a `CKA_ID`, and the other only a label that is equal.
+        let named = [Attribute::KeyType(aes), Attribute::Id(same())];
+        let labelled = [Attribute::KeyType(aes), Attribute::Label(same())];
+        assert_ne!(placed(0, &named), placed(0, &labelled));
     }
 }
