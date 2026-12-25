@@ -187,11 +187,11 @@ plugin:
 KMIPKit-Server/target/debug/kmipkit-server check-plugin plugin.yaml
 ```
 
-It starts your program where you are, plays the thirteen checks over its
+It starts your program where you are, plays the fourteen checks over its
 socket, stops it and ends with 0 if none failed:
 
 ```
-8 passed, 0 failed, 5 skipped
+9 passed, 0 failed, 5 skipped
 ```
 
 A check is skipped when the backend does not declare what it is about: the
