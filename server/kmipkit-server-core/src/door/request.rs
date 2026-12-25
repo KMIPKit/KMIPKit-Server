@@ -630,6 +630,24 @@ fn unsupported(request: &RequestMessage) -> Option<Refusal> {
             "this server takes no credentials in a request: a client is its certificate",
         ));
     }
+    // A value this server does not know is not taken for another
+    // (decision 0013, point 5: refused, and never ignored).
+    let unknown = |what: &str| {
+        let why = format!("unknown {what}");
+        Some(Refusal::new(ResultReason::InvalidField, why))
+    };
+    if header
+        .batch_error_continuation_option
+        .is_some_and(|option| option.known().is_none())
+    {
+        return unknown("Batch Error Continuation Option");
+    }
+    if header
+        .asynchronous_indicator
+        .is_some_and(|indicator| indicator.known().is_none())
+    {
+        return unknown("Asynchronous Indicator");
+    }
     if header.asynchronous_indicator == Some(AsynchronousIndicator::Mandatory.into()) {
         let why = "this server answers no request asynchronously";
         return Some(Refusal::new(ResultReason::FeatureNotSupported, why));

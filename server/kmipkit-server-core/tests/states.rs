@@ -237,6 +237,29 @@ fn revoke_in_3_0_compromises_whatever_the_reason_and_without_one() {
 }
 
 #[test]
+fn a_reason_the_server_does_not_know_revokes_nothing() {
+    let lab = lab();
+    // It may be a compromise: in KMIP 2.x it would have deactivated.
+    for version in [V21, Version::V3_0] {
+        let id = lab.create().unwrap();
+        lab.activate(&id).unwrap();
+        let request = RevokeRequest {
+            unique_identifier: Some(Identifier::Id(id.clone())),
+            revocation_reason: Some(RevocationReason {
+                code: kmipkit::protocol::Enumerated::Unknown(0x8000_0001),
+                message: None,
+            }),
+            compromise_occurrence_date: None,
+        };
+        let item = RequestBatchItem::new(Operation::Revoke, request.encode(version).unwrap());
+        let refused = lab.one("lab", version, item).unwrap_err();
+        assert_eq!(refused, ResultReason::InvalidField);
+        assert_eq!(lab.state(&id), State::Active);
+    }
+    lab.settled();
+}
+
+#[test]
 fn a_change_of_state_has_its_line_and_is_for_an_object_the_client_sees() {
     let lab = lab();
     let id = lab.create().unwrap();
