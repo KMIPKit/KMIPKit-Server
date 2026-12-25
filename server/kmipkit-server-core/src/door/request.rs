@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kmipkit::Secret;
 use kmipkit::Version;
 use kmipkit::protocol::message::{
     RequestBatchItem, RequestMessage, ResponseBatchItem, ResponseHeader, ResponseMessage,
@@ -20,8 +21,8 @@ use kmipkit::protocol::operations::{
 use kmipkit::protocol::{Enumerated, Error as Unreadable};
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{
-    AsynchronousIndicator, BatchErrorContinuationOption, Enumeration, Operation, QueryFunction,
-    ResultReason, ResultStatus, Tag,
+    AsynchronousIndicator, BatchErrorContinuationOption, Enumeration, ObjectType, Operation,
+    QueryFunction, ResultReason, ResultStatus, Tag,
 };
 use kmipkit::ttlv::{self, DecodeError, DecodeErrorKind, Limits, Ttlv, Value};
 
@@ -44,6 +45,12 @@ pub const OPERATIONS: [Operation; 4] = [
 pub trait Operations: Send + Sync {
     /// The operations [`perform`](Operations::perform) performs.
     fn list(&self) -> &[Operation];
+
+    /// The types of object a client may have here: what *Query Objects*
+    /// answers.
+    fn object_types(&self) -> &[ObjectType] {
+        &[]
+    }
 
     /// Performs one item of a batch, which the client may ask for: the
     /// fields of its response payload, or why not. It writes its own lines
@@ -96,6 +103,10 @@ pub struct Step {
 impl<T: Operations + ?Sized> Operations for std::sync::Arc<T> {
     fn list(&self) -> &[Operation] {
         (**self).list()
+    }
+
+    fn object_types(&self) -> &[ObjectType] {
+        (**self).object_types()
     }
 
     fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
@@ -156,9 +167,10 @@ pub struct Call<'a> {
     /// Where an operation writes what it changed in the catalogue, when
     /// the batch is to be undone if an item fails.
     pub undo: Option<&'a RefCell<Vec<Step>>>,
-    /// The response so far, and the *Maximum Response Size* of the request.
-    so_far: &'a ResponseMessage,
-    most: Option<i32>,
+    /// The header of the response, and the bytes the response may still
+    /// have, the header and this item among them.
+    header: &'a ResponseHeader,
+    left: usize,
 }
 
 impl Call<'_> {
@@ -177,20 +189,18 @@ impl Call<'_> {
     }
 
     /// Whether the response is still within the *Maximum Response Size* of
-    /// the request with `payload` as the answer of this item. An operation
+    /// the request, and within what this server answers at most
+    /// ([`Limits::max_response_bytes`](super::Limits::max_response_bytes)),
+    /// with `payload` as the answer of this item. An operation
     /// that changes something asks **before** it changes it, and refuses
     /// with *Response Too Large* (decision 0013, point 8): afterwards it
     /// would be a change the client is told failed.
     pub fn fits(&self, payload: &[Ttlv]) -> bool {
-        let Some(most) = self.most else {
-            return true;
-        };
-        let mut response = self.so_far.clone();
-        response.batch_items.push(ResponseBatchItem {
+        let item = ResponseBatchItem {
             unique_batch_item_id: self.item.unique_batch_item_id.clone(),
             ..ResponseBatchItem::success(self.item.operation, payload.to_vec())
-        });
-        encode(&response).is_ok_and(|bytes| fits(bytes.len(), most))
+        };
+        length(self.header, item).is_ok_and(|length| length <= self.left)
     }
 }
 
@@ -200,6 +210,8 @@ pub(crate) struct Responder {
     pub limits: Limits,
     /// The most items in a batch.
     pub max_batch_items: usize,
+    /// The largest response, in bytes.
+    pub max_response_bytes: usize,
     pub permissions: Box<dyn Permissions>,
     pub operations: Box<dyn Operations>,
     /// What tells the requests of this run of the server from those of
@@ -212,7 +224,7 @@ pub(crate) struct Responder {
 impl Responder {
     /// The response to `request`, a message in TTLV, from `client`. There
     /// is always one, whatever the bytes are.
-    pub(crate) fn respond(&self, identity: &Client, request: &[u8]) -> Vec<u8> {
+    pub(crate) fn respond(&self, identity: &Client, request: &[u8]) -> Secret<Vec<u8>> {
         let client = identity.name.as_str();
         let (correlation, number) = self.correlation();
         let response = match self.read(request) {
@@ -230,16 +242,16 @@ impl Responder {
             log::error!("request {correlation}: the response cannot be written: {why}");
             let refusal = Refusal::new(ResultReason::GeneralFailure, "the server failed");
             let response = refused(response.header.version, &correlation, refusal);
-            encode(&response).unwrap_or_default()
+            encode(&response).unwrap_or_else(|_| Secret::new(Vec::new()))
         })
     }
 
     /// The response to a message the listener could not read whole: one
     /// that is larger than the limit, or does not start as a message. What
     /// follows it on the connection cannot be read either.
-    pub(crate) fn refuse_unread(&self, error: &DecodeError) -> Vec<u8> {
+    pub(crate) fn refuse_unread(&self, error: &DecodeError) -> Secret<Vec<u8>> {
         let response = refused(OLDEST, &self.correlation().0, unread(error));
-        encode(&response).unwrap_or_default()
+        encode(&response).unwrap_or_else(|_| Secret::new(Vec::new()))
     }
 
     /// The number of a request, in its two writings: the *Server
@@ -316,6 +328,7 @@ impl Responder {
         // The whole request is refused: every item of it fails, with its
         // line of the audit trail, or with why that could not be written.
         let refuse_all = |mut response: ResponseMessage, refusal: Refusal| {
+            let header = response.header.clone();
             for item in &request.batch_items {
                 let call = Call {
                     client,
@@ -327,8 +340,8 @@ impl Responder {
                     item,
                     placeholder: &mut None,
                     undo: None,
-                    so_far: &response,
-                    most: None,
+                    header: &header,
+                    left: usize::MAX,
                 };
                 let audited = self.operations.audit(&call, Some(&refusal));
                 let said = audited.err().unwrap_or_else(|| refusal.clone());
@@ -369,6 +382,15 @@ impl Responder {
         // lets a server choose the order, and this is one (KMIP 2.1,
         // section 9.8); KMIP 3.0 has no other.
         let mut placeholder = None;
+        // *Maximum Response Size* (KMIP 2.1, section 9.12), and what this
+        // server answers at most. A size below zero fits nothing.
+        let most = header
+            .maximum_response_size
+            .map_or(usize::MAX, |most| usize::try_from(most).unwrap_or_default());
+        let most = most.min(self.max_response_bytes);
+        let head = response.header.clone();
+        let alone = length_before(&head).unwrap_or_default();
+        let mut written = 0;
         for item in &request.batch_items {
             let mut call = Call {
                 client,
@@ -380,8 +402,8 @@ impl Responder {
                 item,
                 placeholder: &mut placeholder,
                 undo: undo.then_some(&steps),
-                so_far: &response,
-                most: header.maximum_response_size,
+                header: &head,
+                left: most.saturating_sub(written),
             };
             let mut answered = match self.perform(&mut call) {
                 Ok(payload) => ResponseBatchItem {
@@ -391,28 +413,23 @@ impl Responder {
                 Err(refusal) => failure(item, spoken(version, refusal)),
             };
             response.batch_items.push(answered.clone());
-            // *Maximum Response Size* (KMIP 2.1, section 9.12): the item
-            // that makes the response larger fails with *Response Too
-            // Large*, as the test cases MSGENC expect, and the batch goes
-            // on or stops as for any failure. If not even the failure
-            // fits, it is sent, being the least there is to say, and the
-            // batch ends.
-            // shortcut: writes the response once per item when the client
-            // gives a size; count each item apart if batches grow large.
-            let most = header.maximum_response_size;
-            let too_large = |response: &ResponseMessage| {
-                most.is_some_and(|most| {
-                    encode(response).is_ok_and(|bytes| !fits(bytes.len(), most))
-                })
-            };
+            // The item that makes the response too large fails with
+            // *Response Too Large*, as the test cases MSGENC expect, and
+            // the batch goes on or stops as for any failure. If not even
+            // the failure fits, it is sent, being the least there is to
+            // say, and the batch ends.
+            let size = |item: &ResponseBatchItem| length(&head, item.clone());
+            let mut whole = size(&answered).unwrap_or_default();
             let mut ends = false;
-            if too_large(&response) {
+            if whole > most.saturating_sub(written) {
                 answered = failure(item, too_large_refusal());
                 response.batch_items.pop();
                 response.batch_items.push(answered.clone());
                 // After what a failure undoes: it is a failure too.
-                ends = too_large(&response);
+                whole = size(&answered).unwrap_or_default();
+                ends = whole > most.saturating_sub(written);
             }
+            written += whole.saturating_sub(alone);
             if !answered.is_success() && undo {
                 let undone = self.operations.undo(client, number, &steps.borrow());
                 let earlier = response.batch_items.len() - 1;
@@ -502,8 +519,8 @@ impl Responder {
                     let function = request.interop_function.known().ok_or_else(|| {
                         Refusal::new(ResultReason::InvalidField, "unknown Interop Function")
                     })?;
-                    // The server keeps nothing between requests yet, so
-                    // there is nothing to reset.
+                    // There is nothing to reset: what a test case left in
+                    // the catalogue is its client's.
                     let (name, test) = (function.name(), &request.interop_identifier);
                     log::info!("interop of {:?}: {name} {test:?}", call.client);
                     Ok(InteropResponse::default().encode(version))
@@ -537,6 +554,10 @@ impl Responder {
                         .map(|operation| (*operation).into())
                         .collect();
                 }
+                Some(QueryFunction::QueryObjects) => {
+                    let all = self.operations.object_types().iter();
+                    response.object_types = all.map(|of| (*of).into()).collect();
+                }
                 Some(QueryFunction::QueryServerInformation) => {
                     response.vendor_identification = Some("KMIPKit".to_owned());
                     response.server_information = Some(ServerInformation {
@@ -547,13 +568,22 @@ impl Responder {
                 }
                 Some(QueryFunction::QueryCapabilities) => {
                     response.capability_information = vec![CapabilityInformation {
-                        // *Encrypt* and *Decrypt* take their data in several
-                        // requests. A backend that takes no long data does
-                        // not say so in its capabilities, and refuses the
-                        // first part (`docs/contract-notes.md`).
-                        streaming_capability: Some(
-                            self.operations.list().contains(&Operation::Encrypt),
-                        ),
+                        // What takes its data in several requests. A
+                        // backend that takes no long data does not say so
+                        // in its capabilities, and refuses the first part
+                        // (`docs/contract-notes.md`).
+                        streaming_capability: Some(self.operations.list().iter().any(
+                            |operation| {
+                                matches!(
+                                    operation,
+                                    Operation::Encrypt
+                                        | Operation::Sign
+                                        | Operation::SignatureVerify
+                                        | Operation::Mac
+                                        | Operation::MacVerify
+                                )
+                            },
+                        )),
                         asynchronous_capability: Some(false),
                         attestation_capability: Some(false),
                         // Whether a change can be undone depends on
@@ -566,7 +596,7 @@ impl Responder {
                         ..CapabilityInformation::default()
                     }];
                 }
-                // No object types, namespaces, extensions, attestation,
+                // No namespaces, extensions, attestation,
                 // RNGs, validations, profiles, registration methods,
                 // defaults, storage masks or credentials: the answer to
                 // each is that there is none.
@@ -750,15 +780,38 @@ fn failed(
     }
 }
 
-fn encode(response: &ResponseMessage) -> Result<Vec<u8>, String> {
+/// A response, as its bytes: they may have a key or the data of a client,
+/// so they are erased when they are dropped.
+fn encode(response: &ResponseMessage) -> Result<Secret<Vec<u8>>, String> {
     let tree = response.encode().map_err(|error| error.to_string())?;
-    ttlv::encode(&tree).map_err(|error| error.to_string())
+    let bytes = ttlv::encode(&tree).map_err(|error| error.to_string())?;
+    Ok(Secret::new(bytes))
 }
 
-/// Whether a response of `length` bytes is within a *Maximum Response
-/// Size*. A size below zero fits nothing.
-fn fits(length: usize, most: i32) -> bool {
-    usize::try_from(most).is_ok_and(|most| length <= most)
+/// The bytes a response has with this item alone. Each item is a whole
+/// number of eight bytes, so a response is as long as it is without items
+/// and what each one adds.
+fn length(header: &ResponseHeader, item: ResponseBatchItem) -> Result<usize, String> {
+    let response = ResponseMessage {
+        header: header.clone(),
+        batch_items: vec![item],
+    };
+    encode(&response).map(|bytes| bytes.len())
+}
+
+/// The bytes of a response before its items: the library writes none
+/// without any, so one is taken out.
+fn length_before(header: &ResponseHeader) -> Result<usize, String> {
+    let response = ResponseMessage {
+        header: header.clone(),
+        batch_items: vec![ResponseBatchItem::success(Operation::Query, Vec::new())],
+    };
+    let mut tree = response.encode().map_err(|error| error.to_string())?;
+    if let Value::Structure(fields) = &mut tree.value {
+        fields.pop();
+    }
+    let bytes = ttlv::encode(&tree).map_err(|error| error.to_string())?;
+    Ok(bytes.len())
 }
 
 #[cfg(test)]

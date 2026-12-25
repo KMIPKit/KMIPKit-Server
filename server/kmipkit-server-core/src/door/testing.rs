@@ -88,6 +88,7 @@ impl Desk {
         Desk(super::request::Responder {
             limits: sizes,
             max_batch_items: limits.max_batch_items,
+            max_response_bytes: limits.max_response_bytes,
             permissions,
             operations,
             run: 0x7E57,
@@ -97,6 +98,6 @@ impl Desk {
 
     /// The response to a request of `client`, as its bytes in TTLV.
     pub fn answer(&self, client: &kmipkit_plugin::Client, request: &[u8]) -> Vec<u8> {
-        self.0.respond(client, request)
+        self.0.respond(client, request).to_vec()
     }
 }

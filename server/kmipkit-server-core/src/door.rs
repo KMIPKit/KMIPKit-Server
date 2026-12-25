@@ -55,6 +55,9 @@ pub struct Limits {
     pub max_request_bytes: usize,
     /// The most items in one request. 64.
     pub max_batch_items: usize,
+    /// The largest response, in bytes, for a client that asks for no less.
+    /// 16 MiB. What does not fit is answered *Response Too Large*.
+    pub max_response_bytes: usize,
     /// The deepest nesting of structures in a request. 32.
     pub max_depth: usize,
     /// How long the whole TLS handshake may take. 10 seconds.
@@ -74,6 +77,7 @@ impl Default for Limits {
             max_connections_per_client: 16,
             max_request_bytes: 1024 * 1024,
             max_batch_items: 64,
+            max_response_bytes: 16 * 1024 * 1024,
             max_depth: 32,
             handshake_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
@@ -105,7 +109,7 @@ struct Shared {
 
 impl Door {
     /// Starts listening. `operations` performs what the door does not:
-    /// [`NoOperations`] until the rest of the core exists.
+    /// the [core](crate::core::Core), or [`NoOperations`] in a test.
     pub fn open(
         settings: &Settings,
         clients: Clients,
@@ -134,6 +138,7 @@ impl Door {
         let responder = request::Responder {
             limits: sizes,
             max_batch_items: limits.max_batch_items,
+            max_response_bytes: limits.max_response_bytes,
             permissions,
             operations,
             run: u64::from_be_bytes(run),
@@ -304,7 +309,7 @@ impl Place {
             if shared.stopping.load(Ordering::SeqCst) {
                 break;
             }
-            let response = Secret::new(shared.responder.respond(&identity, &request));
+            let response = shared.responder.respond(&identity, &request);
             if let Err(error) = connection.reply(&response) {
                 break log::debug!("{peer}: {client:?}: {error}");
             }

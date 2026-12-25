@@ -21,7 +21,9 @@ use kmipkit::spec::{Mask, ResultReason, Tag};
 use kmipkit::ttlv::Ttlv;
 
 use super::attributes::{self, Asked, At, Changed};
-use super::operations::{first, identifier, invalid, named, no_dates, refusal, too_large, visible};
+use super::operations::{
+    attribute_bytes, first, identifier, invalid, named, no_dates, refusal, room, too_large, visible,
+};
 use super::{Core, catalogue_refusal, journal};
 use crate::door::Call;
 use crate::store::{Object, Stored};
@@ -122,7 +124,13 @@ impl Core {
             }
             let (kept, now) = (attributes::read_all(&object)?, attributes::now());
             let state = attributes::state_at(object.state.known(), &kept, call.version, now);
+            let had = (object.attributes.len(), attribute_bytes(&object.attributes));
             let left = attributes::apply(&mut object.attributes, &asked, &At { state, now })?;
+            // One that has more, of when the limit was higher, may shrink.
+            let has = (object.attributes.len(), attribute_bytes(&object.attributes));
+            if has.0 > had.0 || has.1 > had.1 {
+                room(&object.attributes, &self.settings)?;
+            }
             Ok((object, left))
         };
         // The backend hears of it first, through the journal, and may

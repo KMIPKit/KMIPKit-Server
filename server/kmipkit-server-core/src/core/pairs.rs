@@ -20,8 +20,8 @@ use kmipkit::ttlv::Ttlv;
 use kmipkit_plugin::{CreateKey, Created, KeyClass, KeySpec, ObjectId};
 
 use super::operations::{
-    Body, Wanted, bits, first, invalid, made_here, made_now, missing, new_id, no_dates, no_masks,
-    refusal, too_large, wanted,
+    Body, Wanted, bits, few, first, invalid, made_here, made_now, missing, new_id, no_dates,
+    no_masks, refusal, too_large, wanted,
 };
 use super::{Core, attributes, catalogue_refusal, journal, material};
 use crate::door::Call;
@@ -172,8 +172,11 @@ impl Core {
             return Err(refusal(ResultReason::FeatureNotSupported, why));
         }
         let common = request.common_attributes.unwrap_or_default();
+        few(common.len(), &self.settings)?;
         let half = |own: Option<Vec<Given>>| {
-            let mut half = wanted(&attributes::merged(&common, &own.unwrap_or_default()))?;
+            let own = own.unwrap_or_default();
+            few(own.len(), &self.settings)?;
+            let mut half = wanted(&attributes::merged(&common, &own), &self.settings)?;
             made_here(&mut half)?;
             if half.dated && self.keeps_state() {
                 return Err(no_dates());

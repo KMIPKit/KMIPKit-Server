@@ -373,8 +373,6 @@ follows the backend.** The tests are in
 
 ## What it does not do yet
 
-- *Create Key Pair*: the journal has its kind, and it arrives with its
-  operation.
 - An attribute the backend keeps that has several values is not changed:
   the contract cannot say which value.
 - Nothing compares the attributes a backend keeps with the catalogue

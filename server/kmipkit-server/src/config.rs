@@ -245,6 +245,11 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
                 u64::from(u32::MAX),
             ),
             ("max_batch_items", &mut all.max_batch_items, most),
+            (
+                "max_response_bytes",
+                &mut all.max_response_bytes,
+                u64::from(u32::MAX),
+            ),
             // No deeper than the library reads, whatever it is told.
             (
                 "max_depth",
@@ -382,6 +387,13 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
     if let Some(mut objects) = file.section("objects")? {
         if let Some(seconds) = objects.number("lease_time_seconds", u32::MAX.into())? {
             core.lease_time = seconds as u32;
+        }
+        if let Some(count) = objects.number("max_attributes", 10_000)? {
+            core.most_attributes = count as usize;
+        }
+        // A length of TTLV has 32 bits.
+        if let Some(bytes) = objects.number("max_attribute_bytes", u32::MAX.into())? {
+            core.most_attribute_bytes = bytes as usize;
         }
         objects.end()?;
     }

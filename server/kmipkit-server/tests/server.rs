@@ -287,6 +287,7 @@ fn what_a_setting_cannot_be_is_an_error_that_names_it() {
         ("max_connections_per_client", None),
         ("max_request_bytes", Some("4294967296")),
         ("max_batch_items", None),
+        ("max_response_bytes", Some("4294967296")),
         ("max_depth", Some("129")),
         ("handshake_timeout_seconds", Some("86401")),
         ("idle_timeout_seconds", None),
@@ -1555,6 +1556,14 @@ fn the_plugin_and_the_journal_are_settings_like_any_other() {
         &leased("4294967296"),
         "objects.lease_time_seconds: must be a whole number",
     );
+    for setting in ["max_attributes", "max_attribute_bytes"] {
+        let with = |value: &str| format!("{valid}objects:\n  {setting}: {value}\n");
+        assert_eq!(folder.validate(&with("7")), None);
+        folder.refused(
+            &with("0"),
+            &format!("objects.{setting}: must be a whole number"),
+        );
+    }
     for (setting, most) in [
         ("max_bytes", "4294967296"),
         ("idle_timeout_seconds", "86401"),

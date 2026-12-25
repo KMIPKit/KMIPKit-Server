@@ -26,7 +26,7 @@ use kmipkit::spec::{
 };
 use kmipkit::ttlv::{Ttlv, Value};
 
-use super::operations::{identifier, invalid, refusal, too_large};
+use super::operations::{few, identifier, invalid, refusal, too_large};
 use super::{Core, TENANT, attributes, catalogue_refusal};
 use crate::door::{Call, Operations};
 use crate::store::{Condition, Match, ObjectId, Search, StateAt};
@@ -104,6 +104,7 @@ impl Core {
             limit,
             ..Search::default()
         };
+        few(request.attributes.len(), &self.settings)?;
         let mut possible = asked(&request.attributes, &mut search, call.version, now)?;
 
         // "If omitted, then only on-line objects SHALL be returned."

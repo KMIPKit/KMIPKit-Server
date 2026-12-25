@@ -79,7 +79,8 @@ named.
 10. **Query tells what the server does today.** The operations are the
     four of the door and what the rest of the core lists, and no operation
     is performed that is not listed. The other functions answer nothing
-    until there is something to say. *Interop* is there because the
+    until there is something to say: *Query Objects* answers the six types
+    of object a client can register. *Interop* is there because the
     server is a laboratory (section 6.1.26: it "SHALL NOT be available in
     a production server"), and it only writes to the log.
 
