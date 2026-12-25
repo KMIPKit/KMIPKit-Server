@@ -2,8 +2,10 @@
 
 mod common;
 
+use std::time::Duration;
+
 use kmipkit_plugin::Config;
-use kmipkit_plugin_check::{Outcome, check};
+use kmipkit_plugin_check::{Options, Outcome, check_with};
 use kmipkit_plugin_software::{SoftwarePlugin, create_master_key_file};
 
 #[test]
@@ -12,7 +14,9 @@ fn the_plugin_passes_the_checker() {
     create_master_key_file(&file).unwrap();
     let config = Config::new(common::settings(&[(1, &file)], 1, ""));
 
-    let report = check(&SoftwarePlugin, &config);
+    let mut options = Options::default();
+    options.endurance = Some(Duration::from_secs(5));
+    let report = check_with(&SoftwarePlugin, &config, &options);
     println!("{report}");
     assert!(report.passed(), "{report}");
 
@@ -25,4 +29,9 @@ fn the_plugin_passes_the_checker() {
         .map(|check| check.number)
         .collect();
     assert_eq!(skipped, [4, 9, 10], "{report}");
+    // Nothing of it can go away: the rest of the endurance part was tried.
+    let not_tried = report.checks.iter();
+    let not_tried = not_tried.filter(|check| matches!(check.outcome, Outcome::NotTried(_)));
+    let not_tried: Vec<u8> = not_tried.map(|check| check.number).collect();
+    assert_eq!(not_tried, [18], "{report}");
 }

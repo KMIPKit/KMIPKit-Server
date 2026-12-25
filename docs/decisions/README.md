@@ -44,4 +44,5 @@ record supersedes the old one and both stay.
 | [0036](0036-the-kmip-bridge.md) | The KMIP bridge | Accepted |
 | [0040](0040-every-promise-has-a-check-or-a-reason.md) | Every promise has a check, or a reason | Accepted |
 | [0041](0041-the-report-of-the-checker.md) | The report of the checker | Accepted |
+| [0042](0042-the-endurance-part-of-the-checker.md) | The endurance part of the checker | Accepted |
 | [0050](0050-what-is-left-of-a-pair-in-a-token.md) | What is left of a pair in a token | Accepted |

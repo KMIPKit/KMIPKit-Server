@@ -58,7 +58,7 @@ fn only_creates() -> Capabilities {
 fn the_fake_passes_the_fourteen_checks_and_none_is_skipped() {
     let report = run(&FakePlugin::new());
     assert!(report.passed(), "{report}");
-    assert_eq!(report.checks.len(), 14);
+    assert_eq!(report.checks.len(), 19);
     assert!(skipped(&report).is_empty(), "{report}");
     for check in &report.checks[..13] {
         assert_eq!(check.outcome, Outcome::Passed, "{report}");
@@ -75,7 +75,7 @@ fn the_fake_passes_the_fourteen_checks_and_none_is_skipped() {
 
     let text = report.to_string();
     assert!(
-        text.ends_with("14 passed, 0 failed, 0 not declared, 0 not tried"),
+        text.ends_with("14 passed, 0 failed, 0 not declared, 5 not tried"),
         "{text}"
     );
 }
@@ -156,11 +156,11 @@ fn the_report_as_json_says_the_same() {
     assert_eq!(json["signed"], false);
     assert_eq!(json["no_check_failed"], true);
     let totals = serde_json::json!({
-        "passed": 8, "failed": 0, "not_declared": 6, "not_tried": 0
+        "passed": 8, "failed": 0, "not_declared": 6, "not_tried": 5
     });
     assert_eq!(json["totals"], totals);
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 14);
+    assert_eq!(checks.len(), 19);
     assert_eq!(checks[0]["number"], 1);
     assert_eq!(checks[0]["outcome"], "passed");
     assert_eq!(checks[0]["why"], serde_json::Value::Null);
@@ -203,7 +203,7 @@ fn the_report_says_what_was_skipped_because_it_is_not_declared() {
         assert!(text.contains(why), "{why}: {text}");
     }
     assert!(
-        text.ends_with("8 passed, 0 failed, 6 not declared, 0 not tried"),
+        text.ends_with("8 passed, 0 failed, 6 not declared, 5 not tried"),
         "{text}"
     );
     assert!(
@@ -617,7 +617,7 @@ fn a_backend_of_coarse_declarations_fails_nothing_for_what_it_does_not_have() {
     );
     let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
     assert_eq!(json["checks"][12]["outcome"], "not_tried");
-    assert_eq!(json["totals"]["not_tried"], 1);
+    assert_eq!(json["totals"]["not_tried"], 6);
 }
 
 /// A plugin that says in its errors what it was given in secret: its
@@ -873,11 +873,7 @@ impl Backend for Panics {
 
 fn all_fail_with(plugin: &Broken, why: &str) {
     let report = run(plugin);
-    assert_eq!(
-        failed(&report),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
-        "{report}"
-    );
+    assert_eq!(failed(&report), (1..=19).collect::<Vec<u8>>(), "{report}");
     assert!(report.to_string().contains(why), "{report}");
 }
 
@@ -936,7 +932,7 @@ fn a_plugin_that_panics_when_it_opens_again_is_checked_no_more() {
             _ => panic!("no settings"),
         },
     });
-    assert_eq!(failed(&report).len(), 14, "{report}");
+    assert_eq!(failed(&report).len(), 19, "{report}");
     let Outcome::Failed(first) = &report.checks[0].outcome else {
         panic!("{report}")
     };
@@ -967,7 +963,7 @@ impl Plugin for Nameless {
 #[test]
 fn a_plugin_that_panics_when_asked_who_it_is_fails_every_check() {
     let report = run(&Nameless);
-    assert_eq!(failed(&report).len(), 14, "{report}");
+    assert_eq!(failed(&report).len(), 19, "{report}");
     assert!(
         report.to_string().contains("the plugin panicked: no name"),
         "{report}"
@@ -989,5 +985,5 @@ fn a_backend_that_panics_fails_the_check_and_not_the_checker() {
             .contains("the plugin panicked: a defect of the plugin"),
         "{report}"
     );
-    assert_eq!(report.checks.len(), 14);
+    assert_eq!(report.checks.len(), 19);
 }

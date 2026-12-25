@@ -91,6 +91,13 @@ pub struct Started {
     folder: PathBuf,
 }
 
+impl Started {
+    /// The number of its process.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+}
+
 impl Drop for Started {
     fn drop(&mut self) {
         // One that has ended and was not waited for still has its number.

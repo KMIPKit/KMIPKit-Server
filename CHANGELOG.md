@@ -375,7 +375,19 @@ released yet.
   writes it for a machine, and `kmipkit-server check-plugin <file> --json
   <file>` to a file. What a backend must not show, and shows in an error, is
   `<hidden>` in the report. **The last line changed**: `9 passed, 0 failed,
-  5 not declared, 0 not tried`.
+  5 not declared, 5 not tried`.
+- **The endurance part of the checker: checks 15 to 19** (decision 0042,
+  [`docs/plugin-report.md`](docs/plugin-report.md#the-endurance-part)). Many
+  uses of one key at the same time, up to `max_concurrent` and over it; short
+  deadlines; long data that are crossed and left half way; a backend that
+  goes away and comes back; and memory, files and threads that grow. They are
+  tried when the author gives them a time, `Options::endurance` or
+  `check-plugin --endurance <seconds>`, and are "not tried" without it. The
+  fake backend goes away with `FakePlugin::set_away`, and has 17 faults more,
+  in `Fault::ENDURANCE`.
+- **A call about another key no longer ends long data**, in the software
+  plugin, the PKCS#11 one and the KMIP bridge. It was refused, and the long
+  data was lost with it.
 - **The KMIP bridge says `KeyNotFound` of a key that is gone, whatever the
   other server said first.** A server may say of a destroyed key that it
   does not leave, or that it is not in the state for it. After such a

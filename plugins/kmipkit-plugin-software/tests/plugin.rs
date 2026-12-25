@@ -1124,15 +1124,16 @@ fn long_data_is_of_one_key_and_does_not_wait_for_ever() {
         let answer = go_on(StreamRef(unknown), encrypt, &object, &key);
         assert_eq!(kind(answer), ErrorKind::BadParameters);
     }
-    // With the key of another object, or in the other direction: refused,
-    // and the long data ends there.
-    for (direction, with, with_key) in [(encrypt, &other, &other_key), (decrypt, &object, &key)] {
-        let stream = begin(encrypt).unwrap();
-        let answer = go_on(stream.clone(), direction, with, with_key);
-        assert_eq!(kind(answer), ErrorKind::BadParameters);
-        let answer = go_on(stream, encrypt, &object, &key);
-        assert_eq!(kind(answer), ErrorKind::BadParameters);
-    }
+    // With the key of another object: refused, and the long data goes on. In
+    // the other direction: refused, and it ends there.
+    let stream = begin(encrypt).unwrap();
+    let answer = go_on(stream.clone(), encrypt, &other, &other_key);
+    assert_eq!(kind(answer), ErrorKind::BadParameters);
+    assert!(go_on(stream.clone(), encrypt, &object, &key).is_ok());
+    let answer = go_on(stream.clone(), decrypt, &object, &key);
+    assert_eq!(kind(answer), ErrorKind::BadParameters);
+    let answer = go_on(stream, encrypt, &object, &key);
+    assert_eq!(kind(answer), ErrorKind::BadParameters);
     // With a reference that is not the object's: as any other call.
     let stream = begin(encrypt).unwrap();
     assert_eq!(
