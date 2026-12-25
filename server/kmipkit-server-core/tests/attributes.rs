@@ -305,6 +305,51 @@ fn a_change_without_an_identifier_is_of_the_object_the_batch_left() {
 }
 
 #[test]
+fn what_an_item_leaves_to_those_that_follow_is_as_its_version_says() {
+    let lab = lab();
+    let there = lab.create().unwrap();
+    // A new object, then one that was there is read, then the one the
+    // batch left: whether it is the new one, and whether the one read.
+    let left = |version: Version| {
+        // KMIP 3.0 names the object the batch left; before, no name does.
+        let placeholder = kmipkit::spec::UniqueIdentifier::IdPlaceholder;
+        let unnamed = GetAttributesRequest {
+            unique_identifier: (version == Version::V3_0)
+                .then(|| Identifier::Placeholder(placeholder.into())),
+            attribute_references: vec![Tag::State.into()],
+        };
+        let items = vec![
+            create_item(version),
+            get_attributes_item(version, Some(&there), &[Tag::State]),
+            RequestBatchItem::new(Operation::GetAttributes, unnamed.encode(version).unwrap()),
+        ];
+        let request = match version {
+            Version::V3_0 => RequestMessage::new(version, items),
+            _ => batch(version, items),
+        };
+        let response = lab.ask_as("lab", &request);
+        let made = answer_of(&response, 0).unwrap();
+        let made = CreateResponse::decode(&made, version).unwrap();
+        let read = answer_of(&response, 2).unwrap();
+        let read = GetAttributesResponse::decode(&read, version).unwrap();
+        (
+            read.unique_identifier == made.unique_identifier,
+            read.unique_identifier == Identifier::Id(there.clone()),
+        )
+    };
+    // KMIP 2.0 and 2.1, section 6.1: the ID Placeholder is of what makes
+    // or finds an object, and is held "until a subsequent operation in
+    // the batch causes the ID Placeholder to be replaced". A Destroy with
+    // no identifier after these would destroy the new key, not the other.
+    assert_eq!(left(Version::V2_0), (true, false));
+    assert_eq!(left(Version::V2_1), (true, false));
+    // KMIP 3.0, section 6.1: it is of "any operations that successfully
+    // completes and returns a Unique Identifier".
+    assert_eq!(left(Version::V3_0), (false, true));
+    lab.settled();
+}
+
+#[test]
 fn get_attribute_list_names_each_attribute_once() {
     let lab = lab();
     let names = vec![
@@ -397,11 +442,11 @@ fn check_says_whether_the_object_may_be_used_so() {
     );
     assert_eq!(check(&whole, Some(1_000_000), None), Ok(()));
 
-    // A Check that passes leaves its object to the items that follow,
-    // and one that fails "empties the ID Placeholder".
+    // A Check that passes leaves to the items that follow the object it
+    // found there, and one that fails "empties the ID Placeholder".
     let batch = |mask| {
         let items = vec![
-            get_attributes_item(version, Some(&id), &[Tag::State]),
+            create_item(version),
             check_item(version, None, Some(mask)),
             get_attributes_item(version, None, &[Tag::State]),
         ];

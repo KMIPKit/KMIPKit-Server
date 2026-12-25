@@ -146,7 +146,7 @@ impl Core {
                     .ok_or_else(gone)
             })?,
         }
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 
@@ -180,7 +180,7 @@ impl Core {
             }
         });
         let payload = self.answer(call, &id, found)?;
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 
@@ -210,7 +210,10 @@ impl Core {
             }
         });
         let found = self.answer(call, &id, found);
-        *call.placeholder = found.is_ok().then_some(id.0);
+        match found.is_ok() {
+            true => call.answered(id.0),
+            false => *call.placeholder = None,
+        }
         found
     }
 

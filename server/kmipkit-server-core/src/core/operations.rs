@@ -601,7 +601,7 @@ impl Core {
             }
         });
         let payload = self.answer(call, &id, found)?;
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 
@@ -642,7 +642,7 @@ impl Core {
             Err(refused) => self.answer(call, &id, Err(refused)),
         };
         done?;
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 
@@ -921,7 +921,7 @@ impl Core {
             })?,
             false => self.answer(call, &id, Ok(()))?,
         }
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 

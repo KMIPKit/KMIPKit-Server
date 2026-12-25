@@ -148,8 +148,10 @@ pub struct Call<'a> {
     pub item: &'a RequestBatchItem,
     /// The *ID Placeholder* of the batch (KMIP 2.1, section 6.1): the
     /// Unique Identifier an earlier item left for the items that give none.
-    /// An operation that answers one writes it here. It starts empty in
-    /// each request and is gone at its end.
+    /// An operation that makes or finds an object writes it here; one that
+    /// answers the identifier it was given says so with
+    /// [`answered`](Call::answered). It starts empty in each request and
+    /// is gone at its end.
     pub placeholder: &'a mut Option<String>,
     /// Where an operation writes what it changed in the catalogue, when
     /// the batch is to be undone if an item fails.
@@ -160,6 +162,20 @@ pub struct Call<'a> {
 }
 
 impl Call<'_> {
+    /// An operation on an object that was there answered its *Unique
+    /// Identifier*. In KMIP 3.0 that is the *ID Placeholder* from then on
+    /// (section 6.1: it "is obtained from the Unique Identifier returned
+    /// in response to any operations that successfully completes and
+    /// returns a Unique Identifier"). KMIP 2.0 and 2.1 name the operations
+    /// it is obtained from, those that make or find an object, and it is
+    /// "held ... until a subsequent operation in the batch causes the ID
+    /// Placeholder to be replaced" (section 6.1): this one does not.
+    pub fn answered(&mut self, id: String) {
+        if self.version >= Version::V3_0 {
+            *self.placeholder = Some(id);
+        }
+    }
+
     /// Whether the response is still within the *Maximum Response Size* of
     /// the request with `payload` as the answer of this item. An operation
     /// that changes something asks **before** it changes it, and refuses

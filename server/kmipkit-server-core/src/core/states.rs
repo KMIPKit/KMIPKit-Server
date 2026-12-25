@@ -243,7 +243,7 @@ impl Core {
             Err(refused) => return self.refuse(call, refused),
         };
         self.change_state(call, &id, |state, _, now| activation(state, now))?;
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 
@@ -267,7 +267,7 @@ impl Core {
         self.change_state(call, &id, |state, kept, now| {
             revocation(state, &asked, kept, now)
         })?;
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 }
