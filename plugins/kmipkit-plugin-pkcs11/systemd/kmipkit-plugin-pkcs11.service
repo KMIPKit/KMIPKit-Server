@@ -1,0 +1,97 @@
+# The PKCS#11 plugin of KMIPKit-Server, started by the system as a user of its
+# own (docs/plugin-pkcs11.md, "Installing it").
+#
+# It needs the user `kmipkit-plugin-pkcs11`, the group `kmipkit-plugin`, the
+# PIN of the token in /etc/kmipkit-plugin-pkcs11/pin, and the number of the
+# user of the server in /etc/kmipkit-plugin.env:
+#
+#     SERVER_USER=991
+#
+# What the library of the token needs besides goes in a file of yours, and
+# not in this one: `systemctl edit kmipkit-plugin-pkcs11`.
+
+[Unit]
+Description=The PKCS#11 plugin of KMIPKit-Server (NOT FOR PRODUCTION)
+Documentation=https://github.com/garaguv/KMIPKit-Server/blob/main/docs/plugin-pkcs11.md
+
+[Service]
+# It says when it listens. The server is started after that.
+Type=notify
+EnvironmentFile=/etc/kmipkit-plugin.env
+ExecStart=/usr/local/bin/kmipkit-plugin-pkcs11 --socket %t/kmipkit-plugin-pkcs11/plugin.sock --server-user ${SERVER_USER}
+
+# Not the user of the server. The group is what lets the server reach the
+# socket. There is no `.socket` unit: the server would find that root listens.
+User=kmipkit-plugin-pkcs11
+Group=kmipkit-plugin
+RuntimeDirectory=kmipkit-plugin-pkcs11
+RuntimeDirectoryMode=0750
+UMask=0077
+
+# The PIN, which is its setting `"pin_credential": "pin"`. The file is of
+# root and mode 0600: the system reads it and gives the plugin a copy, in
+# memory, that nobody else can open. Encrypted with the TPM of the machine,
+# it is LoadCredentialEncrypted= (docs/plugin-pkcs11.md, "The PIN").
+LoadCredential=pin:/etc/kmipkit-plugin-pkcs11/pin
+
+# The token is opened when the server says so, and not when this starts. But
+# a plugin that starts again has forgotten that a PIN was wrong: it is the
+# server that does not ask again (docs/plugin-pkcs11.md, "A wrong PIN").
+Restart=on-failure
+RestartSec=5
+# It gives the calls under way 30 seconds, and 10 to its backend, and waits
+# for one that changes something. This is when that one is cut.
+TimeoutStopSec=90
+
+# Its memory has keys: none of it on a disk.
+LimitCORE=0
+MemorySwapMax=0
+MemoryZSwapMax=0
+
+# No network: the socket is a file. An HSM in the network needs, in the file
+# of yours, PrivateNetwork=no, RestrictAddressFamilies=AF_UNIX AF_INET
+# AF_INET6 and IPAddressAllow= with where it is. IPAddressDeny=any stays:
+# without it every address is allowed, whatever IPAddressAllow= says.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+# Never `PrivateUsers=yes`: each side would see the other as the user 65534,
+# and refuse it.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# An HSM in this machine needs its device: PrivateDevices=no, with
+# DevicePolicy=closed and DeviceAllow= for it alone. A library that keeps
+# files, as SoftHSM its tokens, needs StateDirectory= or ReadWritePaths=.
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+KeyringMode=private
+LockPersonality=yes
+# Code of the vendor of the token is in this process. One that writes code
+# while it runs does not start with this: ask the vendor before it is taken
+# out.
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+# The name the unit of the server knows. A server has one plugin: the system
+# does not enable two with this name.
+Alias=kmipkit-plugin.service

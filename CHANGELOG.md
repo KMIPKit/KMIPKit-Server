@@ -26,7 +26,7 @@ released yet.
 - The PKCS#11 spike (`spikes/spike-softhsm`): a second throwaway plugin,
   which keeps AES keys in a PKCS#11 token through the crate `cryptoki`
   (decision 0008). It is tried with SoftHSM 2.6.1, in continuous
-  integration only. It is not a plugin to use.
+  integration only. The PKCS#11 plugin below took its place, and it is gone.
 - A new kind of error, `BadSettings`: what `open` answers to settings the
   plugin cannot use, or the backend refuses, such as a wrong PIN. The
   checker asks for it, and the fake backend takes `{}` as its settings and
@@ -315,3 +315,12 @@ released yet.
   HMAC with SHA-224, SHA-256, SHA-384 and SHA-512, and makes and takes keys
   for them, from 112 to 4096 bits. A client needs `MAC` and `MACVerify`
   among its `operations`.
+- **The PKCS#11 plugin** (`plugins/kmipkit-plugin-pkcs11`, decision 0035,
+  [`docs/plugin-pkcs11.md`](docs/plugin-pkcs11.md)): the keys are made in a
+  token, are used in it and never leave it. AES and 3DES, RSA and EC pairs,
+  HMAC, random numbers: what the token says it does, asked when it opens. It
+  runs in a process of its own, with a systemd unit, and takes its PIN from a
+  file or a credential of systemd; one that the token refused is not tried
+  again. *Register* is off unless `import` is on. A token that is taken out and
+  put in again is found by itself. **It was tried with SoftHSM 2.6.1 and with
+  no HSM.**

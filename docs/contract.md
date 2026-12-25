@@ -9,7 +9,7 @@ contract. The exact text of each rule is the documentation of the package
 signing, verifying a signature, making a MAC and verifying one. It changes
 no call of 0.1. Contract 0.1 was closed when three backends passed the same
 checker: the fake backend in memory, Cosmian KMS through the spike bridge,
-and SoftHSM through the PKCS#11 spike. A change to the contract takes a
+and SoftHSM through the [PKCS#11 plugin](plugin-pkcs11.md). A change to the contract takes a
 written decision in [`docs/decisions/`](decisions/README.md); that of 0.2 is
 [0032](decisions/0032-contract-0-2.md).
 [`contract-notes.md`](contract-notes.md) has what changed on the way, and
@@ -544,9 +544,10 @@ These are known, and are not part of 0.2.
 reason of each.
 
 - **Wrapping and deriving.** There is no call for them.
-- **Key pairs, signatures and MACs in a device.** The fake backend and the
-  software plugin have them. No token and no other server was tried with
-  them.
+- **Key pairs, signatures and MACs in a device.** The fake backend, the
+  software plugin and SoftHSM have them
+  ([`plugin-pkcs11.md`](plugin-pkcs11.md)). No HSM and no other server was
+  tried with them.
 - **Wrapped material.** A key that may leave an HSM only wrapped says
   `extractable: false` today.
 - **The usage mask of an HSM.** PKCS#11 has an attribute for some uses of

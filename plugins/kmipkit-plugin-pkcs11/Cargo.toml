@@ -1,0 +1,41 @@
+[package]
+name = "kmipkit-plugin-pkcs11"
+description = "The PKCS#11 plugin of KMIPKit-Server: keys that live in an HSM and never leave it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "kmipkit-plugin-pkcs11"
+path = "src/main.rs"
+# Its page would have the name of the page of the library.
+doc = false
+
+# docs/decisions/0035-the-pkcs11-plugin.md: only `cryptoki` was not in the
+# build for something else (decision 0008).
+[dependencies]
+# The PKCS#11 library is loaded and called through it.
+cryptoki = "0.12"
+kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+kmipkit-plugin-common = { path = "../kmipkit-plugin-common" }
+kmipkit-plugin-process = { path = "../../contract/kmipkit-plugin-process" }
+# What goes wrong with the token between two calls.
+log = "0.4"
+# The digests that are signed, public keys and the DER of a signature. No
+# secret of a key of the token ever reaches it.
+openssl = "0.10"
+# Who the process runs as: the owner a file with a PIN must have.
+rustix = { version = "1.1", features = ["process"] }
+# Reads the settings, which the contract gives as JSON text.
+serde_json = "1"
+# Erases the PIN and the material of a key that is imported.
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+kmipkit-plugin-check = { path = "../../contract/kmipkit-plugin-check" }
+
+[lints]
+workspace = true

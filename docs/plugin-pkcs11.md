@@ -1,0 +1,326 @@
+# The PKCS#11 plugin
+
+The PKCS#11 plugin (`plugins/kmipkit-plugin-pkcs11`) keeps the keys of the
+server in a token: an HSM, or what speaks as one. The keys are made in the
+token, are used in it, and never leave it.
+
+## What was tried, and what was not
+
+**It was tried with SoftHSM 2.6.1 and with nothing else.** SoftHSM is a
+program: it protects no key as an HSM does. Nobody has tried this plugin with
+an HSM, and it claims none.
+
+| | Tried with SoftHSM 2.6.1, in the continuous integration | Not tried |
+|---|---|---|
+| Tokens | SoftHSM | **Any HSM**, a smart card, a token in the network |
+| Contract | The thirteen checks, in the process and through it. One is skipped: the plugin keeps no states | |
+| Ciphers | AES and 3DES, each mode of the table below, against OpenSSL, whole and in pieces | |
+| Signatures | RSA of 2048 and 3072 bits, and the three curves, verified by OpenSSL | RSA of 4096 bits and more. PSS with a mask of another hash: SoftHSM refuses it |
+| MACs | The four HMAC, against OpenSSL | |
+| RSA-OAEP | With SHA-1, of data OpenSSL encrypted | With SHA-2: SoftHSM refuses it |
+| The IV of a token that chooses its own | | One that does |
+| The token is taken out and put in again | | Pulled out |
+| An answer that is lost, a device that fails | | The errors of a real device |
+| A wrong PIN, a PIN that is locked or in its last try | Wrong: SoftHSM, which never locks | A PIN that is locked or in its last try, and a token that locks |
+| A library of one thread | | One that really is |
+| A login that another part of the process ends | SoftHSM | |
+| A token that is full | | `CKR_DEVICE_MEMORY` is `NoSpace`, as written |
+| A library that hangs or crashes | | See [below](#what-happens-when) |
+| PKCS#11 3.0 | | The plugin uses what 2.40 has |
+
+**Before a token that matters**, play the checker against one of its
+partitions with no keys: `kmipkit-server check-plugin` makes keys and destroys
+them ([`configuration.md`](configuration.md#a-plugin-in-another-process)).
+
+## What it does
+
+It asks the token for its mechanisms when it opens, and declares what the
+token says and nothing more. This is what it can ask for:
+
+| What | Kinds | Mechanisms of the token |
+|---|---|---|
+| Creates and imports AES keys | 128, 192 and 256 bits | `CKM_AES_KEY_GEN` |
+| Creates and imports 3DES keys | 168 bits, three keys | `CKM_DES3_KEY_GEN` |
+| Creates and imports keys of a MAC | HMAC with SHA-224, SHA-256, SHA-384 and SHA-512, from the length of the hash to 4096 bits | `CKM_GENERIC_SECRET_KEY_GEN` |
+| Makes pairs | RSA of 2048, 3072 and 4096 bits; EC on P-256, P-384 and P-521 | `CKM_RSA_PKCS_KEY_PAIR_GEN`, `CKM_EC_KEY_PAIR_GEN` |
+| Imports private keys | RSA of 2048 to 8192 bits; EC on the same curves | |
+| Encrypts and decrypts | AES in ECB, CBC and GCM; 3DES in ECB and CBC. CBC with PKCS5 or with no padding | `CKM_AES_ECB`, `CKM_AES_CBC`, `CKM_AES_CBC_PAD`, `CKM_AES_GCM`, `CKM_DES3_ECB`, `CKM_DES3_CBC`, `CKM_DES3_CBC_PAD` |
+| Signs | RSA with *PKCS1 v1.5* and *PSS*, and ECDSA, with SHA-2 | `CKM_RSA_PKCS`, `CKM_RSA_PKCS_PSS`, `CKM_ECDSA` |
+| Makes and verifies MACs | HMAC, with the key of that MAC | `CKM_SHA224_HMAC` and the others |
+| Decrypts with a private key | RSA-OAEP. No client gets to it yet: the server decrypts with symmetric keys only | `CKM_RSA_PKCS_OAEP` |
+| Verifies signatures | With OpenSSL, as [the software plugin](plugin-software.md#what-it-signs-with) | None |
+| Gives random bytes | Of the token, if it has a generator, and of OpenSSL if not | `C_GenerateRandom` |
+
+**What it does not do**, and why:
+
+| What | Why |
+|---|---|
+| *Get* of a key, in any format | It does not leave the token. *Not Extractable* |
+| The *Digest* of a key the token made | The token does not say it, and the object has no *Digest*, as KMIP allows (2.1, section 4.21). A key that is registered has it, and so has the public key of a pair |
+| *Register*, unless `import` is on | [See below](#bringing-a-key-from-outside) |
+| Secret data and opaque objects | The token would keep them and hold them to nothing |
+| RSA of less than 2048 bits, DSA, Ed25519, ChaCha20 | Not asked for, though a token may have them ([decision 0035](decisions/0035-the-pkcs11-plugin.md), point 4) |
+| ECB with PKCS5 | PKCS#11 has no mechanism that pads ECB |
+| An HMAC with an AES key | A token takes a key made for it. Create one with *Cryptographic Algorithm* `HMAC-SHA256` |
+| A key with a use such as *Certificate Sign*, *CRL Sign* or *Key Agreement* | PKCS#11 has no attribute for it, so the token could not hold the key to it |
+| States | PKCS#11 has none. The server keeps them, and does not use a key that is not *Active* |
+
+In every other thing (the lengths of an IV and of a tag, the hashes, the
+salt) it asks and refuses the same as the software plugin.
+
+### The parameters
+
+- **With no IV, the plugin asks the token for random bytes** and answers the
+  IV. An HSM that chooses its own for GCM writes it over the one it is given:
+  the plugin answers that one. If the request gave an IV and the token used
+  another, the answer is an error.
+- **The tag of GCM** is at the end of the ciphertext in PKCS#11, and apart in
+  KMIP: the plugin cuts it and puts it back.
+- **PSS** needs its hash, its salt and its mask from the request or from the
+  attributes of the key. SoftHSM takes the mask with the hash of the data
+  and no other.
+- **OAEP** has MGF1 with SHA-1 for the mask unless the request says another,
+  which is what KMIP says.
+- **A signature of a curve** comes from the token as two numbers one after the
+  other. The client gets the DER of the two, as from the software plugin.
+
+## Where a key is, and how it is found
+
+| In KMIP | In the token |
+|---|---|
+| The *Unique Identifier* | `CKA_LABEL`, as text |
+| | `CKA_ID`: 16 random bytes |
+| The *Cryptographic Usage Mask* | `CKA_ENCRYPT`, `CKA_DECRYPT`, `CKA_SIGN`, `CKA_VERIFY`, `CKA_WRAP`, `CKA_UNWRAP`, `CKA_DERIVE` |
+| The algorithm of a key of a MAC | `CKA_ALLOWED_MECHANISMS`, with that one |
+| A private key | Two objects, `CKO_PRIVATE_KEY` and `CKO_PUBLIC_KEY`, with the same label and `CKA_ID` |
+
+The catalogue has the serial number of the token and the `CKA_ID`, never a
+slot. A token that is moved to another slot, or put in another machine with
+its serial number, is the same token.
+
+**Do not change the label nor the `CKA_ID` of a key with another tool.** The
+server would not find it, or would refuse to use it: *Permission Denied*. A
+label is how the server finds what was left half done.
+
+**Every key is sensitive and not extractable.** The plugin asks for it, and
+then reads it from the token. A key that is not so is destroyed, and the
+creation is refused.
+
+**Who has the PIN can use every key of the token**, and destroy it, with any
+program. The PIN protects from who has the machine and not the PIN. An
+attacker who gets into the process of the plugin uses the keys while they are
+there, and does not take them.
+
+## Bringing a key from outside
+
+*Register* is refused unless the settings say `import: true`. **Think before
+you turn it on.** A key that is registered was somewhere else first: in the
+memory of the client, in a file, in the network and in the memory of the
+server. The token protects the copy it has and none of the others. If an
+audit asks whether the keys were made in the HSM, with `import` off the
+answer is yes for each one.
+
+With it on, a key that was brought says so in the token for ever:
+`CKA_LOCAL`, `CKA_ALWAYS_SENSITIVE` and `CKA_NEVER_EXTRACTABLE` are false.
+It does not leave again either.
+
+## Settings
+
+The block `plugin.settings` of the configuration of the server
+([`configuration.md`](configuration.md#a-plugin-in-another-process)). A name
+that is not here is an error, and so is a value out of its range.
+
+| Setting | Default | Range | What it is |
+|---|---|---|---|
+| `library` | none: it must be given | a path from the root | The PKCS#11 library of the token, a `.so` of its vendor. It runs in the process of the plugin: it must be a file only root can write |
+| `token` | none: it must be given | a text | The label of the token |
+| `serial` | none | a text | Its serial number. Needed if two tokens have that label |
+| `pin_file` | none: one of the two | a path from the root | The file of the PIN, of the user of the plugin and mode 0600 |
+| `pin_credential` | none: one of the two | a name | The credential of systemd that has the PIN |
+| `import` | `false` | `true`, `false` | Whether *Register* may bring a key to the token |
+| `sessions` | 8 | 1 to 512 | How many calls it takes at the same time, each with a session of the token. An HSM says how many it does well |
+| `max_message_bytes` | 1048576 (1 MiB) | 1 to 67108864 | The largest data of one call. More is *Server Limit Exceeded*: long data goes in pieces |
+| `max_streams` | 16 | 1 to 512 | How many long data may be half way at the same time. Each has a session of its own, but for signatures, which are hashed in the plugin |
+| `stream_idle_seconds` | 60 | 1 to 86400 | How long a long data waits for its next piece before the plugin forgets it |
+
+The token must allow `sessions` + `max_streams` + 1 sessions, which is 25 with
+the defaults. If it says that it has fewer, the plugin does not open.
+
+## The PIN
+
+It is in a file or in a credential, as **one line**. Never in the settings,
+in the command line nor in a variable of the environment, which other
+programs can read. The plugin reads it when it logs in and erases it after.
+It is in no log and in no error.
+
+**With systemd**, which is how the unit of this plugin does it:
+
+```ini
+LoadCredential=pin:/etc/kmipkit-plugin-pkcs11/pin
+```
+
+The file is of root and mode 0600. systemd gives the plugin a copy in memory
+that no other user can open. To have it encrypted in the disk, with the TPM of
+the machine or a key of root:
+
+```bash
+systemd-ask-password --no-tty "PIN:" | tr -d '\n' |
+  sudo systemd-creds encrypt --name=pin - /etc/kmipkit-plugin-pkcs11/pin.cred
+```
+
+and, in `systemctl edit kmipkit-plugin-pkcs11`:
+
+```ini
+[Service]
+LoadCredential=
+LoadCredentialEncrypted=pin:/etc/kmipkit-plugin-pkcs11/pin.cred
+```
+
+(The continuous integration tries the first and not the second.)
+
+**Give the server a PIN of its own**: the one of the user of a token, or a
+partition, that nothing else uses. Never the one of the *Security Officer*.
+
+### A wrong PIN
+
+A token locks after a few wrong ones, and then its keys are of no use until
+somebody unlocks it. So:
+
+- **A PIN the token refused is not tried again.** The plugin remembers it, in
+  memory, and says so. It tries when the file has another one.
+- **It does not take the last try.** If the token says that one more wrong
+  PIN locks it, or that it is locked, the plugin tries nothing. Log in with
+  the tool of the vendor, which sets the count to zero.
+- **The server does not ask again by itself.** When it starts, a PIN that is
+  wrong stops it. While it runs, it says so once and waits for a new start.
+- **Do not write `Restart=always` in the unit of the server.** A server and a
+  plugin that both start again have forgotten all this, and try the PIN each
+  time.
+
+To change it: stop the server, change it in the token, write the file, start
+the plugin again and then the server.
+
+## Installing it
+
+Linux with systemd, the server as in
+[`installation.md`](installation.md#with-systemd), and the library of the
+token, installed as its vendor says.
+
+```bash
+cargo build --release -p kmipkit-plugin-pkcs11
+sudo install target/release/kmipkit-plugin-pkcs11 /usr/local/bin
+sudo install --mode 644 plugins/kmipkit-plugin-pkcs11/systemd/kmipkit-plugin-pkcs11.service /etc/systemd/system
+sudo useradd --system --gid kmipkit-plugin --shell /usr/sbin/nologin kmipkit-plugin-pkcs11
+sudo install --directory --mode 700 /etc/kmipkit-plugin-pkcs11
+sudo install --mode 600 /dev/stdin /etc/kmipkit-plugin-pkcs11/pin   # type the PIN, Enter, Ctrl-D
+```
+
+(The group `kmipkit-plugin` and `/etc/kmipkit-plugin.env` are those of
+[`installation.md`](installation.md#with-systemd).)
+
+**The unit gives the plugin nothing but its socket.** What the library needs
+goes in `sudo systemctl edit kmipkit-plugin-pkcs11`, and only what it needs:
+
+| The token | What to add under `[Service]` |
+|---|---|
+| A card in the machine | `PrivateDevices=no`, `DevicePolicy=closed`, `DeviceAllow=/dev/the-card rw`, and `SupplementaryGroups=` if the device has a group |
+| An HSM in the network | `PrivateNetwork=no`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `IPAddressAllow=` with its address |
+| A library with a configuration file | `Environment=` with the variable that names it |
+| A library that writes files (SoftHSM) | `StateDirectory=kmipkit-plugin-pkcs11` |
+| A library that writes code while it runs | `MemoryDenyWriteExecute=no`. Ask the vendor why |
+
+Only the last but one was tried.
+
+In `/etc/kmipkit-server/server.yaml`:
+
+```yaml
+plugin:
+  name: pkcs11
+  process:
+    socket: /run/kmipkit-plugin-pkcs11/plugin.sock
+    user_id: 989    # what id -u kmipkit-plugin-pkcs11 says
+  settings:
+    library: /usr/lib/the-vendor/libpkcs11.so
+    token: kmipkit
+    pin_credential: pin
+```
+
+Then:
+
+```bash
+sudo systemctl enable --now kmipkit-plugin-pkcs11
+sudo systemctl enable --now kmipkit-server
+```
+
+**A catalogue is of one plugin**: one that was made with the software plugin
+does not open with this one, and its keys are not taken to the token.
+
+**Keep a copy of the token** as its vendor says. The catalogue has references,
+and not one key: without the token, or with one whose serial number is
+another, no key opens. A copy in another token has another serial number:
+this version does not take it.
+
+### With SoftHSM, in a laboratory
+
+It is a package of most distributions (`softhsm2`). `softhsm2-util
+--init-token --free --label kmipkit` makes a token, and the library is
+`/usr/lib/softhsm/libsofthsm2.so`. A [lab](installation.md#a-plugin-the-lab-starts)
+starts the plugin by itself:
+
+```yaml
+plugin:
+  name: pkcs11
+  program: target/debug/kmipkit-plugin-pkcs11
+  settings:
+    library: /usr/lib/softhsm/libsofthsm2.so
+    token: kmipkit
+    pin_file: /home/me/softhsm/pin
+```
+
+## What happens when
+
+| | The client is told | The plugin and the server |
+|---|---|---|
+| The server starts and the token is not there | | The server does not start, and says why |
+| The PIN is wrong, or could be the last | | The same. [See above](#a-wrong-pin) |
+| The token is taken out | *Protection Storage Unavailable* if it creates, *General Failure* if not. What only the catalogue answers goes on | The backend is down. No key is said to be gone, and none is said to be destroyed |
+| It is put in again | | The next call finds it by its serial number, and logs in. Long data that was half way is lost |
+| A session dies, or somebody ends the login | Nothing: the call opens another | It says so in its log |
+| The PIN is changed while it runs | Nothing, until the login is lost. Then as with the token out | It tries the new one of the file. If it is the old one: once, and never again until the server starts |
+| The device fails while it creates or destroys | *Protection Storage Unavailable*, or *General Failure* | Nobody knows. The journal looks for the key by its label, and undoes or finishes ([`journal.md`](journal.md)) |
+| A key is destroyed with another tool | *Encrypt* and the others are *Key Value Not Present*, and *Destroy* works | The catalogue has its object until somebody destroys it |
+| Its uses are changed with another tool | *Permission Denied* for what it lost | The token applies them, and the server what the catalogue says: both |
+| Two keys have one label and one `CKA_ID` | *General Failure* | The plugin does not choose |
+| The library crashes | As any plugin that falls | systemd starts the plugin again, and the journal settles what was under way |
+| The library hangs | As any plugin that does not answer, after `plugin.timeout_seconds` | The call cannot be cut: `systemctl restart kmipkit-plugin-pkcs11`, which kills it after 90 seconds |
+| There are no more sessions, or the token is full | *Server Limit Exceeded* if the token says that it is full | |
+
+## What it answers when it refuses
+
+| Kind | When |
+|---|---|
+| `BadSettings` | The plugin does not open: settings that cannot be, a library that does not load, a file of the PIN that is open to others, a PIN the token refuses, few sessions |
+| `Unavailable` | No token, no login, a device that fails while it reads. Also, a call that arrives after its deadline |
+| `KeyNotFound` | The token has no key with that `CKA_ID`. Or the reference is of another token |
+| `Denied` | The label of the key is of another object, or the token says that the key is not for this use, cannot be changed or cannot be destroyed |
+| `AlreadyExists` | A key of the token has the label |
+| `UnsupportedParameters` | What the token does not do, or the plugin does not ask for |
+| `BadParameters` | Parameters that cannot be, or long data that is not known, ended or waited too long |
+| `CryptoFailure` | The data did not decrypt: its tag, its padding or its length, without saying which |
+| `NoSpace` | The token is full, or `max_streams` long data are half way already |
+| `OutcomeUnknown` | The token failed while it changed something |
+| `Internal` | Two keys where there must be one, or an answer the plugin does not understand |
+
+The detail, in the log of the server, has the function and the code of PKCS#11
+(`C_SignInit answered CKR MechanismInvalid`).
+
+## Running its tests
+
+```sh
+cargo test -p kmipkit-plugin-pkcs11
+```
+
+runs those that need no token. The others are ignored, and need a PKCS#11
+library: `tests/token.rs` says how to give them one. They make tokens and
+keys: not with a token that has keys. The job `PKCS#11 plugin / SoftHSM` of
+the continuous integration runs them all.
