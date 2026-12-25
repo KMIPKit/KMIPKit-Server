@@ -1,0 +1,223 @@
+# The KMIP bridge
+
+The KMIP bridge (`plugins/kmipkit-plugin-kmip`) keeps the keys of the server
+in another KMIP server: an ESKM, a Cosmian KMS, or any that speaks KMIP 2.0
+or 2.1. The keys are made there and are used there. This server is its
+client, with a certificate, and adds what is its own: its clients and their
+permissions, its audit trail, KMIP 3.0.
+
+## What was tried, and what was not
+
+| | Tried | Not tried |
+|---|---|---|
+| Cosmian KMS 5.30.0 | The whole checker of the contract and the tests of the bridge. In the continuous integration | |
+| Utimaco ESKM 8.54.9 | The spike this bridge comes from: eleven checks of contract 0.1 | **This bridge**: its pairs, signatures and MACs. [How](#with-an-eskm) |
+| Another server | | Any other |
+| A server of KMIP 3.0 alone | | It does not open: the bridge speaks 2.1 and 2.0 |
+| Many keys | | A server with thousands of keys. [See below](#limits) |
+
+**Before a server that matters**, play the checker against it with a user that
+has no keys: `kmipkit-server check-plugin` makes keys and destroys them
+([`configuration.md`](configuration.md#a-plugin-in-another-process)).
+
+## What it does
+
+It asks the other server what it does (*Query*) when it opens, and declares
+that and nothing more:
+
+| What | Kinds | Operations of the other server |
+|---|---|---|
+| Creates symmetric keys | Any algorithm and length it takes | *Create* |
+| Makes pairs | RSA and the curves. With the profile of an ESKM, RSA alone | *Create Key Pair* |
+| Imports | Symmetric keys, private keys of RSA and of the curves, secret data, opaque objects: the types it lists | *Register* |
+| Gives a key that may leave | The same | *Get* |
+| Encrypts and decrypts, whole and in pieces | What it takes. Not to decrypt in pieces with a mode that has a tag | *Encrypt*, *Decrypt* |
+| Signs | RSA with *PKCS1 v1.5* and *PSS*, and ECDSA, with SHA-2. Each signature is verified here before it is given | *Sign* |
+| Verifies signatures | With OpenSSL, as [the software plugin](plugin-software.md#what-it-signs-with) | None |
+| Makes and verifies MACs | HMAC with SHA-1 and SHA-2 | *MAC*, *MAC Verify* |
+| Keeps the state | [See below](#two-servers-with-one-key) | *Activate*, *Revoke* |
+| Gives random bytes. No operation of this server asks a plugin for them yet | | *RNG Retrieve* |
+
+It does not open if the other server does not list *Get Attributes*, *Locate*,
+*Activate*, *Revoke* and *Destroy*, or does not let this client ask them.
+
+**What it does not do**, and why:
+
+| What | Why |
+|---|---|
+| **A key that is created or registered with an *Activation Date***, or with another date that moves its state | This server cannot take a date to a backend that has states of its own yet, and answers *Feature Not Supported* ([decision 0019](decisions/0019-a-change-of-state-and-the-backend.md)). Create the key, and then *Activate* it |
+| Undoing *Activate* or *Revoke* in a batch | KMIP has no operation for it |
+| The *Digest* of a key, with Cosmian KMS | The one it gives is not of the key |
+| DSA, Ed25519 and other private keys | The contract signs with RSA and the curves |
+| Taking a key the other server already had | It is not an object of this server |
+| Turning off the check of a certificate | [See below](#the-connection) |
+
+## Two servers with one key
+
+The other server has the key and its state. This one has its object, with its
+attributes, its owner and its state too. The *Name* of the key there is the
+*Unique Identifier* of the object here.
+
+- **A change of state is asked there first.** *Activate* here is *Activate*
+  there, and then the catalogue says so. A *Revoke* is a *Revoke*. If the other
+  server refuses, the client is told, and nothing changes here. A compromise is
+  the exception: it is written here first, and the other server is told until
+  it hears.
+- **Both apply their rules, and it takes two to say yes.** A key that is
+  *Active* here and *Deactivated* there does not encrypt.
+- **This server is not told of what is done there.** It finds out when the key
+  is used:
+
+| What somebody did there | What a client of this server sees |
+|---|---|
+| Destroyed the key | *Encrypt* and the others: *Wrong Key Lifecycle State*, or *Key Value Not Present* if that server forgot it whole. The object goes on saying *Active* here. A *Revoke* for a compromise works, and *Destroy* after it |
+| Revoked it | *Encrypt*: *Wrong Key Lifecycle State*. A *Revoke* for a compromise works, and *Destroy* after it |
+| Activated it before this server did | *Destroy* is refused, *Wrong Key Lifecycle State*, and the key stays |
+| Changed what it may be used for | *Permission Denied* for what it lost |
+| Changed its *Name* | It works with it. If a creation was half way, the journal does not find it: **do not change the names** |
+| Took its rights from the user of the bridge | As its server says: *Permission Denied*, or as a key that is not there |
+
+- **To move a key from one server to the other is not done.** A catalogue is
+  of one plugin and of one server: with the settings of another server, its
+  keys are not there.
+
+## Settings
+
+The block `plugin.settings` of the configuration of the server
+([`configuration.md`](configuration.md#the-plugin)). A name that is not here is
+an error, and so is a value out of its range.
+
+| Setting | Default | Range | What it is |
+|---|---|---|---|
+| `host` | none: it must be given | a text | The name or the address of the other server |
+| `port` | 5696 | 1 to 65535 | Its port, of KMIP in TTLV over TLS |
+| `server_name` | `host` | a text | The name its certificate must have, if it is not `host` |
+| `server_ca_file` | none: it must be given | a file | The authorities that may have signed its certificate, in PEM |
+| `certificate_file` | none: it must be given | a file | The certificate of this server for the other one, in PEM, with its chain |
+| `key_file` | none: it must be given | a file | Its private key, in PEM. Of the user of the server and mode 0600: one that others can open is refused |
+| `profile` | none: the standard | `product/version` | What the library `kmipkit` knows of that server: `cosmian_kms/5.30.0`, `utimaco_eskm/8.54.9`. **Give it if it is one of them**: without it a wrong *Digest* is passed on, and pairs are offered that cannot be made |
+| `connections` | 8 | 1 to 256 | How many calls it takes at the same time, each with a connection. There is one more, to ask whether the other server is well |
+| `connect_seconds` | 5 | 1 to 600 | How long opening a connection may take. Less than `plugin.timeout_seconds` |
+| `max_message_bytes` | 1048576 (1 MiB) | 1 to 16777216 | The largest data of one call. More is *Server Limit Exceeded*: long data goes in pieces |
+| `max_streams` | 16 | 1 to 512 | How many long data may be half way at the same time |
+| `stream_idle_seconds` | 60 | 1 to 86400 | How long a long data waits for its next piece before the bridge forgets it |
+
+A file is taken from the folder of the configuration unless it starts at the
+root.
+
+```yaml
+plugin:
+  name: kmip
+  settings:
+    host: kms.example.com
+    server_ca_file: kms-ca.pem
+    certificate_file: bridge.pem
+    key_file: bridge.key
+    profile: cosmian_kms/5.30.0
+```
+
+## The connection
+
+**The certificate of the other server is checked always, and its name.** No
+setting turns it off, in a laboratory either. TLS is 1.2 or 1.3, whatever the
+two agree on, and the bridge shows its certificate.
+
+**The private key is in a file and nowhere else.** It is not in the settings,
+in a log or in an error. The material of a key goes through the memory of this
+server when a client registers it or gets it, and in no other operation. It is
+in no log either.
+
+**A certificate that is renewed needs no restart.** The files are read each
+time a connection is opened. Write the new ones in the same places, the key
+first with mode 0600. The connections that were open go on with the old one.
+
+### Who is trusted with what
+
+- **Give this server a user of its own in the other one**, which nobody else
+  uses, with the operations above and no more. It is the owner of every key.
+  The other server sees that user and never the client: who may do what is
+  decided here.
+- **Each request takes the number this server has in its audit trail**, in the
+  *Client Correlation Value* of KMIP. If the other server keeps it, the two
+  trails can be read together.
+- **Whoever can write the catalogue can swap the keys of two objects**: what
+  the catalogue has of a key is its identifier in the other server, and the
+  bridge does not ask each time whose it is.
+- **The administrator of the other server has the keys.** This server cannot
+  tell whether they are in hardware, and says *Off System* of them, and no
+  more.
+
+## What happens when
+
+| | The client is told | The bridge and the server |
+|---|---|---|
+| This server starts and the other one is not there | | It does not start, and says why. The unit of systemd does not start it again by itself: `Restart=on-failure`, in `systemctl edit kmipkit-server`, does |
+| One of the two certificates is not good, or ended | | The same. With TLS 1.3 the other server may just close the connection when it does not take ours: the message says so |
+| The other server goes away | *Protection Storage Unavailable* if it creates, *General Failure* if not. What only the catalogue answers goes on | The backend is down. No key is said to be gone |
+| It is back | | The next call opens a connection |
+| A certificate ends while this runs | As if it had gone away, when the open connections close | Write the new one in its place |
+| It closes a connection nobody used | Nothing | The next call opens another |
+| It does not answer | The same as if it had gone away, after `plugin.timeout_seconds` | The connection is thrown away: a late answer is not taken for another's |
+| **The answer to a change is lost** | *Protection Storage Unavailable*, or *General Failure* | Nobody knows whether it was done. The journal looks for the key by its name, and undoes or finishes ([`journal.md`](journal.md)) |
+| The answer to an *Encrypt*, a *Sign* or a *MAC* is lost | *General Failure* | Nothing changed. The client may ask again |
+| It makes a key that is not as asked | *Unsupported Cryptographic Parameters* | The key is destroyed there |
+| It makes a signature that is not as asked | The same | The signature is given to nobody |
+| Two keys have the name of a creation that was half way | | The journal destroys both |
+
+## What it answers when it refuses
+
+| Kind | When |
+|---|---|
+| `BadSettings` | The bridge does not open: settings that cannot be, a certificate that is not the one, an operation it needs and does not have |
+| `Unavailable` | It did not answer something that changes nothing, or nothing was sent |
+| `OutcomeUnknown` | A change was sent and its answer was not read. Or a call failed when it had already changed something |
+| `KeyNotFound` | It has no such key, or it is destroyed. Or the reference is not of this plugin |
+| `AlreadyExists` | A key has the name of the one to create |
+| `Denied` | *Permission Denied*, *Not Authorised*, or a key that is not for this use |
+| `WrongState` | *Wrong Key Lifecycle State* |
+| `NotExtractable` | The key may not leave it |
+| `UnsupportedParameters` | What it does not do, says that is wrong, or did in another way |
+| `BadParameters` | Parameters that cannot be, or long data that is not known, ended or waited too long |
+| `CryptoFailure` | The data did not decrypt |
+| `NoSpace` | *Server Limit Exceeded*, or `max_streams` long data are half way already |
+| `Internal` | A reason with no kind, or an answer the bridge does not understand |
+
+The detail, in the log of this server, has what the other one said.
+
+## Limits
+
+- **Each operation with a key is a round trip**, a creation is three at least,
+  and a pair four.
+- **To list the keys asks for all the identifiers for each page**, and then the
+  attributes of each key. It is for some thousands of keys. Only the checker
+  and the journal list.
+- **Opening a connection is not under the deadline of a call**: it takes
+  `connect_seconds` at most, for each address `host` has.
+- To decrypt in pieces with GCM or CCM is refused: KMIP gives the tag with the
+  first piece, and the contract with the last.
+
+## Its tests
+
+```sh
+cargo test -p kmipkit-plugin-kmip
+```
+
+needs nothing. Those against a server of others are ignored without one. They make keys and
+destroy them, and say so if one is left:
+
+```sh
+export KMIPKIT_BRIDGE_SETTINGS='{"host": "...", "server_ca_file": "...",
+    "certificate_file": "...", "key_file": "...", "profile": "..."}'
+cargo test -p kmipkit-plugin-kmip --test server -- --ignored --nocapture --test-threads=1
+```
+
+### With an ESKM
+
+By hand: it is a machine, and not in the continuous integration. The same
+command, with `"profile": "utimaco_eskm/8.54.9"` and a user of the ESKM that
+has no keys.
+
+**The check of the signatures is expected to fail with it**, where a digest is
+signed: the ESKM hashes again what it is given as a digest, and the bridge does
+not give a signature that is not the one it was asked for. Signing the data
+itself, whole, does not have that problem.

@@ -1,0 +1,26 @@
+[package]
+name = "kmipkit-plugin-kmip"
+description = "The KMIP bridge of KMIPKit-Server: keys that live in another KMIP server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+# All are in the build already (docs/decisions/0036-the-kmip-bridge.md). The
+# client of the other server is `kmipkit`, which the contract brings.
+[dependencies]
+kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+kmipkit-plugin-common = { path = "../kmipkit-plugin-common" }
+# Public keys, the format of a private one, and the check of every signature
+# the other server makes.
+openssl = "0.10"
+# Reads the settings, which the contract gives as JSON text.
+serde_json = "1"
+
+[dev-dependencies]
+kmipkit-plugin-check = { path = "../../contract/kmipkit-plugin-check" }
+
+[lints]
+workspace = true

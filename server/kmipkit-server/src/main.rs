@@ -228,9 +228,13 @@ struct Stderr;
 
 impl log::Log for Stderr {
     /// The lines of the server, and from its libraries only what is wrong:
-    /// theirs are written for their own users.
+    /// theirs are written for their own users. Of the client the KMIP
+    /// bridge is, nothing: each request the other server refuses is an error
+    /// for it, and the server says those with the number of the request.
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target().starts_with("kmipkit_server") || metadata.level() <= log::Level::Warn
+        let target = metadata.target();
+        let is_wrong = metadata.level() <= log::Level::Warn;
+        target.starts_with("kmipkit_server") || (is_wrong && target != kmipkit::logging::CLIENT)
     }
 
     fn log(&self, record: &log::Record<'_>) {

@@ -8,7 +8,7 @@ contract. The exact text of each rule is the documentation of the package
 **Contract 0.2 is contract 0.1 and five calls more**: creating a key pair,
 signing, verifying a signature, making a MAC and verifying one. It changes
 no call of 0.1. Contract 0.1 was closed when three backends passed the same
-checker: the fake backend in memory, Cosmian KMS through the spike bridge,
+checker: the fake backend in memory, Cosmian KMS through the [KMIP bridge](plugin-kmip.md),
 and SoftHSM through the [PKCS#11 plugin](plugin-pkcs11.md). A change to the contract takes a
 written decision in [`docs/decisions/`](decisions/README.md); that of 0.2 is
 [0032](decisions/0032-contract-0-2.md).

@@ -320,14 +320,16 @@ jobs:
         run: rustup toolchain install 1.94 --profile minimal
       - run: cargo +1.94 build --workspace --locked
 
-  # The spike bridge against a real KMIP server: Cosmian KMS in a container,
-  # started as KMIPKit starts it for its own verifications. The script of
-  # that commit of KMIPKit pins the image by its digest. Only the tests that
-  # need the server run here: the job `checks` runs the others.
+  # The KMIP bridge against a real KMIP server: Cosmian KMS in a container,
+  # started as KMIPKit starts it for its own verifications. Its script pins
+  # the image by its digest. Only the tests that need that server run here:
+  # the job `checks` runs the others.
   cosmian:
-    name: spike bridge / Cosmian KMS 5.30.0
+    name: KMIP bridge / Cosmian KMS 5.30.0
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -335,9 +337,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: garaguv/KMIPKit
-          ref: 960bb2e5521118bae3a589826212e1aa2f9421a9
+          ref: f5005f2412ee3b2ad98fcba6b331c5e2b922baf6
           path: kmipkit
-          sparse-checkout: verifications/cosmian
           persist-credentials: false
       - name: Install Rust
         run: |
@@ -346,18 +347,19 @@ jobs:
       - name: Start Cosmian KMS
         run: kmipkit/verifications/cosmian/start.sh "$RUNNER_TEMP/certs"
       # The script waits for the port, which answers before the server is
-      # ready for TLS.
+      # ready for TLS. The bridge refuses a key that others can read.
       - name: Wait for a TLS handshake
         run: |
-          timeout 60 sh -c 'until openssl s_client -connect 127.0.0.1:5696 -CAfile "$0/ca.crt" -cert "$0/client.crt" -key "$0/client.key" </dev/null >/dev/null 2>&1; do sleep 1; done' "$RUNNER_TEMP/certs"
-      - name: The checker of the contract, and the tests of the bridge
-        run: |
           certs="$RUNNER_TEMP/certs"
-          export KMIPKIT_BRIDGE_SETTINGS="{\"host\": \"127.0.0.1\", \"ca\": \"$certs/ca.crt\", \"cert\": \"$certs/client.crt\", \"key\": \"$certs/client.key\"}"
-          cargo test -p spike-bridge --locked --test server -- --ignored --nocapture --test-threads=1
-      - name: The server's log
+          install --mode 600 "$certs/client.key" "$RUNNER_TEMP/bridge.key"
+          timeout 60 sh -c 'until openssl s_client -connect 127.0.0.1:5696 -CAfile "$0/ca.crt" -cert "$0/client.crt" -key "$0/client.key" </dev/null >/dev/null 2>&1; do sleep 1; done' "$certs"
+          echo "KMIPKIT_BRIDGE_SETTINGS={\"host\": \"127.0.0.1\", \"server_ca_file\": \"$certs/ca.crt\", \"certificate_file\": \"$certs/client.crt\", \"key_file\": \"$RUNNER_TEMP/bridge.key\", \"profile\": \"cosmian_kms/5.30.0\"}" >> "$GITHUB_ENV"
+      - name: The checker of the contract, and the tests of the bridge
+        run: cargo test -p kmipkit-plugin-kmip --locked --test server -- --ignored --nocapture --test-threads=1
+      - name: The log of the server
         if: failure()
-        run: docker logs cosmian-kms 2>&1 | tail -200
+        run: |
+          docker logs cosmian-kms 2>&1 | tail -200
 
   # The PKCS#11 plugin against SoftHSM: the package of the distribution, and
   # a token made for the job in a folder of its own. SoftHSM is installed
