@@ -808,6 +808,23 @@ fn usage_limits_a_failed_use_took_are_not_given_back_by_an_undo() {
     assert_eq!(undone, [vec![Some("undo: Activate".to_owned())]]);
 }
 
+/// A piece that asks for more than is left is refused for its key, and its
+/// data goes on. A key with nothing left begins nothing, of no bytes either.
+#[test]
+fn usage_limits_refuse_a_piece_and_not_its_data_and_no_bytes_when_spent() {
+    let lab = lab();
+    let id = lab.key(vec![limits(10, UsageLimitsUnit::Byte)]);
+    let value = lab.begin("lab", &id).unwrap();
+    assert_eq!(lab.count_left(&id), Some(4));
+    let too_much = lab.encrypt(&more_to_encrypt(&id, &value, b"12345", false));
+    assert_eq!(too_much.unwrap_err(), ResultReason::PermissionDenied);
+    lab.encrypt(&more_to_encrypt(&id, &value, b"1234", true))
+        .unwrap();
+    assert_eq!(lab.count_left(&id), Some(0));
+    let nothing = lab.encrypt(&encrypt(&id, b""));
+    assert_eq!(nothing.unwrap_err(), ResultReason::PermissionDenied);
+}
+
 #[test]
 fn usage_limits_are_not_changed_once_they_are_used() {
     let lab = lab();

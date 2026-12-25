@@ -482,6 +482,14 @@ pub(super) fn no_such_stream() -> Refusal {
     refusal(ResultReason::InvalidCorrelationValue, why)
 }
 
+/// Not *Usage Limit Exceeded*: "If the allocation is unable to be
+/// obtained the operation SHALL return with a ... result reason of
+/// Permission Denied" (KMIP 2.1, section 6.1.17).
+fn not_that_much() -> Refusal {
+    let why = "the Usage Limits of the key do not allow that much";
+    refusal(ResultReason::PermissionDenied, why)
+}
+
 fn server_limit(why: &str) -> Refusal {
     refusal(ResultReason::ServerLimitExceeded, why)
 }
@@ -546,12 +554,23 @@ impl Core {
         // client has the permission its new state asks for.
         let ready = self.look(call, piece.id).and_then(|stored| {
             let (kept, special) = usable(call, &stored.object, piece.what)?;
-            let work = ready(&stored.object, &kept)?;
-            // Only what protects is limited (section 4.59).
+            // Only what protects is limited (section 4.59). Looked at
+            // before the long data is taken out of the table: a piece that
+            // asks for more than is left is refused for its key, and its
+            // data goes on. A key with nothing left begins nothing, of no
+            // bytes either. `allocate` decides, in its transaction.
             let units = match first!(kept, UsageLimits) {
-                Some(limits) if piece.what.protects() => units(&limits, piece)?,
+                Some(limits) if piece.what.protects() => {
+                    let units = units(&limits, piece)?;
+                    let left = limits.count.unwrap_or(limits.total);
+                    if units > left || (left <= 0 && piece.part.begins()) {
+                        return Err(not_that_much());
+                    }
+                    units
+                }
                 _ => 0,
             };
+            let work = ready(&stored.object, &kept)?;
             Ok((work, special, units))
         });
         let (work, special, units) = match ready {
@@ -677,13 +696,7 @@ impl Core {
             };
             let left = limits.count.unwrap_or(limits.total);
             let left = left.checked_sub(units).filter(|left| *left >= 0);
-            limits.count = Some(left.ok_or_else(|| {
-                // Not *Usage Limit Exceeded*: "If the allocation is unable
-                // to be obtained the operation SHALL return with a ...
-                // result reason of Permission Denied".
-                let why = "the Usage Limits of the key do not allow that much";
-                refusal(ResultReason::PermissionDenied, why)
-            })?);
+            limits.count = Some(left.ok_or_else(not_that_much)?);
             let changed = Given::LastChangeDate(attributes::now());
             for changed in [Given::UsageLimits(limits), changed] {
                 attributes::set(&mut object.attributes, &changed)?;
