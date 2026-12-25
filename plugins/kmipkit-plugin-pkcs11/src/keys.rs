@@ -593,16 +593,17 @@ fn rsa_public(n: BigNum, e: &[u8]) -> Result<Vec<u8>, ErrorStack> {
 
 /// The public key of a point. `CKA_EC_POINT` is a DER OCTET STRING with the
 /// point in it (PKCS#11 2.40, "Elliptic curve public key objects"), and
-/// there are tokens that give the point alone.
+/// there are tokens that give the point alone. The point is as ANSI X9.62
+/// writes it: its two numbers, or one and the sign of the other.
 fn ec_public(curve: Nid, bits: u32, point: &[u8]) -> Option<Vec<u8>> {
-    let whole = 1 + 2 * field_bytes(bits);
-    let point = match point.len() == whole {
-        true => point,
-        false => {
-            let inside = point.get(point.len().checked_sub(whole)?..)?;
-            (octet_string(inside) == point).then_some(inside)?
+    let field = field_bytes(bits);
+    let point = [1 + 2 * field, 1 + field].into_iter().find_map(|whole| {
+        if point.len() == whole {
+            return Some(point);
         }
-    };
+        let inside = point.get(point.len().checked_sub(whole)?..)?;
+        (octet_string(inside) == point).then_some(inside)
+    })?;
     let read = || -> Result<Vec<u8>, ErrorStack> {
         let group = EcGroup::from_curve_name(curve)?;
         let mut numbers = BigNumContext::new()?;
@@ -784,7 +785,21 @@ mod tests {
                     assert_eq!(point[0], 4);
                 }
             }
-            assert_eq!(seen(&read).unwrap().facts.public_key, Some(spki));
+            assert_eq!(seen(&read).unwrap().facts.public_key, Some(spki.clone()));
+
+            // With one number and the sign of the other, alone and in its
+            // OCTET STRING.
+            if let Ok(ec) = key.ec_key() {
+                let mut numbers = BigNumContext::new().unwrap();
+                let form = openssl::ec::PointConversionForm::COMPRESSED;
+                let point = ec.public_key().to_bytes(ec.group(), form, &mut numbers);
+                let point = point.unwrap();
+                let nid = ec.group().curve_name().unwrap();
+                for point in [point.clone(), octet_string(&point)] {
+                    let read = ec_public(nid, spec.length_bits, &point);
+                    assert_eq!(read, Some(spki.clone()));
+                }
+            }
 
             // Another key than the request says.
             let mut other = spec.clone();
