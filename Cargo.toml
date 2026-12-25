@@ -10,6 +10,7 @@ members = [
     "server/kmipkit-server-grpc",
     "server/kmipkit-server-postgres",
     "server/kmipkit-server",
+    "plugins/kmipkit-plugin-common",
     "plugins/kmipkit-plugin-software",
     "plugins/kmipkit-plugin-software-process",
     "spikes/spike-bridge",

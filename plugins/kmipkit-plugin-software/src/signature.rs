@@ -13,75 +13,26 @@
 
 use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::kmipkit::protocol::Enumerated;
-use kmipkit_plugin::kmipkit::protocol::attributes::{CryptographicParameters, Digest};
+use kmipkit_plugin::kmipkit::protocol::attributes::Digest;
 use kmipkit_plugin::kmipkit::spec::{
-    CryptographicAlgorithm, HashingAlgorithm, KeyFormatType, MaskGenerator, PaddingMethod,
-    RecommendedCurve, Tag,
+    CryptographicAlgorithm, HashingAlgorithm, KeyFormatType, RecommendedCurve, Tag,
 };
 use kmipkit_plugin::kmipkit::ttlv::{self, Ttlv, Value};
-use kmipkit_plugin::{BackendError, ErrorKind, KeyClass, KeySpec, ToSign};
+use kmipkit_plugin::{BackendError, ErrorKind, KeyClass, KeySpec};
+pub(crate) use kmipkit_plugin_common::signature::CURVES;
+use kmipkit_plugin_common::signature::{Plan, Scheme, spec_of};
 use openssl::ec::{EcGroup, EcKey};
 use openssl::error::ErrorStack;
-use openssl::hash::{Hasher, MessageDigest};
-use openssl::md::{Md, MdRef};
 use openssl::nid::Nid;
-use openssl::pkey::{HasPublic, Id, PKey, PKeyRef, Private, Public};
-use openssl::pkey_ctx::{PkeyCtx, PkeyCtxRef};
-use openssl::rsa::{Padding, Rsa};
-use openssl::sign::RsaPssSaltlen;
+use openssl::pkey::{Id, PKey, Private};
+use openssl::pkey_ctx::PkeyCtx;
+use openssl::rsa::Rsa;
 
 use crate::error;
 
 /// The RSA keys the plugin makes, in bits. Above 4096 the time to find the
 /// primes is of tens of seconds.
 pub(crate) const RSA_MADE: [u32; 3] = [2048, 3072, 4096];
-/// The RSA keys that sign, and those that verify.
-const RSA_SIGNS: std::ops::RangeInclusive<u32> = 2048..=8192;
-const RSA_VERIFIES: std::ops::RangeInclusive<u32> = 1024..=8192;
-
-/// The curves of the plugin: those of NIST that KMIP names, from 128 bits
-/// of strength.
-pub(crate) const CURVES: [(RecommendedCurve, Nid, u32); 3] = [
-    (RecommendedCurve::P256, Nid::X9_62_PRIME256V1, 256),
-    (RecommendedCurve::P384, Nid::SECP384R1, 384),
-    (RecommendedCurve::P521, Nid::SECP521R1, 521),
-];
-
-/// A hash, for OpenSSL: its two libraries of them, and its bytes.
-type Hash = (
-    HashingAlgorithm,
-    fn() -> MessageDigest,
-    fn() -> &'static MdRef,
-    usize,
-);
-const HASHES: [Hash; 5] = [
-    (HashingAlgorithm::Sha1, MessageDigest::sha1, Md::sha1, 20),
-    (
-        HashingAlgorithm::Sha224,
-        MessageDigest::sha224,
-        Md::sha224,
-        28,
-    ),
-    (
-        HashingAlgorithm::Sha256,
-        MessageDigest::sha256,
-        Md::sha256,
-        32,
-    ),
-    (
-        HashingAlgorithm::Sha384,
-        MessageDigest::sha384,
-        Md::sha384,
-        48,
-    ),
-    (
-        HashingAlgorithm::Sha512,
-        MessageDigest::sha512,
-        Md::sha512,
-        64,
-    ),
-];
-
 fn unsupported(detail: impl Into<String>) -> BackendError {
     error(ErrorKind::UnsupportedParameters, detail)
 }
@@ -96,13 +47,6 @@ fn failed(_: ErrorStack) -> BackendError {
 }
 
 // --- The keys -----------------------------------------------------------------
-
-/// The curve of a key, if it is one of the plugin's.
-fn curve_of<T: HasPublic>(key: &PKeyRef<T>) -> Option<RecommendedCurve> {
-    let nid = key.ec_key().ok()?.group().curve_name()?;
-    let curve = CURVES.iter().find(|(_, known, _)| *known == nid)?;
-    Some(curve.0)
-}
 
 /// A private key, read by OpenSSL from the PKCS#8 of the contract.
 pub(crate) struct PrivateKey {
@@ -127,14 +71,14 @@ impl PrivateKey {
     }
 
     fn of(key: PKey<Private>) -> Option<PrivateKey> {
-        let (algorithm, curve) = match key.id() {
-            Id::RSA => (CryptographicAlgorithm::Rsa, None),
-            Id::DSA => (CryptographicAlgorithm::Dsa, None),
-            Id::EC => (CryptographicAlgorithm::Ec, Some(curve_of(&key)?)),
-            _ => return None,
+        let spec = match key.id() {
+            Id::DSA => KeySpec::new(
+                KeyClass::Private,
+                Some(CryptographicAlgorithm::Dsa.into()),
+                key.bits(),
+            ),
+            _ => spec_of(&key)?,
         };
-        let mut spec = KeySpec::new(KeyClass::Private, Some(algorithm.into()), key.bits());
-        spec.curve = curve.map(Enumerated::Known);
         Some(PrivateKey { key, spec })
     }
 
@@ -164,9 +108,23 @@ impl PrivateKey {
         Ok(Secret::new(pkcs8))
     }
 
-    /// How a request signs with it.
-    pub(crate) fn plan(&self, parameters: &CryptographicParameters) -> Result<Plan, BackendError> {
-        Plan::of(&self.key, parameters, true)
+    /// Signs a digest.
+    pub(crate) fn sign(&self, plan: &Plan, digest: &[u8]) -> Result<Vec<u8>, BackendError> {
+        let mask = match plan.scheme {
+            Scheme::Pss { mask, .. } => mask.unwrap_or(plan.hash),
+            _ => plan.hash,
+        };
+        let mut signature = Vec::new();
+        PkeyCtx::new(&self.key)
+            .and_then(|mut ctx| {
+                ctx.sign_init()?;
+                plan.set(&mut ctx, mask)?;
+                ctx.sign_to_vec(digest, &mut signature)
+            })
+            // The key and each parameter are good by themselves: what is
+            // left is a salt that does not fit in the key with the digest.
+            .map_err(|_| bad("OpenSSL does not sign so: the salt may be too long for the key"))?;
+        Ok(signature)
     }
 
     pub(crate) fn said(&self) -> Result<Said, BackendError> {
@@ -216,188 +174,4 @@ impl PrivateKey {
 
 fn not_made(spec: &KeySpec) -> BackendError {
     unsupported(format!("the plugin makes no pair like {spec:?}"))
-}
-
-/// The public key of a request that verifies.
-pub(crate) fn public_key(spki: &[u8]) -> Result<PKey<Public>, BackendError> {
-    PKey::public_key_from_der(spki).map_err(|_| bad("the public key is not one"))
-}
-
-// --- How to sign --------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-enum Scheme {
-    Pkcs1,
-    /// The hashes the mask may have, and the salt, if they are said.
-    Pss {
-        mask: Option<Hash>,
-        salt: Option<i32>,
-    },
-    Ecdsa,
-}
-
-/// The parameters of a request, checked against the key.
-#[derive(Clone, Copy)]
-pub(crate) struct Plan {
-    hash: Hash,
-    scheme: Scheme,
-}
-
-/// The hash a field names. SHA-1 is taken where it does not sign.
-fn hash_of(named: Option<Enumerated<HashingAlgorithm>>, sha1: bool) -> Result<Hash, BackendError> {
-    let named = named.ok_or_else(|| bad("a signature needs a Hashing Algorithm"))?;
-    let known = |hash: &&Hash| named == hash.0 && (sha1 || hash.0 != HashingAlgorithm::Sha1);
-    HASHES
-        .iter()
-        .find(known)
-        .copied()
-        .ok_or_else(|| unsupported(format!("the plugin does not do this with {named}")))
-}
-
-impl Plan {
-    /// How a request signs, or verifies, with this key.
-    pub(crate) fn of<T: HasPublic>(
-        key: &PKeyRef<T>,
-        parameters: &CryptographicParameters,
-        signs: bool,
-    ) -> Result<Plan, BackendError> {
-        let algorithm = match key.id() {
-            Id::RSA => CryptographicAlgorithm::Rsa,
-            Id::EC if curve_of(key).is_some() => CryptographicAlgorithm::Ec,
-            _ => return Err(unsupported("the plugin does not sign with a key like this")),
-        };
-        if !parameters
-            .cryptographic_algorithm
-            .is_some_and(|named| named == algorithm)
-        {
-            return Err(bad("the parameters name another algorithm than the key's"));
-        }
-        let hash = hash_of(parameters.hashing_algorithm, !signs)?;
-        if algorithm == CryptographicAlgorithm::Ec {
-            let scheme = Scheme::Ecdsa;
-            return Ok(Plan { hash, scheme });
-        }
-        let sizes = if signs { RSA_SIGNS } else { RSA_VERIFIES };
-        if !sizes.contains(&key.bits()) {
-            return Err(unsupported(format!(
-                "an RSA key of {} bits: the plugin does this with {} to {}",
-                key.bits(),
-                sizes.start(),
-                sizes.end()
-            )));
-        }
-        let padding = parameters
-            .padding_method
-            .ok_or_else(|| bad("a signature of RSA needs a Padding Method"))?;
-        let scheme = match padding.known() {
-            Some(PaddingMethod::Pkcs1V1_5) => Scheme::Pkcs1,
-            Some(PaddingMethod::Pss) => {
-                if !parameters
-                    .mask_generator
-                    .is_some_and(|named| named == MaskGenerator::Mgf1)
-                {
-                    return Err(unsupported("the plugin makes the mask of PSS with MGF1"));
-                }
-                let named = parameters.mask_generator_hashing_algorithm;
-                let mask = named
-                    .map(|named| hash_of(Some(named), !signs))
-                    .transpose()?;
-                let salt = parameters.salt_length;
-                if salt.is_some_and(|salt| salt < 0) {
-                    return Err(bad("the Salt Length is not a number of bytes"));
-                }
-                if signs && (mask.is_none() || salt.is_none()) {
-                    return Err(bad("PSS signs with a mask and a salt that are said"));
-                }
-                Scheme::Pss { mask, salt }
-            }
-            _ => return Err(unsupported("the plugin signs with PKCS#1 v1.5 or PSS")),
-        };
-        Ok(Plan { hash, scheme })
-    }
-
-    /// The digest to sign, of whole data or already made.
-    pub(crate) fn digest(&self, input: ToSign<'_>) -> Result<Vec<u8>, BackendError> {
-        match input {
-            ToSign::Data(data) => {
-                let digest = openssl::hash::hash((self.hash.1)(), data);
-                digest.map(|digest| digest.to_vec()).map_err(failed)
-            }
-            ToSign::Digest(digest) if digest.len() == self.hash.3 => Ok(digest.to_vec()),
-            ToSign::Digest(digest) => Err(bad(format!(
-                "a digest of {} bytes, and {:?} has {}",
-                digest.len(),
-                self.hash.0,
-                self.hash.3
-            ))),
-        }
-    }
-
-    /// Begins to hash long data.
-    pub(crate) fn hasher(&self) -> Result<Hasher, BackendError> {
-        Hasher::new((self.hash.1)()).map_err(failed)
-    }
-
-    fn set<T>(&self, ctx: &mut PkeyCtxRef<T>, mask: Hash) -> Result<(), ErrorStack> {
-        ctx.set_signature_md((self.hash.2)())?;
-        match self.scheme {
-            Scheme::Ecdsa => Ok(()),
-            Scheme::Pkcs1 => ctx.set_rsa_padding(Padding::PKCS1),
-            Scheme::Pss { salt, .. } => {
-                ctx.set_rsa_padding(Padding::PKCS1_PSS)?;
-                ctx.set_rsa_mgf1_md((mask.2)())?;
-                // Where nobody said it, to verify, OpenSSL reads the length
-                // in the signature.
-                let salt = salt.map_or(RsaPssSaltlen::MAXIMUM_LENGTH, RsaPssSaltlen::custom);
-                ctx.set_rsa_pss_saltlen(salt)
-            }
-        }
-    }
-
-    /// Signs a digest.
-    pub(crate) fn sign(&self, key: &PrivateKey, digest: &[u8]) -> Result<Vec<u8>, BackendError> {
-        let mask = match self.scheme {
-            Scheme::Pss { mask, .. } => mask.unwrap_or(self.hash),
-            _ => self.hash,
-        };
-        let mut signature = Vec::new();
-        PkeyCtx::new(&key.key)
-            .and_then(|mut ctx| {
-                ctx.sign_init()?;
-                self.set(&mut ctx, mask)?;
-                ctx.sign_to_vec(digest, &mut signature)
-            })
-            // The key and each parameter are good by themselves: what is
-            // left is a salt that does not fit in the key with the digest.
-            .map_err(|_| bad("OpenSSL does not sign so: the salt may be too long for the key"))?;
-        Ok(signature)
-    }
-
-    /// Whether this is the signature of a digest. What OpenSSL cannot read
-    /// as a signature is a wrong one.
-    pub(crate) fn verify(
-        &self,
-        key: &PKeyRef<Public>,
-        digest: &[u8],
-        signature: &[u8],
-    ) -> Result<bool, BackendError> {
-        // The mask nobody said is that of the data or, by the default of
-        // KMIP (2.1, table 59), of SHA-1.
-        let masks: &[Hash] = match &self.scheme {
-            Scheme::Pss { mask: None, .. } => &[self.hash, HASHES[0]],
-            Scheme::Pss {
-                mask: Some(mask), ..
-            } => std::slice::from_ref(mask),
-            _ => std::slice::from_ref(&self.hash),
-        };
-        for mask in masks {
-            let mut ctx = PkeyCtx::new(key).map_err(failed)?;
-            ctx.verify_init().map_err(failed)?;
-            self.set(&mut ctx, *mask).map_err(failed)?;
-            if ctx.verify(digest, signature).unwrap_or(false) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
 }

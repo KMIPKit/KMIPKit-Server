@@ -12,6 +12,7 @@ publish = false
 # the three are in the build already, through kmipkit and xtask.
 [dependencies]
 kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+kmipkit-plugin-common = { path = "../kmipkit-plugin-common" }
 # All the cryptography: the seal of a reference, the ciphers, the random
 # numbers.
 openssl = "0.10"

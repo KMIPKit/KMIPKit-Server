@@ -81,8 +81,6 @@ mod seal;
 mod settings;
 mod signature;
 
-use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use kmipkit_plugin::kmipkit::Secret;
@@ -94,14 +92,15 @@ use kmipkit_plugin::{
     Backend, BackendError, Call, Capabilities, Config, Context, CreateKey, Created, Crypt, Crypted,
     Destroyed, ErrorKind, Health, ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Mac, Maced,
     Material, MaterialForm, ObjectId, Plugin, PluginInfo, Sign, Signed, Step, Storage, StreamRef,
-    Support, ToSign, Verified, Verify, VerifyMac, checked,
+    Support, Verified, Verify, VerifyMac, checked,
 };
-use openssl::hash::Hasher;
+use kmipkit_plugin_common::signature::{self as signatures, Hashed, Hashing, Input, Plan};
+use kmipkit_plugin_common::streams::{Streams, other_use};
 use zeroize::Zeroizing;
 
 use master::MasterKeys;
 use seal::Opened;
-use signature::{Plan, PrivateKey};
+use signature::PrivateKey;
 
 pub use master::create_master_key_file;
 pub use settings::{MasterKeyFile, Settings};
@@ -143,17 +142,13 @@ pub fn open(settings: &Settings) -> Result<Box<dyn Backend>, BackendError> {
     Ok(checked(Box::new(SoftwareBackend {
         keys: MasterKeys::load(settings)?,
         settings: settings.clone(),
-        streams: Mutex::new(HashMap::new()),
+        streams: Streams::new(settings.max_streams, settings.stream_idle),
     })))
 }
 
 fn error(kind: ErrorKind, detail: impl Into<String>) -> BackendError {
     BackendError::new(kind, detail)
 }
-
-/// The bytes of the reference of a long data in pieces: random, so that
-/// nobody continues the long data of another.
-const STREAM_REF: usize = 16;
 
 /// The private keys the plugin keeps: those the server converts to and
 /// from the formats of KMIP.
@@ -163,23 +158,30 @@ const PRIVATE: [CryptographicAlgorithm; 3] = [
     CryptographicAlgorithm::Dsa,
 ];
 
-/// Long data between two of its pieces.
-struct Stream {
-    work: Work,
-    /// The key it began with: the identifier of its object, or the public
-    /// key itself of a signature that is verified.
-    of: Vec<u8>,
-    /// When its last piece came.
-    touched: Instant,
-}
-
 /// What is done with long data.
 enum Work {
     Crypt(cipher::Work),
-    Sign(Plan, Hasher),
-    Verify(Plan, Hasher),
+    /// Signed, or its signature verified.
+    Hash(Hashing),
     Mac(mac::Mac),
     VerifyMac(mac::Mac),
+}
+
+impl From<Hashing> for Work {
+    fn from(hashing: Hashing) -> Work {
+        Work::Hash(hashing)
+    }
+}
+
+impl TryFrom<Work> for Hashing {
+    type Error = ();
+
+    fn try_from(work: Work) -> Result<Hashing, ()> {
+        match work {
+            Work::Hash(hashing) => Ok(hashing),
+            _ => Err(()),
+        }
+    }
 }
 
 /// How far a piece of what is MACed takes it.
@@ -189,17 +191,10 @@ enum Macced {
     All(Zeroizing<Vec<u8>>),
 }
 
-/// How far a piece of what is signed takes it.
-enum Hashed {
-    More(StreamRef),
-    /// The digest, at the end.
-    All(Plan, Vec<u8>),
-}
-
 struct SoftwareBackend {
     keys: MasterKeys,
     settings: Settings,
-    streams: Mutex<HashMap<[u8; STREAM_REF], Stream>>,
+    streams: Streams<Work>,
 }
 
 impl SoftwareBackend {
@@ -254,110 +249,6 @@ impl SoftwareBackend {
         seal::open(&self.keys, id, key)
     }
 
-    /// The table of long data, with what waited too long forgotten. A
-    /// panic elsewhere must not take the table with it.
-    fn streams(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; STREAM_REF], Stream>> {
-        let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-        let idle = self.settings.stream_idle;
-        streams.retain(|_, stream| stream.touched.elapsed() < idle);
-        streams
-    }
-
-    /// Takes long data out of the table, to go on with it. It is put back
-    /// if its piece ends well: a piece that is refused ends the long data.
-    /// Its caller looks at what was being done with it ([`other_use`]).
-    fn take(
-        &self,
-        stream: &StreamRef,
-        of: &[u8],
-    ) -> Result<([u8; STREAM_REF], Work), BackendError> {
-        let gone = || {
-            error(
-                ErrorKind::BadParameters,
-                "no long data has this reference: it ended, it waited too long, or it never began",
-            )
-        };
-        let name = <[u8; STREAM_REF]>::try_from(stream.0.as_slice()).map_err(|_| gone())?;
-        let stream = self.streams().remove(&name).ok_or_else(gone)?;
-        match stream.of == of {
-            true => Ok((name, stream.work)),
-            false => Err(other_use()),
-        }
-    }
-
-    /// Puts long data in the table, under a new name if it has none.
-    fn put(
-        &self,
-        name: Option<[u8; STREAM_REF]>,
-        of: &[u8],
-        work: Work,
-    ) -> Result<StreamRef, BackendError> {
-        let mut streams = self.streams();
-        let name = match name {
-            Some(name) => name,
-            None if streams.len() >= self.settings.max_streams as usize => {
-                return Err(error(
-                    ErrorKind::NoSpace,
-                    format!(
-                        "{} long data are half way already, the most the settings allow",
-                        streams.len()
-                    ),
-                ));
-            }
-            None => {
-                let mut name = [0; STREAM_REF];
-                openssl::rand::rand_bytes(&mut name)
-                    .map_err(|_| error(ErrorKind::Internal, "OpenSSL gave no random bytes"))?;
-                name
-            }
-        };
-        let stream = Stream {
-            work,
-            of: of.to_vec(),
-            touched: Instant::now(),
-        };
-        streams.insert(name, stream);
-        Ok(StreamRef(name.to_vec()))
-    }
-
-    /// Hashes what is signed, or what a signature is of. `plan` is how the
-    /// parameters of the request say it, for a request that begins: long
-    /// data goes on as it began.
-    fn hashed(
-        &self,
-        of: &[u8],
-        signs: bool,
-        step: &Step,
-        input: ToSign<'_>,
-        plan: Plan,
-    ) -> Result<Hashed, BackendError> {
-        let (name, plan, mut hasher) = match step {
-            Step::Whole => return Ok(Hashed::All(plan, plan.digest(input)?)),
-            Step::Begin => (None, plan, plan.hasher()?),
-            Step::Continue(stream) | Step::Finish(stream) => {
-                let (name, work) = self.take(stream, of)?;
-                match (work, signs) {
-                    (Work::Sign(plan, hasher), true) | (Work::Verify(plan, hasher), false) => {
-                        (Some(name), plan, hasher)
-                    }
-                    _ => return Err(other_use()),
-                }
-            }
-        };
-        let failed = |_| error(ErrorKind::Internal, "OpenSSL did not hash the data");
-        // `checked` has seen that long data is not a digest.
-        hasher.update(input.bytes()).map_err(failed)?;
-        if matches!(step, Step::Finish(_)) {
-            let digest = hasher.finish().map_err(failed)?;
-            return Ok(Hashed::All(plan, digest.to_vec()));
-        }
-        let work = match signs {
-            true => Work::Sign(plan, hasher),
-            false => Work::Verify(plan, hasher),
-        };
-        self.put(name, of, work).map(Hashed::More)
-    }
-
     /// Makes the MAC of the data, to give it or to compare it.
     fn macced(
         &self,
@@ -377,7 +268,7 @@ impl SoftwareBackend {
                 (None, begun)
             }
             Step::Continue(stream) | Step::Finish(stream) => {
-                let (name, work) = self.take(stream, of)?;
+                let (name, work) = self.streams.take(stream, of)?;
                 match (work, makes) {
                     (Work::Mac(mac), true) | (Work::VerifyMac(mac), false) => (Some(name), mac),
                     _ => return Err(other_use()),
@@ -392,7 +283,7 @@ impl SoftwareBackend {
             true => Work::Mac(mac),
             false => Work::VerifyMac(mac),
         };
-        self.put(name, of, work).map(Macced::More)
+        self.streams.put(name, of, work).map(Macced::More)
     }
 }
 
@@ -400,13 +291,6 @@ impl SoftwareBackend {
 /// it.
 fn key_bytes(spec: &KeySpec) -> Option<usize> {
     cipher::key_bytes(spec).or_else(|| mac::key_bytes(spec))
-}
-
-fn other_use() -> BackendError {
-    error(
-        ErrorKind::BadParameters,
-        "the long data began with another key, or to do something else",
-    )
 }
 
 /// The private key of a reference, which this plugin read before it kept
@@ -613,7 +497,7 @@ impl Backend for SoftwareBackend {
             Ok::<_, BackendError>((work, plan.chosen))
         };
         let go_on = |stream| {
-            let (name, work) = self.take(stream, of)?;
+            let (name, work) = self.streams.take(stream, of)?;
             let Work::Crypt(work) = work else {
                 return Err(other_use());
             };
@@ -640,13 +524,13 @@ impl Backend for SoftwareBackend {
                 let (mut work, chosen) = begin()?;
                 let mut crypted = Crypted::new(work.piece(req)?);
                 crypted.iv = chosen;
-                crypted.stream = Some(self.put(None, of, Work::Crypt(work))?);
+                crypted.stream = Some(self.streams.put(None, of, Work::Crypt(work))?);
                 Ok(crypted)
             }
             Step::Continue(stream) => {
                 let (name, mut work) = go_on(stream)?;
                 let mut crypted = Crypted::new(work.piece(req)?);
-                crypted.stream = Some(self.put(Some(name), of, Work::Crypt(work))?);
+                crypted.stream = Some(self.streams.put(Some(name), of, Work::Crypt(work))?);
                 Ok(crypted)
             }
             Step::Finish(stream) => {
@@ -675,25 +559,25 @@ impl Backend for SoftwareBackend {
             ));
         }
         let key = private_key(&opened.material)?;
-        let plan = key.plan(req.parameters)?;
-        match self.hashed(id.0.as_bytes(), true, &req.step, req.input, plan)? {
+        let hashed = signatures::hashed(
+            &self.streams,
+            &Input {
+                of: id.0.as_bytes(),
+                signs: true,
+                step: &req.step,
+                input: req.input,
+                plan: Plan::of(&key.spec, req.parameters, true)?,
+            },
+        )?;
+        match hashed {
             Hashed::More(stream) => Ok(Signed::more(stream)),
-            Hashed::All(plan, digest) => Ok(Signed::new(plan.sign(&key, &digest)?)),
+            Hashed::All(plan, digest) => Ok(Signed::new(key.sign(&plan, &digest)?)),
         }
     }
 
     fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
         self.enter(ctx)?;
-        let key = signature::public_key(req.public_key)?;
-        let plan = Plan::of(&key, req.parameters, false)?;
-        match self.hashed(req.public_key, false, &req.step, req.input, plan)? {
-            Hashed::More(stream) => Ok(Verified::more(stream)),
-            Hashed::All(plan, digest) => {
-                // `checked` has seen that it is there.
-                let signature = req.signature.unwrap_or_default();
-                Ok(Verified::new(plan.verify(&key, &digest, signature)?))
-            }
-        }
+        signatures::verify(&self.streams, req)
     }
 
     fn mac(

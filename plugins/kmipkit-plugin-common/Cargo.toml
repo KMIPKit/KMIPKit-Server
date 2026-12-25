@@ -1,0 +1,18 @@
+[package]
+name = "kmipkit-plugin-common"
+description = "What the plugins of KMIPKit-Server share: signatures checked and verified with OpenSSL, and long data in pieces."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+# Both are in the build already (decision 0016).
+[dependencies]
+kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+# Hashes, public keys, and the verification of a signature.
+openssl = "0.10"
+
+[lints]
+workspace = true
