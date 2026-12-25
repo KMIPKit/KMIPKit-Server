@@ -42,3 +42,4 @@ record supersedes the old one and both stay.
 | [0034](0034-macs.md) | MACs | Accepted |
 | [0035](0035-the-pkcs11-plugin.md) | The PKCS#11 plugin | Accepted |
 | [0036](0036-the-kmip-bridge.md) | The KMIP bridge | Accepted |
+| [0040](0040-every-promise-has-a-check-or-a-reason.md) | Every promise has a check, or a reason | Accepted |
