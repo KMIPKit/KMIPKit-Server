@@ -601,7 +601,16 @@ pub fn started(
     backend: Arc<dyn Backend>,
     settings: &Settings,
 ) -> (Arc<FailingStore>, Cuts, Arc<Core>, Desk) {
-    let store = Arc::new(FailingStore::new(Box::new(catalogue.open("fake").unwrap())));
+    started_on(catalogue.open("fake").unwrap(), backend, settings)
+}
+
+/// The same, on a catalogue that is reached in another way.
+pub fn started_on(
+    catalogue: impl Store + 'static,
+    backend: Arc<dyn Backend>,
+    settings: &Settings,
+) -> (Arc<FailingStore>, Cuts, Arc<Core>, Desk) {
+    let store = Arc::new(FailingStore::new(Box::new(catalogue)));
     let (backend, cuts) = FailingBackend::new(backend);
     let shared: Box<dyn Store> = Box::new(Arc::clone(&store));
     let core = Arc::new(Core::new(

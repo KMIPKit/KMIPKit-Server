@@ -11,8 +11,11 @@
 
 mod lab;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use kmipkit_server_postgres::PgStore;
 use lab::*;
 
 // --- When nothing fails --------------------------------------------------------
@@ -725,6 +728,65 @@ fn a_write_on_a_row_of_the_journal_waits_for_the_transaction_that_has_it() {
             );
         }
     }
+}
+
+/// PostgreSQL through a relay that cuts the connection of the commit number
+/// `cut` once the commit is on its way: its answer never arrives. Gives its
+/// port.
+fn cutting_the_commit(to: (String, u16), cut: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let commits = Arc::new(AtomicUsize::new(0));
+    // It ends with the tests.
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, mut server) = (client.unwrap(), TcpStream::connect(&to).unwrap());
+            let mut answers = (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut answers.0, &mut answers.1));
+            let commits = Arc::clone(&commits);
+            std::thread::spawn(move || {
+                let mut bytes = [0; 65536];
+                while let Ok(read @ 1..) = client.read(&mut bytes) {
+                    server.write_all(&bytes[..read]).unwrap();
+                    if bytes[..read].windows(6).any(|word| word == b"COMMIT")
+                        && commits.fetch_add(1, Ordering::SeqCst) + 1 == cut
+                    {
+                        break;
+                    }
+                }
+                client.shutdown(Shutdown::Both).ok();
+            });
+        }
+    });
+    port
+}
+
+/// The catalogue is still at the commit when the connection is lost, and
+/// saves it later. To read at once would say "not saved", and destroy the
+/// key of an object that then exists.
+#[test]
+fn a_commit_that_lands_late_is_waited_for() {
+    let mut lab = Lab::new();
+    // The commit of an object takes a while.
+    let slow = "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql \
+                AS $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$; \
+                CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON objects \
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow()";
+    lab.catalogue.client().batch_execute(slow).unwrap();
+    // The first commit of the server is that of the intention, and the
+    // second that of the object.
+    let mut config = lab.catalogue.config().clone();
+    config.port = cutting_the_commit((config.host.clone(), config.port), 2);
+    let catalogue = PgStore::open(&config, "fake").unwrap();
+    let (store, cuts, core, desk) = started_on(catalogue, lab.truth.clone(), &lab.settings);
+    (lab.store, lab.cuts, lab.core, lab.desk) = (store, cuts, core, desk);
+
+    let asked = Instant::now();
+    let key = lab.create().unwrap();
+    assert!(asked.elapsed() >= Duration::from_secs(1), "it was cut");
+    assert_eq!(lab.objects(), [(key, State::PreActive, true)]);
+    assert_eq!(lab.phases(), ["done"]);
+    lab.settled();
 }
 
 // --- Create: the three kinds of plugin -----------------------------------------
