@@ -299,7 +299,7 @@ plugin:
 | The device fails, or the session is closed, while it creates or destroys | *Protection Storage Unavailable*, or *General Failure* | Nobody knows. The journal looks for the key by its label, and undoes or finishes ([`journal.md`](journal.md)). Of a pair that was cut between its two objects it finds the one that is left, the public one too ([decision 0050](decisions/0050-what-is-left-of-a-pair-in-a-token.md)) |
 | A key is destroyed with another tool | *Encrypt* and the others are *Key Value Not Present*, and *Destroy* works | The catalogue has its object until somebody destroys it |
 | Its uses are changed with another tool | *Permission Denied* for what it lost | The token applies them, and the server what the catalogue says: both |
-| Two keys have one label and one `CKA_ID` | *General Failure* | The plugin does not choose |
+| Two keys have one label and one `CKA_ID` | *General Failure* | The plugin does not choose. A list of the keys of the token may show only one of them |
 | The library crashes | As any plugin that falls | systemd starts the plugin again, and the journal settles what was under way |
 | The library hangs | As any plugin that does not answer, after `plugin.timeout_seconds` | The call cannot be cut: `systemctl restart kmipkit-plugin-pkcs11`, which kills it after 90 seconds |
 | There are no more sessions, or the token is full | *Server Limit Exceeded* if the token says that it is full | With no more sessions the next call looks for the token again, as when it is put in again |

@@ -256,8 +256,9 @@ fn undo(session: &Session, objects: &[ObjectHandle], failed: BackendError) -> Ba
     }
 }
 
-/// The place of a key in a list: of its class, `CKA_ID` and label, which
-/// together tell two keys apart. It is a hash because a label may be longer
+/// The place of a key in a list: of its class, its type, its `CKA_ID` and
+/// its label, which are what the plugin looks for a key by. It is a hash
+/// because a label may be longer
 /// than a cursor. `None`: destroyed since the search, which a token with
 /// many keys cannot be asked again for; but not if the login ended, when
 /// every key looks so.
@@ -267,21 +268,37 @@ fn place(
     handle: ObjectHandle,
 ) -> Result<Option<[u8; 32]>, BackendError> {
     use cryptoki::object::AttributeType as T;
-    let said = match session.get_attributes(handle, &[T::Id, T::Label]) {
+    let said = match session.get_attributes(handle, &[T::KeyType, T::Id, T::Label]) {
         Ok(said) => said,
         Err(Error::Pkcs11(RvError::ObjectHandleInvalid, _)) => {
             return logged_in(session).map(|()| None);
         }
         Err(failed) => return Err(read(failed)),
     };
+    Ok(Some(placed(class, &said)))
+}
+
+/// The hash of what was read of a key for its place. Each part says what it
+/// is: a `CKA_ID` is not read as a label, in a key that has only one.
+///
+/// shortcut: two keys with one class, type, `CKA_ID` and label have one
+/// place, and at the edge of a page the second is not listed. The plugin
+/// uses neither (`handle`); to list both, the cursor needs how many of a
+/// place were given.
+fn placed(class: usize, said: &[Attribute]) -> [u8; 32] {
     let mut bytes = vec![class as u8];
     for attribute in said {
-        if let Attribute::Id(value) | Attribute::Label(value) = attribute {
-            bytes.extend(value.len().to_be_bytes());
-            bytes.extend(value);
-        }
+        let (part, value) = match attribute {
+            Attribute::KeyType(kind) => (1, kind.to_be_bytes().to_vec()),
+            Attribute::Id(value) => (2, value.clone()),
+            Attribute::Label(value) => (3, value.clone()),
+            _ => continue,
+        };
+        bytes.push(part);
+        bytes.extend(value.len().to_be_bytes());
+        bytes.extend(value);
     }
-    Ok(Some(openssl::sha::sha256(&bytes)))
+    openssl::sha::sha256(&bytes)
 }
 
 impl Pkcs11Backend {
@@ -833,5 +850,32 @@ impl Backend for Pkcs11Backend {
             let keys = labelled(session, id)?;
             Ok(keys.into_iter().map(|key| self.as_found(key)).collect())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cryptoki::object::KeyType;
+
+    use super::*;
+
+    #[test]
+    fn two_keys_the_plugin_tells_apart_have_two_places_in_a_list() {
+        let same = || b"same".to_vec();
+        let (aes, des3) = (KeyType::AES, KeyType::DES3);
+        let whole = |kind| {
+            [
+                Attribute::KeyType(kind),
+                Attribute::Id(same()),
+                Attribute::Label(same()),
+            ]
+        };
+        assert_eq!(placed(0, &whole(aes)), placed(0, &whole(aes)));
+        assert_ne!(placed(0, &whole(aes)), placed(0, &whole(des3)));
+        assert_ne!(placed(0, &whole(aes)), placed(1, &whole(aes)));
+        // One has only a `CKA_ID`, and the other only a label that is equal.
+        let named = [Attribute::KeyType(aes), Attribute::Id(same())];
+        let labelled = [Attribute::KeyType(aes), Attribute::Label(same())];
+        assert_ne!(placed(0, &named), placed(0, &labelled));
     }
 }
