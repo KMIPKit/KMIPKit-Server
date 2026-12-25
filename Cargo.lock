@@ -546,6 +546,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmipkit-plugin-pkcs11"
+version = "0.1.0"
+dependencies = [
+ "cryptoki",
+ "kmipkit-plugin",
+ "kmipkit-plugin-check",
+ "kmipkit-plugin-common",
+ "kmipkit-plugin-process",
+ "log",
+ "openssl",
+ "rustix",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "kmipkit-plugin-process"
 version = "0.1.0"
 dependencies = [
@@ -1336,17 +1352,6 @@ version = "0.1.0"
 dependencies = [
  "kmipkit-plugin",
  "kmipkit-plugin-check",
- "serde_json",
-]
-
-[[package]]
-name = "spike-softhsm"
-version = "0.1.0"
-dependencies = [
- "cryptoki",
- "kmipkit-plugin",
- "kmipkit-plugin-check",
- "openssl",
  "serde_json",
 ]
 
