@@ -85,6 +85,12 @@ impl PostgresConfig {
         }
     }
 
+    /// Whether a store could be opened with these settings, as far as they
+    /// say it: it connects to nothing.
+    pub fn check(&self) -> Result<(), StoreError> {
+        self.connection().map(drop)
+    }
+
     /// What every connection of the store is made with.
     pub(crate) fn connection(&self) -> Result<Connection, StoreError> {
         if !valid_schema(&self.schema) {

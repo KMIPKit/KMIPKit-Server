@@ -475,3 +475,14 @@ released yet.
     Compression Type Not Supported*.
   - With no IV and an *IV Length* the software plugin does not make, the
     error says that the IV is the plugin's.
+- **What an outside review found in the program.**
+  - **Two clients enrolled with the same subject of the same authority, from
+    two files or by two paths to one, are refused.** The first was taken for
+    the second, with its permissions and its keys.
+  - `validate` refuses what `run` could not start with: an address that is not
+    one, a certificate or an authority that cannot be read, a private key that
+    is not of the certificate, a bad name of the schema, an empty setting. And
+    a client whose name is empty, has more than 1024 bytes or has a U+0000:
+    each of its requests was *General Failure*.
+  - `kmipkit-server run server.yaml`, with the file named from its own folder
+    and a master key named from there too, starts. It was refused.

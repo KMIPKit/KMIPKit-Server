@@ -84,6 +84,27 @@ impl Enrolment {
     }
 }
 
+/// Whether two are of the same certificates: compared by what they hold, and
+/// never by the file they came from.
+impl PartialEq for Enrolment {
+    fn eq(&self, other: &Enrolment) -> bool {
+        match (self, other) {
+            (Enrolment::Fingerprint(one), Enrolment::Fingerprint(other)) => one == other,
+            (
+                Enrolment::IssuerAndSubject {
+                    issuer_key,
+                    subject,
+                },
+                Enrolment::IssuerAndSubject {
+                    issuer_key: other_key,
+                    subject: other_subject,
+                },
+            ) => subject == other_subject && issuer_key.public_eq(other_key),
+            _ => false,
+        }
+    }
+}
+
 /// The certificates that were enrolled, each with the name of its client.
 #[derive(Default)]
 pub struct Clients(Vec<(Enrolment, String)>);
@@ -93,6 +114,12 @@ impl Clients {
     /// several: its name is what the permissions are about.
     pub fn enrol(&mut self, name: impl Into<String>, enrolment: Enrolment) {
         self.0.push((enrolment, name.into()));
+    }
+
+    /// Whether this name, or these certificates, are enrolled already.
+    pub fn has(&self, name: &str, enrolment: &Enrolment) -> bool {
+        let is = |(enrolled, client): &(Enrolment, String)| client == name || enrolled == enrolment;
+        self.0.iter().any(is)
     }
 
     /// The client the certificate `der` is of, and the fingerprint of the

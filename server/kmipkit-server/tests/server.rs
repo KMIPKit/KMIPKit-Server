@@ -233,6 +233,7 @@ fn example() -> String {
 #[test]
 fn the_example_of_the_documentation_is_valid_and_complete() {
     let folder = Folder::new();
+    std::fs::write(folder.path.join("catalogue-ca.pem"), folder.authority.pem()).unwrap();
     let example = example();
     assert_eq!(folder.validate(&example), None);
     assert_eq!(folder.validate(&folder.configuration()), None);
@@ -392,6 +393,91 @@ fn what_a_setting_cannot_be_is_an_error_that_names_it() {
     folder.refused(&twice, "clients[1]");
     let again = format!("  - name: other\n    certificate_sha256: {fingerprint}\ncatalogue:");
     folder.refused(&valid.replace("catalogue:", &again), "written twice");
+    // The same certificates in another file, or by another path: the first
+    // client would answer for the second.
+    let renewed = folder.authority.issue("app");
+    std::fs::write(
+        folder.path.join("clients/renewed.pem"),
+        renewed.certificate_pem(),
+    )
+    .unwrap();
+    let two = |other: &str| {
+        let more = format!(
+            "  - name: app\n    issuer_and_subject_of: clients/app.pem\n  - name: {other}\ncatalogue:"
+        );
+        valid.replace("catalogue:", &more)
+    };
+    for like in ["./clients/app.pem", "clients/renewed.pem"] {
+        let other = format!("other\n    issuer_and_subject_of: {like}");
+        folder.refused(&two(&other), "clients[2].name: this client, or its");
+    }
+    // A client may have the name of a file.
+    let other = format!(
+        "clients/app.pem\n    certificate_sha256: {}",
+        renewed.fingerprint()
+    );
+    assert_eq!(folder.validate(&two(&other)), None);
+}
+
+/// What `run` would refuse as it starts, or what would fail each request of
+/// a client, is refused by `validate` too.
+#[test]
+fn what_would_not_start_or_not_serve_is_not_valid() {
+    let folder = Folder::new();
+    let valid = folder.configuration();
+    let long = "x".repeat(1025);
+    for name in ["\"\"", "\"a\\0b\"", long.as_str()] {
+        let named = valid.replace("- name: lab", &format!("- name: {name}"));
+        folder.refused(&named, "clients[0].name: ");
+    }
+    let longest = valid.replace("- name: lab", &format!("- name: {}", &long[1..]));
+    assert_eq!(folder.validate(&longest), None);
+
+    folder.write("garbage.pem", "not a certificate\n", 0o600);
+    folder.lab.write(&folder.path, "another");
+    for (good, wrong, why) in [
+        ("127.0.0.1:0", "not-an-address", "listen.address: "),
+        (
+            "_file: server.pem",
+            "_file: none.pem",
+            "listen.certificate_file: ",
+        ),
+        (
+            "_file: server.pem",
+            "_file: garbage.pem",
+            "listen.certificate_file: ",
+        ),
+        ("clients-ca.pem", "garbage.pem", "listen.client_ca_file: "),
+        (
+            "server.key",
+            "garbage.pem",
+            "listen.key_file: it cannot be read",
+        ),
+        (
+            "server.key",
+            "another.key",
+            "listen.key_file: it is not the key",
+        ),
+        ("host: 127.0.0.1", "host: \"\"", "catalogue.host: is empty"),
+        ("  port: 1\n", "  schema: Bad Schema;\n", "catalogue: "),
+        ("  port: 1\n", "  ca_file: none.pem\n", "catalogue: "),
+    ] {
+        assert!(valid.contains(good), "{good}");
+        folder.refused(&valid.replace(good, wrong), why);
+    }
+}
+
+/// As the guide writes the commands: from the folder of the file.
+#[test]
+fn a_file_named_from_its_own_folder_is_read() {
+    let folder = Folder::new();
+    folder.write("server.yaml", &folder.configuration(), 0o644);
+    for file in ["server.yaml", "./server.yaml"] {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+        server.current_dir(&folder.path).args(["validate", file]);
+        let output = server.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
 }
 
 #[test]
