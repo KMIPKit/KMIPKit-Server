@@ -58,7 +58,7 @@ pub struct Settings {
     /// The largest data of one call, in bytes. Default: 1 MiB.
     pub max_message_bytes: u32,
     /// How many long data in pieces may be half way at the same time.
-    /// Default: 16.
+    /// Default: 64, four times what the server lets one client have.
     pub max_streams: u32,
     /// How long a long data in pieces waits for its next piece before the
     /// bridge forgets it. Default: 60 seconds.
@@ -141,7 +141,7 @@ impl Settings {
             connections: number("connections", 8, 256)?,
             connect: seconds("connect_seconds", 5, 600)?,
             max_message_bytes: number("max_message_bytes", 1 << 20, 16 << 20)?,
-            max_streams: number("max_streams", 16, 512)?,
+            max_streams: number("max_streams", 64, 512)?,
             stream_idle: seconds("stream_idle_seconds", 60, 86_400)?,
         })
     }
@@ -200,6 +200,7 @@ mod tests {
     fn the_defaults_and_every_setting() {
         let settings = Settings::from_json(ONE).unwrap();
         assert_eq!((settings.port, settings.connections), (5696, 8));
+        assert_eq!(settings.max_streams, 64);
         assert_eq!((settings.server_name, settings.profile), (None, None));
 
         let all = Settings::from_json(

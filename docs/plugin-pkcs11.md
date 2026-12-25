@@ -156,6 +156,12 @@ The token must allow `sessions` + `max_streams` + 1 sessions, which is 25 with
 the defaults. If it says that it has fewer, in all or of those that write, the
 plugin does not open.
 
+**With the defaults one client can take every long data**: `max_streams` is of
+all the clients, and `streams.max_per_client` of the server is 16 too
+([`configuration.md`](configuration.md)). It is not larger because not every
+token has the sessions. With several clients that use long data, raise
+`max_streams` if the token has them, or lower `max_per_client`.
+
 ## The PIN
 
 It is in a file or in a credential, as **one line**. Never in the settings,

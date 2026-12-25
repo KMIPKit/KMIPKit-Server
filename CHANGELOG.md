@@ -561,3 +561,6 @@ released yet.
   - A plugin in a process of its own that takes long to refuse its settings is
     not asked again. The server stopped waiting, took it for one that was not
     there and tried again, so a slow token was given a wrong PIN several times.
+  - `max_streams` of the KMIP bridge is 64 unless told, and not 16: one client
+    could take every long data of the bridge. In the PKCS#11 plugin it is still
+    16, because each needs a session of the token. Its page says what to do.
