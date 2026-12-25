@@ -411,6 +411,74 @@ fn a_key_that_changed_in_the_other_server() {
     assert_eq!(other.lab.state(&there), State::Active);
 }
 
+/// Every call about a key that is gone answers `KeyNotFound`, and a server
+/// may apply another of its rules before it looks: Cosmian KMS 5.30.0 says
+/// of a key that was made to stay, and is destroyed, that it does not
+/// leave. The bridge looks at the key after a refusal that is about the
+/// key, and after no other.
+#[test]
+fn a_refusal_about_a_key_that_is_gone_says_that_it_is_gone() {
+    let other = Other::new();
+    let bridge = open(&other, &[]);
+    let asked = || -> Vec<Operation> {
+        let asked = other.asked().into_iter();
+        asked.map(|(operation, _)| operation).collect()
+    };
+    let not_extractable: fn(&mut ttlv::Ttlv) = |message| {
+        with_tag(message, Tag::ResultReason, |value| {
+            *value = ttlv::Value::Enumeration(ResultReason::NotExtractable.value());
+            true
+        });
+    };
+    let denied: fn(&mut ttlv::Ttlv) = |message| {
+        with_tag(message, Tag::ResultReason, |value| {
+            *value = ttlv::Value::Enumeration(ResultReason::PermissionDenied.value());
+            true
+        });
+    };
+    let parameters = gcm();
+
+    let created = bridge.create_key(&ctx(), &aes("gone")).unwrap();
+    let (name, key) = (id("gone"), &created.key);
+    other.lab.destroy(&other.named("gone")).unwrap();
+    asked();
+
+    other.next(Operation::Get, Fault::Answers(not_extractable));
+    let exported = bridge.export_key(&ctx(), &name, key);
+    assert_eq!(kind(exported), Some(ErrorKind::KeyNotFound));
+    assert_eq!(asked(), [Operation::Get, Operation::GetAttributes]);
+
+    other.next(Operation::Encrypt, Fault::Answers(denied));
+    let encrypt = Crypt::new(Direction::Encrypt, &parameters, b"data");
+    let encrypted = bridge.crypt(&ctx(), &name, key, &encrypt);
+    assert_eq!(kind(encrypted), Some(ErrorKind::KeyNotFound));
+    // And what this server says of it by itself, which is its state.
+    let change = bridge.set_state(&ctx(), &name, key, &StateChange::Activate);
+    assert_eq!(kind(change), Some(ErrorKind::KeyNotFound));
+    asked();
+
+    // A key that is there: what the other server said stands, one request
+    // later.
+    let created = bridge.create_key(&ctx(), &aes("stays")).unwrap();
+    asked();
+    let exported = bridge.export_key(&ctx(), &id("stays"), &created.key);
+    assert_eq!(kind(exported), Some(ErrorKind::NotExtractable));
+    assert_eq!(asked(), [Operation::Get, Operation::GetAttributes]);
+
+    // A refusal that is not about the key costs no request more.
+    let key = activated(&*bridge, "stays", created);
+    let encrypted = bridge.crypt(&ctx(), &id("stays"), &key, &encrypt).unwrap();
+    asked();
+    let mut tag = encrypted.tag.as_deref().unwrap().to_vec();
+    tag[0] ^= 1;
+    let mut decrypt = Crypt::new(Direction::Decrypt, &parameters, &encrypted.data);
+    decrypt.iv = encrypted.iv.as_deref();
+    decrypt.tag = Some(&tag);
+    let decrypted = bridge.crypt(&ctx(), &id("stays"), &key, &decrypt);
+    assert_eq!(kind(decrypted), Some(ErrorKind::CryptoFailure));
+    assert_eq!(asked(), [Operation::Decrypt]);
+}
+
 /// The two rules of the journal, with a pair that is two objects there.
 #[test]
 fn the_journal_leaves_nothing_in_the_other_server() {

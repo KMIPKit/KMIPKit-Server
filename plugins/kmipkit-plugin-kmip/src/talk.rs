@@ -200,7 +200,7 @@ impl<'a> Talk<'a> {
     /// Whether the other server says that it has no such key, or that it
     /// destroyed it: an answer that holds whatever happened before in the
     /// call.
-    fn is_gone(&mut self, uid: &str) -> bool {
+    pub fn is_gone(&mut self, uid: &str) -> bool {
         let changed = std::mem::replace(&mut self.changed, false);
         let read = self.read(uid);
         self.changed = changed;
