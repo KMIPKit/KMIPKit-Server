@@ -480,6 +480,27 @@ pub(crate) fn see(session: &Session, handle: ObjectHandle) -> Result<Option<Seen
     Ok(seen(&attributes))
 }
 
+/// What is left of a pair whose private object is gone: its public object,
+/// read as the key it was of. Its reference is the one the pair had, so
+/// `destroy_key` takes it away.
+pub(crate) fn left(session: &Session, public: ObjectHandle) -> Result<Option<Seen>, BackendError> {
+    use AttributeType as T;
+    let asked = [
+        T::KeyType,
+        T::Id,
+        T::Label,
+        T::Modulus,
+        T::PublicExponent,
+        T::EcParams,
+        T::EcPoint,
+    ];
+    let Some(mut attributes) = known(session.get_attributes(public, &asked))? else {
+        return Ok(None);
+    };
+    attributes.push(Attribute::Class(ObjectClass::PRIVATE_KEY));
+    Ok(seen(&attributes))
+}
+
 /// Attributes that were read. `None`: one has a value the crate has no name
 /// for, such as a type of key of a vendor.
 fn known(read_: Result<Vec<Attribute>, Error>) -> Result<Option<Vec<Attribute>>, BackendError> {

@@ -1,6 +1,7 @@
 # 0035. The PKCS#11 plugin
 
-**Status:** Accepted · 2026-12-25
+**Status:** Accepted · 2026-12-25. Point 9 goes on in
+[decision 0050](0050-what-is-left-of-a-pair-in-a-token.md).
 
 ## Context
 

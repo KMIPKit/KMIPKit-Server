@@ -12,6 +12,7 @@ use std::env;
 use std::fs;
 
 use common::*;
+use cryptoki::object::ObjectClass;
 use kmipkit_plugin::kmipkit::protocol::attributes::CryptographicParameters;
 use kmipkit_plugin::kmipkit::spec::{
     BlockCipherMode as B, CryptographicAlgorithm as A, CryptographicUsageMask as Mask,
@@ -395,6 +396,11 @@ fn a_change_whose_answer_is_lost_is_an_outcome_nobody_knows() {
 /// Nothing with this label is left in the token, of any class.
 fn drop_and_look(backend: &dyn Backend, name: &kmipkit_plugin::ObjectId) {
     assert!(backend.find_key(&ctx(), name).unwrap().is_empty());
+    assert!(classes(name).is_empty());
+}
+
+/// The class of each object of the token with this label.
+fn classes(name: &kmipkit_plugin::ObjectId) -> Vec<ObjectClass> {
     let settings = settings();
     // The library is initialized by the backend that is open.
     let library = cryptoki::context::Pkcs11::new(settings["library"].as_str().unwrap()).unwrap();
@@ -402,7 +408,66 @@ fn drop_and_look(backend: &dyn Backend, name: &kmipkit_plugin::ObjectId) {
     let is = |slot: &cryptoki::slot::Slot| library.get_token_info(*slot).unwrap().label() == label;
     let slot = library.get_slots_with_token().unwrap().into_iter().find(is);
     let session = library.open_rw_session(slot.unwrap()).unwrap();
-    assert!(labelled(&session, name).is_empty());
+    let objects = labelled(&session, name);
+    objects.into_iter().map(|(class, _)| class).collect()
+}
+
+/// A pair is two objects, and what destroys it may be cut between the two.
+/// Whatever is left is found by its label, the public object too, and who
+/// destroys what is found takes it away.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn what_is_left_of_a_pair_is_found_and_taken_away() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let pairs = [rsa(2048), curve(RecommendedCurve::P256, 256)];
+    let cuts = [
+        (ObjectClass::PUBLIC_KEY, "stays 2"),
+        (ObjectClass::PRIVATE_KEY, "stays 3"),
+    ];
+    for (spec, (class, stays)) in pairs.iter().flat_map(|spec| cuts.map(|cut| (spec, cut))) {
+        let name = id("half");
+        let make = || backend.create_key_pair(&ctx(), &pair(&name, spec.clone()));
+        let said = format!("{:?}, {stays}", spec.algorithm);
+
+        // A creation that is undone, because the token says that the key
+        // may leave it, and one of the two objects is not destroyed.
+        orders.are(&format!("extractable\n{stays}"));
+        assert_eq!(kind(make()), Some(ErrorKind::OutcomeUnknown), "{said}");
+        orders.are("");
+        assert_eq!(classes(&name), [class], "{said}: the other one is gone");
+        let [left] = &backend.find_key(&ctx(), &name).unwrap()[..] else {
+            panic!("{said}: what is left of the pair is not found once");
+        };
+        let described = backend.describe_key(&ctx(), &name, &left.key);
+        match class == ObjectClass::PRIVATE_KEY {
+            // The private object is the key, with its public object or not.
+            true => assert_eq!(described.unwrap(), left.facts, "{said}"),
+            false => assert_eq!(kind(described), Some(ErrorKind::KeyNotFound), "{said}"),
+        }
+        // A key with its label is there: it is not made twice.
+        assert_eq!(kind(make()), Some(ErrorKind::AlreadyExists), "{said}");
+        backend.destroy_key(&ctx(), &name, &left.key).unwrap();
+        drop_and_look(&*backend, &name);
+
+        // A destruction: the private object goes first.
+        let created = make().unwrap();
+        orders.are(stays);
+        let cut = backend.destroy_key(&ctx(), &name, &created.key);
+        assert_eq!(kind(cut), Some(ErrorKind::OutcomeUnknown), "{said}");
+        orders.are("");
+        let left = match class == ObjectClass::PRIVATE_KEY {
+            true => vec![ObjectClass::PRIVATE_KEY, ObjectClass::PUBLIC_KEY],
+            false => vec![ObjectClass::PUBLIC_KEY],
+        };
+        let mut there = classes(&name);
+        there.sort_by_key(|class| *class != ObjectClass::PRIVATE_KEY);
+        assert_eq!(there, left, "{said}");
+        assert_eq!(backend.find_key(&ctx(), &name).unwrap().len(), 1, "{said}");
+        // The repeat, with the reference the catalogue has.
+        backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+        drop_and_look(&*backend, &name);
+    }
 }
 
 /// A creation that fails half way is undone; and one that cannot be undone

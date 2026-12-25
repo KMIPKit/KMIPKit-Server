@@ -17,6 +17,8 @@
  *     logout                 the login ends when a search has found something:
  *                            between the search and the use of what it found
  *     no-mechanism N         the token does not have this mechanism
+ *     stays N                an object of this class (CKA_CLASS) is not
+ *                            destroyed: the device fails
  *     before NAME CODE       the function answers this, and does nothing
  *     after NAME CODE        the function does its work, and answers this
  *
@@ -114,7 +116,6 @@ static CK_RV leave(const char *name, CK_RV answer) {
 PASS(C_GetSessionInfo, GONE, (S, CK_SESSION_INFO_PTR i), (s, i))
 PASS(C_CreateObject, GONE, (S, CK_ATTRIBUTE_PTR t, CK_ULONG n, CK_OBJECT_HANDLE_PTR o),
      (s, t, n, o))
-PASS(C_DestroyObject, GONE, (S, O), (s, o))
 PASS(C_SetAttributeValue, GONE, (S, O, CK_ATTRIBUTE_PTR t, CK_ULONG n), (s, o, t, n))
 PASS(C_FindObjectsInit, GONE, (S, CK_ATTRIBUTE_PTR t, CK_ULONG n), (s, t, n))
 PASS(C_Encrypt, GONE, (S, IN(a), OUT(b)), (s, a, a_len, b, b_len))
@@ -212,6 +213,19 @@ CK_RV C_FindObjects(S, CK_OBJECT_HANDLE_PTR o, CK_ULONG n, CK_ULONG_PTR f) {
     answer = real->C_FindObjects(s, o, n, f);
     if (answer == CKR_OK && *f > 0 && ordered("logout", NULL, NULL)) real->C_Logout(s);
     return leave("C_FindObjects", answer);
+}
+
+CK_RV C_DestroyObject(S, O) {
+    CK_RV answer;
+    unsigned long number;
+    if (!enter("C_DestroyObject", GONE, &answer)) return answer;
+    if (ordered("stays", NULL, &number)) {
+        CK_OBJECT_CLASS kind = 0;
+        CK_ATTRIBUTE asked = {CKA_CLASS, &kind, sizeof kind};
+        if (real->C_GetAttributeValue(s, o, &asked, 1) == CKR_OK && kind == number)
+            return leave("C_DestroyObject", CKR_DEVICE_ERROR);
+    }
+    return leave("C_DestroyObject", real->C_DestroyObject(s, o));
 }
 
 CK_RV C_EncryptInit(S, M, O) {

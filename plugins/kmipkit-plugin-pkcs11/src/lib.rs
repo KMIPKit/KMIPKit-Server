@@ -217,29 +217,43 @@ fn seen(session: &Session, template: &[Attribute]) -> Result<Vec<Seen>, BackendE
 }
 
 /// Every key with this label, of either class.
+///
+/// And what is left of a pair whose private object is gone: its public
+/// object, as the key it was of. A creation or a destruction that was cut
+/// between the two leaves it, and who destroys what is found here, as the
+/// journal does, takes it away (decision 0050).
 fn labelled(session: &Session, id: &ObjectId) -> Result<Vec<Seen>, BackendError> {
-    let mut keys = Vec::new();
-    for class in [ObjectClass::SECRET_KEY, ObjectClass::PRIVATE_KEY] {
-        let search = [
+    let of = |class| {
+        [
             Attribute::Class(class),
             Attribute::Token(true),
             Attribute::Label(id.0.clone().into_bytes()),
-        ];
-        keys.extend(seen(session, &search)?);
+        ]
+    };
+    let mut keys = Vec::new();
+    for class in [ObjectClass::SECRET_KEY, ObjectClass::PRIVATE_KEY] {
+        keys.extend(seen(session, &of(class))?);
+    }
+    for public in search(session, &of(ObjectClass::PUBLIC_KEY))? {
+        let left = keys::left(session, public)?;
+        let whole = |left: &Seen| keys.iter().any(|key| key.reference == left.reference);
+        keys.extend(left.filter(|left| !whole(left)));
     }
     Ok(keys)
 }
 
 /// Undoes what a creation left, after `failed`. If it cannot, nobody knows
-/// what the token has.
+/// what the token has. Each object is tried, the key first, whatever
+/// happened to the one before: the journal finds by its label what stays.
 fn undo(session: &Session, objects: &[ObjectHandle], failed: BackendError) -> BackendError {
-    for object in objects {
-        if let Err(stays) = session.destroy_object(*object) {
+    let destroyed = objects.iter().map(|object| session.destroy_object(*object));
+    match destroyed.filter_map(Result::err).last() {
+        None => failed,
+        Some(stays) => {
             let detail = format!("{}, and it was not undone: {}", failed.detail, read(stays));
-            return error(ErrorKind::OutcomeUnknown, detail);
+            error(ErrorKind::OutcomeUnknown, detail)
         }
     }
-    failed
 }
 
 /// The place of a key in a list: of its class, `CKA_ID` and label, which
@@ -473,7 +487,9 @@ impl Backend for Pkcs11Backend {
     }
 
     /// The private object goes first: after it the key is gone, whatever
-    /// happens to the public one. A repeat takes away what was left.
+    /// happens to the public one. A repeat takes away what was left, and so
+    /// does one with the reference `find_key` gives for a public object that
+    /// was left alone.
     fn destroy_key(
         &self,
         ctx: &Context<'_>,
