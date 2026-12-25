@@ -43,3 +43,4 @@ record supersedes the old one and both stay.
 | [0035](0035-the-pkcs11-plugin.md) | The PKCS#11 plugin | Accepted |
 | [0036](0036-the-kmip-bridge.md) | The KMIP bridge | Accepted |
 | [0037](0037-a-key-that-is-born-active.md) | A key that is born Active in a backend with states of its own | Accepted |
+| [0040](0040-every-promise-has-a-check-or-a-reason.md) | Every promise has a check, or a reason | Accepted |
