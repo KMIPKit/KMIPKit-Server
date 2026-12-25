@@ -90,7 +90,7 @@ The eleven checks are the ones of the design. Three do a little more:
 
 ## The spike bridge, against two real servers
 
-`spikes/spike-bridge` is a throwaway plugin that keeps its keys in another
+`spikes/spike-bridge` was a throwaway plugin that kept its keys in another
 KMIP server, with the client of `kmipkit`. It was written to try the
 contract before it is closed. It passes the eleven checks against
 **Cosmian KMS 5.30.0** (in continuous integration) and against **Utimaco
@@ -192,7 +192,8 @@ so every change that was sent and not answered is `OutcomeUnknown`.
 
 ### Different from the design
 
-- **No Client Correlation Value.** The design asks the bridge to send the
+- **No Client Correlation Value** (the bridge that took its place sends
+  it). The design asks the bridge to send the
   request identifier to the other server. `kmipkit` 1.1.0 has no way to
   set it. It must be added in KMIPKit (decision 0006), not here.
 - **KMIP 2.0 and 2.1 only.** In KMIP 3.0 *Revoke* always means compromise
@@ -902,9 +903,9 @@ looked at then.
   `plugin.timeout_seconds` of the server ([`contract.md`](contract.md)); the
   first that cannot do with that brings the field.
 - What generated a key, in `KeyFacts`. *Unspecified* is true meanwhile.
-- A use with a special permission, for a backend that keeps *State*. No
-  plugin of the project keeps it yet: the KMIP bridge is the first that
-  will, and says then what it needs.
+- A use with a special permission, for a backend that keeps *State*. The
+  KMIP bridge is the first plugin of the project that keeps it, and has no
+  need of it: the other server applies its own rules, and refuses.
 - Wrapped material, and a key that leaves only wrapped.
 - A capability for long data, and a call to abandon it. A backend that does
   not take pieces says so to the first one, and forgets by itself.
@@ -963,6 +964,52 @@ for them too.
   name, so 3DES in CBC was not there and no check failed: what is not declared
   is not tried. The comparison with OpenSSL found it. A plugin needs a test
   that says what its backend must declare.
+
+## The KMIP bridge, against contract 0.2
+
+[`plugin-kmip.md`](plugin-kmip.md) describes the plugin, and
+[decision 0036](decisions/0036-the-kmip-bridge.md) its reasons. It passes the
+thirteen checks with Cosmian KMS 5.30.0. Nothing in the contract had to change
+for it.
+
+### What the contract does not let it do well
+
+They are for the next version.
+
+- **To create a key that is already *Active*.** KMIP does it in one request,
+  with an *Activation Date* that has come, and a KMIP server at the other side
+  could do it too. `CreateKey` and `ImportKey` have no state, so it takes two
+  calls, and between them there is a key that is not what the client asked for.
+- **To give the tag of a decryption in pieces with the first one.** The
+  contract has it with the last piece (`Step::Finish`), and KMIP with the first.
+  So the bridge refuses to decrypt in pieces with GCM.
+- **To say that a backend signs data and not digests.** The ESKM hashes again a
+  digest it is given. The bridge finds out when it verifies the signature, and
+  the server could have known before.
+- **To say what it does with each algorithm.** No *Query* says it, so the
+  bridge declares every algorithm. An empty list of sizes says "any", and that
+  is what it means.
+- **To say that a key is of this object** without a request more. The PKCS#11
+  plugin looks at the label at no cost. A KMIP server has to be asked for it
+  each time, so the bridge trusts the reference.
+- **A deadline for `open`**, as above: the bridge has a setting,
+  `connect_seconds`.
+
+### What it found of its own side
+
+- **The checker passed when nothing was declared.** A server that lists no
+  object types in its *Query*, as this one, left the bridge with no call to
+  try, and the report said thirteen passed. As with the PKCS#11 plugin: a
+  plugin needs a test that says what its backend must declare.
+- **The public half of a pair that was destroyed there was taken for something
+  that is not a key**, and *Destroy* gave an error instead of ending.
+- **With TLS 1.3 the refusal of a certificate can look like a server that went
+  away.** The words of the error say both.
+- **To look at what was made is worth its request.** Cosmian KMS kept every
+  HMAC and 3DES key that was registered as a key of AES, and said that all went
+  well. The checker makes such keys and does not bring them, so it did not see
+  it. The bridge refused each one, because it was not what was asked for, and
+  that led to the reason.
 
 ## The checker, whole, against contract 0.2
 

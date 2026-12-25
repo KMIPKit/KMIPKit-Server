@@ -36,6 +36,8 @@ pub use kmipkit_plugin::{
 pub use kmipkit_plugin_fake::FakePlugin;
 
 mod keeper;
+pub mod makings;
+pub mod other;
 pub use keeper::{Descriptions, Keeper};
 pub use kmipkit_server_core::core::{Core, Settings};
 pub use kmipkit_server_core::door::testing::Desk;

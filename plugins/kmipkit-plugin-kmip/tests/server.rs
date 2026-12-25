@@ -2,19 +2,20 @@
 //! what the checker cannot see.
 //!
 //! Every test here needs a server, and is ignored without one. The settings
-//! of the bridge (the documentation of the package lists them) come in the
-//! variable `KMIPKIT_BRIDGE_SETTINGS`:
+//! of the bridge (`docs/plugin-kmip.md`) come in the variable
+//! `KMIPKIT_BRIDGE_SETTINGS`:
 //!
 //! ```bash
 //! KMIPKIT_BRIDGE_SETTINGS='{"host": "127.0.0.1", "server_name": "localhost",
-//!     "ca": "ca.crt", "cert": "client.crt", "key": "client.key"}' \
-//!     cargo test -p spike-bridge --test server -- --ignored --nocapture --test-threads=1
+//!     "server_ca_file": "/certs/ca.crt", "certificate_file": "/certs/client.crt",
+//!     "key_file": "/certs/client.key", "profile": "cosmian_kms/5.30.0"}' \
+//!     cargo test -p kmipkit-plugin-kmip --test server -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! The tests print what they find, in lines that start with `bridge:`. They
 //! destroy the keys they make; a key they could not destroy is named. After
 //! a run that was cut, `the_keys_of_the_tests_are_destroyed` destroys what
-//! is left: the keys whose label starts as the labels of the tests do.
+//! is left: the keys whose name starts as those of the tests do.
 //!
 //! A server may answer on its port before it is ready for TLS: wait a few
 //! seconds after it starts.
@@ -27,18 +28,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, thread};
 
 use kmipkit_plugin::kmipkit::client::WithAttributes;
-use kmipkit_plugin::kmipkit::protocol::attributes::{Attribute, CryptographicParameters};
+use kmipkit_plugin::kmipkit::protocol::attributes::{Attribute, CryptographicParameters, Name};
 use kmipkit_plugin::kmipkit::spec::{
     BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, ObjectType,
     RevocationReasonCode, State,
 };
+use kmipkit_plugin::kmipkit::transport::tls::TlsConfig;
+use kmipkit_plugin::kmipkit::{Client, Version};
 use kmipkit_plugin::{
     Backend, BackendError, Config, Context, CreateKey, Created, Crypt, Destroyed, Direction,
-    ErrorKind, Health, KeyClass, KeyFacts, KeyRef, KeySpec, ObjectId, Plugin, RequestId,
-    StateChange,
+    ErrorKind, Health, ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Material, ObjectId, Plugin,
+    RequestId, StateChange,
 };
 use kmipkit_plugin_check::check;
-use spike_bridge::BridgePlugin;
+use kmipkit_plugin_kmip::BridgePlugin;
 
 const NEEDS: &str = "needs a KMIP server: its settings in KMIPKIT_BRIDGE_SETTINGS";
 
@@ -55,6 +58,23 @@ fn open(settings: &serde_json::Value) -> Box<dyn Backend> {
     BridgePlugin.open(&config(settings)).expect("the settings")
 }
 
+/// The other server without the bridge.
+fn direct(settings: &serde_json::Value) -> Client {
+    let text = |name: &str| settings[name].as_str();
+    let mut tls = TlsConfig::new()
+        .ca_file(text("server_ca_file").unwrap())
+        .identity_files(text("certificate_file").unwrap(), text("key_file").unwrap());
+    if let Some(name) = text("server_name") {
+        tls = tls.server_name(name);
+    }
+    Client::builder(text("host").unwrap())
+        .port(settings["port"].as_u64().unwrap_or(5696) as u16)
+        .tls(tls)
+        .versions([Version::V2_1, Version::V2_0])
+        .connect()
+        .expect("the other server")
+}
+
 fn ctx(seconds: u64) -> Context<'static> {
     Context::new(
         RequestId([7; 16]),
@@ -65,7 +85,7 @@ fn ctx(seconds: u64) -> Context<'static> {
 /// An identifier nobody used.
 fn id(what: &str) -> ObjectId {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    ObjectId(format!("spike-bridge-test-{what}-{:x}", now.as_nanos()))
+    ObjectId(format!("kmipkit-bridge-test-{what}-{:x}", now.as_nanos()))
 }
 
 fn aes(id: &ObjectId, extractable: bool) -> CreateKey {
@@ -82,7 +102,7 @@ fn compromised() -> StateChange {
     StateChange::Revoke {
         reason: RevocationReasonCode::KeyCompromise.into(),
         compromised_at: None,
-        message: Some("spike-bridge test".to_owned()),
+        message: Some("a test of the bridge".to_owned()),
     }
 }
 
@@ -253,11 +273,6 @@ fn pump(mut from: TcpStream, mut to: TcpStream, plan: Arc<Plan>, from_client: bo
 /// "Nothing changed" is what the journal of the server leans on: every kind
 /// of error but `OutcomeUnknown` promises it. The connection is cut at each
 /// moment, and the answer is compared with what really happened.
-///
-/// The test counts the requests of a call to cut at the right one. It
-/// counts well when *Locate* by the label answers only the keys that have
-/// it. Cosmian KMS 5.30.0 ignores a vendor attribute in *Locate*, so with
-/// `"label": "vendor"` against it the count is wrong and the test fails.
 #[test]
 #[ignore = "needs a KMIP server: its settings in KMIPKIT_BRIDGE_SETTINGS"]
 fn a_cut_connection_is_unavailable_only_if_nothing_can_have_changed() {
@@ -265,10 +280,6 @@ fn a_cut_connection_is_unavailable_only_if_nothing_can_have_changed() {
     let host = settings["host"].as_str().unwrap().to_owned();
     let port = settings["port"].as_u64().unwrap_or(5696);
     let truth = open(&settings);
-    if !truth.capabilities().labels {
-        println!("bridge: no labels, so nobody can see what a cut left: not tried");
-        return;
-    }
     let found = |id: &ObjectId| truth.find_key(&ctx(30), id).unwrap();
 
     let proxy = Proxy::start(format!("{host}:{port}"));
@@ -289,7 +300,8 @@ fn a_cut_connection_is_unavailable_only_if_nothing_can_have_changed() {
     };
     let kind = |result: Result<Created, BackendError>| result.map(drop).unwrap_err().kind;
 
-    // Nobody listens: nothing was sent.
+    // Nobody listens: the bridge does not open, and says that it is a matter
+    // of time.
     let closed = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -297,13 +309,16 @@ fn a_cut_connection_is_unavailable_only_if_nothing_can_have_changed() {
         .port();
     let mut nowhere = through.clone();
     nowhere["port"] = closed.into();
-    let nobody = id("nobody-listens");
-    let answer = kind(open(&nowhere).create_key(&ctx(30), &aes(&nobody, false)));
-    assert_eq!(answer, ErrorKind::Unavailable);
+    let refused = BridgePlugin.open(&config(&nowhere)).err().unwrap();
+    assert_eq!(refused.kind, ErrorKind::Unavailable);
 
-    // The connection closes before the TLS handshake: nothing was sent.
-    proxy.cut(Cut::AtOnce, 0);
+    // The connection closes before the TLS handshake: nothing was sent. The
+    // first request finds the one that was open dead.
+    proxy.cut(Cut::Answer, 0);
     let no_handshake = id("no-handshake");
+    let answer = kind(bridge.create_key(&ctx(30), &aes(&no_handshake, false)));
+    assert_eq!(answer, ErrorKind::Unavailable);
+    proxy.cut(Cut::AtOnce, 0);
     let answer = kind(bridge.create_key(&ctx(30), &aes(&no_handshake, false)));
     println!("bridge: cut before the handshake: {answer:?}");
     assert!(found(&no_handshake).is_empty());
@@ -402,8 +417,9 @@ fn a_cut_connection_is_unavailable_only_if_nothing_can_have_changed() {
     }
 
     // Destroy with the answer lost, then again: a repeat is not an error.
+    // The first request of a destruction asks for the state of the key.
     connect();
-    proxy.cut(Cut::Answer, 0);
+    proxy.cut(Cut::Answer, 1);
     let answer = bridge.destroy_key(&ctx(30), &late, &key);
     assert_eq!(answer.unwrap_err().kind, ErrorKind::OutcomeUnknown);
     connect();
@@ -508,11 +524,8 @@ fn two_keys_with_one_label() {
     let settings = settings();
     let bridge = open(&settings);
     let id = id("twice");
-    let (mut client, label) = spike_bridge::direct(&config(&settings), &id).unwrap();
-    let Some(label) = label else {
-        println!("bridge: no labels: not tried");
-        return;
-    };
+    let mut client = direct(&settings);
+    let label = Attribute::Name(Name::new(id.0.as_str()));
     let mut make = || {
         client
             .create(ObjectType::SymmetricKey)
@@ -594,7 +607,7 @@ fn deactivating_and_the_steps_a_server_refuses() {
     let key = bridge.create_key(&ctx(30), &aes(&id, false)).unwrap();
     set(&id, &key, &StateChange::Activate).unwrap();
     let uid = key.facts.backend_id.clone().unwrap();
-    let (mut client, _) = spike_bridge::direct(&config(&settings), &id).unwrap();
+    let mut client = direct(&settings);
     let past = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -611,6 +624,55 @@ fn deactivating_and_the_steps_a_server_refuses() {
         Err(error) => println!("bridge: giving an Active key a Deactivation Date: {error}"),
     }
     clean(&*bridge, &id, &key.key);
+}
+
+/// A key that is brought is of the kind it was brought as: with the wrong
+/// algorithm it would not do what it is for.
+#[test]
+#[ignore = "needs a KMIP server: its settings in KMIPKIT_BRIDGE_SETTINGS"]
+fn a_registered_key_is_of_its_algorithm() {
+    let bridge = open(&settings());
+    let uses = CryptographicUsageMask::MAC_GENERATE | CryptographicUsageMask::MAC_VERIFY;
+    let id = self::id("hmac");
+    let algorithm = CryptographicAlgorithm::HmacSha256;
+    let spec = KeySpec::new(KeyClass::Symmetric, Some(algorithm.into()), 256);
+    let material = Material::clear(KeyClass::Symmetric, vec![0x0B; 32]);
+    let request = ImportKey::new(id.clone(), spec.clone(), uses, true, material);
+    let made = bridge.import_key(&ctx(30), &request).unwrap();
+    let facts = bridge.describe_key(&ctx(30), &id, &made.key).unwrap();
+    println!("bridge: a registered HMAC key: {:?}", facts.spec);
+    clean(&*bridge, &id, &made.key);
+    assert_eq!(facts.spec, spec);
+}
+
+/// A client may take its key while the server has it, whatever its state.
+#[test]
+#[ignore = "needs a KMIP server: its settings in KMIPKIT_BRIDGE_SETTINGS"]
+fn a_key_leaves_in_every_state() {
+    let bridge = open(&settings());
+    let id = self::id("leaves");
+    let CreateKey { spec, usage, .. } = aes(&id, true);
+    let material = Material::clear(KeyClass::Symmetric, vec![0x5A; 32]);
+    let request = ImportKey::new(id.clone(), spec, usage, true, material);
+    let key = bridge.import_key(&ctx(30), &request).unwrap().key;
+    let leaves = |state: &str| {
+        let material = bridge.export_key(&ctx(30), &id, &key);
+        println!(
+            "bridge: exporting a key that is {state}: {:?}",
+            material.as_ref().map(|material| material.bytes.len())
+        );
+        assert_eq!(*material.unwrap().bytes, [0x5A; 32], "{state}");
+    };
+    leaves("Pre-Active");
+    for (change, state) in [
+        (StateChange::Activate, "Active"),
+        (StateChange::Deactivate, "Deactivated"),
+        (compromised(), "Compromised"),
+    ] {
+        bridge.set_state(&ctx(30), &id, &key, &change).unwrap();
+        leaves(state);
+    }
+    clean(&*bridge, &id, &key);
 }
 
 // --- The IV ---------------------------------------------------------------------
@@ -681,7 +743,7 @@ fn who_makes_the_iv() {
 fn the_keys_of_the_tests_are_destroyed() {
     let bridge = open(&settings());
     let ours = |id: &ObjectId| {
-        id.0.starts_with("spike-bridge-test-") || id.0.starts_with("kmipkit-plugin-check-")
+        id.0.starts_with("kmipkit-bridge-test-") || id.0.starts_with("kmipkit-plugin-check-")
     };
     let (mut after, mut left) = (None, Vec::new());
     loop {

@@ -80,10 +80,20 @@ fn load_with<T>(path: &Path, read: impl Fn(Node, &Path) -> Result<T, String>) ->
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Whether a block `plugin` is of the bridge: the lab makes its master key
+/// and nobody else's.
+fn is_elsewhere(plugin: &Section) -> bool {
+    let is_the_bridge = |(key, node): &(String, Node)| {
+        key == "name" && matches!(node, Node::Text(name, _) if name == "kmip")
+    };
+    plugin.fields.iter().any(is_the_bridge)
+}
+
 /// The file of a lab with what the lab makes written in it: where its
 /// certificates are, its clients, who may ask for anything, and the
 /// software plugin. The file may have a plugin of its own, if it says the
-/// program the lab starts for it.
+/// program the lab starts for it, or if it is one of this program that keeps
+/// its keys somewhere else.
 fn with_lab(file: Node, lab: &Lab) -> Result<Node, String> {
     let mut file = Section::of(String::new(), file)?;
     if file.take("clients").is_some() {
@@ -91,7 +101,7 @@ fn with_lab(file: Node, lab: &Lab) -> Result<Node, String> {
     }
     let mut plugin = match file.section("plugin")? {
         None => Vec::new(),
-        Some(plugin) if plugin.has("program") => plugin.fields,
+        Some(plugin) if plugin.has("program") || is_elsewhere(&plugin) => plugin.fields,
         Some(_) => {
             let why =
                 "a lab makes its own: take it out, or say its program for the lab to start it";

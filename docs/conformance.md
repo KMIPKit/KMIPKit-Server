@@ -8,8 +8,9 @@
 
 What was played: `kmipkit-server lab`, with the software plugin and
 PostgreSQL, over TTLV on TLS. Another plugin may do less: this page is of
-this one. That of the PKCS#11 plugin is
-[`conformance-pkcs11.md`](conformance-pkcs11.md).
+this one. There is one of the PKCS#11 plugin
+([`conformance-pkcs11.md`](conformance-pkcs11.md)) and one of the KMIP bridge
+([`conformance-kmip.md`](conformance-kmip.md)).
 
 **Passing the cases is not claiming the profiles.** The profiles ask for
 more than their mandatory cases try, and the server does not do all of it

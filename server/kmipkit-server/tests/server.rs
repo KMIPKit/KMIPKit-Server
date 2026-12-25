@@ -1367,6 +1367,11 @@ fn a_lab_file_has_nothing_of_what_the_lab_makes() {
             "plugin:\n  name: acme\n  process:\n    socket: /run/a/b\n    user_id: 990\n",
             "plugin: a lab makes its own",
         ),
+        // The bridge has its keys somewhere else, and a lab may use it.
+        (
+            "plugin:\n  name: kmip\n  settings:\n    host: 127.0.0.1\n",
+            "plugin.settings: the settings of the KMIP bridge: \"server_ca_file\" is missing",
+        ),
         ("colour: blue\n", "colour: is not a setting"),
     ] {
         refused(&mut folder.lab(&catalogue, more), why);
@@ -1446,6 +1451,41 @@ fn a_master_key_is_made_on_purpose_and_never_when_the_server_starts() {
     let said = does_not_start(&folder, &configuration);
     assert!(said.contains("the plugin software:"), "{said}");
     assert!(!said.contains(key.trim()), "{said}");
+}
+
+/// The bridge is a plugin of this program. Its files are taken from the
+/// folder of the configuration, its settings are checked without them, and
+/// a server that cannot reach the other one does not start.
+#[test]
+fn the_bridge_is_a_plugin_by_its_name() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let file = folder.served(&catalogue);
+    let (start, rest) = file.split_once("plugin:\n").unwrap();
+    let end = &rest[rest.find("log_level:").unwrap()..];
+    let with =
+        |settings: &str| format!("{start}plugin:\n  name: kmip\n  settings:\n{settings}{end}");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let settings = format!(
+        "    host: 127.0.0.1\n    port: {port}\n    server_ca_file: clients-ca.pem\n    \
+         certificate_file: server.pem\n    key_file: server.key\n"
+    );
+    assert_eq!(folder.validate(&with(&settings)), None);
+    folder.refused(
+        &with("    host: 127.0.0.1\n"),
+        "plugin.settings: the settings of the KMIP bridge: \"server_ca_file\" is missing",
+    );
+    folder.refused(
+        &with(&format!("{settings}    verify: false\n")),
+        "plugin.settings: the settings of the KMIP bridge: \"verify\" is not a setting",
+    );
+
+    let said = does_not_start(&folder, &with(&settings));
+    assert!(said.contains("the plugin kmip: Unavailable:"), "{said}");
+    let missing = settings.replace("server.key", "nobody.key");
+    let said = does_not_start(&folder, &with(&missing));
+    assert!(said.contains("the plugin kmip: BadSettings:"), "{said}");
 }
 
 #[test]

@@ -1,0 +1,57 @@
+# The mandatory cases of KMIP 2.1 that do not pass with the KMIP bridge and
+# Cosmian KMS 5.30.0 (docs/conformance-kmip.md), each with its reason: what
+# `--expect-fail` of kmipkit-oasis-player reads. One that passes fails the
+# run until its line is taken out. A new line cites the specification or a
+# decision record (docs/decisions/0036-the-kmip-bridge.md).
+
+# A key that is Active from the start.
+BL-M-3-21 It makes or registers a key with an *Activation Date*. This server is not able yet to take that date to a backend that keeps the state of its keys, and says so with Feature Not Supported (decision 0019). *Create* and then *Activate* does work
+BL-M-4-21 As BL-M-3-21
+BL-M-5-21 As BL-M-3-21
+BL-M-7-21 As BL-M-3-21
+BL-M-11-21 As BL-M-3-21
+CS-AC-M-1-21 As BL-M-3-21
+CS-AC-M-3-21 As BL-M-3-21
+CS-AC-M-4-21 As BL-M-3-21
+CS-AC-M-5-21 As BL-M-3-21
+CS-AC-M-6-21 As BL-M-3-21
+CS-AC-M-8-21 As BL-M-3-21
+CS-BC-M-1-21 As BL-M-3-21
+CS-BC-M-2-21 As BL-M-3-21
+CS-BC-M-3-21 As BL-M-3-21
+CS-BC-M-4-21 As BL-M-3-21
+CS-BC-M-5-21 As BL-M-3-21
+CS-BC-M-6-21 As BL-M-3-21
+CS-BC-M-7-21 As BL-M-3-21
+CS-BC-M-8-21 As BL-M-3-21
+CS-BC-M-9-21 As BL-M-3-21
+CS-BC-M-10-21 As BL-M-3-21
+CS-BC-M-11-21 As BL-M-3-21
+CS-BC-M-12-21 As BL-M-3-21
+CS-BC-M-13-21 As BL-M-3-21
+CS-BC-M-14-21 As BL-M-3-21
+CS-BC-M-CHACHA20-1-21 As BL-M-3-21
+CS-BC-M-CHACHA20-2-21 As BL-M-3-21
+CS-BC-M-CHACHA20-3-21 As BL-M-3-21
+CS-BC-M-CHACHA20POLY1305-1-21 As BL-M-3-21
+CS-BC-M-GCM-1-21 As BL-M-3-21
+CS-BC-M-GCM-2-21 As BL-M-3-21
+CS-BC-M-GCM-3-21 As BL-M-3-21
+
+# A digest that is not passed on.
+AKLC-M-1-21 It asks the *Digest* of a key the other server made. Cosmian KMS 5.30.0 gives one that is not of the key material, so the bridge does not pass it on (decision 0036)
+AKLC-M-2-21 As AKLC-M-1-21
+AKLC-M-3-21 As AKLC-M-1-21
+SKFF-M-9-21 As AKLC-M-1-21
+SKFF-M-10-21 As AKLC-M-1-21
+SKFF-M-11-21 As AKLC-M-1-21
+SKFF-M-12-21 As AKLC-M-1-21
+SKLC-M-1-21 As AKLC-M-1-21
+SKLC-M-2-21 As AKLC-M-1-21
+SKLC-M-3-21 As AKLC-M-1-21
+
+# A batch that is undone.
+BL-M-2-21 It undoes an *Activate* in a batch. The other server has the state, and KMIP has no operation that takes a key back to Pre-Active (decision 0024)
+
+# What the bridge does not take.
+BL-M-13-21 It registers a DSA key. The bridge takes private keys of RSA and of the curves (decision 0036)
