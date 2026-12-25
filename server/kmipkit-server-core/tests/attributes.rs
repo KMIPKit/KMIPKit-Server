@@ -793,6 +793,33 @@ fn a_change_the_catalogue_does_not_save_is_finished_by_the_task() {
     lab.settled();
 }
 
+/// The commit of the result is cut and not saved, and another node ends the
+/// row as something that was not done before the request can look: that the
+/// row is no longer open does not say that the change is there.
+#[test]
+fn a_change_another_node_ended_as_failed_is_not_answered_as_a_success() {
+    let lab = Lab::keeping();
+    let (_store, cuts, other, _desk) = started(&lab.catalogue, lab.truth.clone(), &lab.settings);
+    let id = lab.create().unwrap();
+    lab.store.fail_at(*RESULT.end());
+    lab.store.and_go_away();
+    let told = std::thread::scope(|scope| {
+        let asked = scope.spawn(|| lab.change(&id, Change::Add(described("one"))));
+        while lab.store.writes() < *RESULT.end() {
+            std::thread::yield_now();
+        }
+        cuts.next("describe_key", Cut::Refused(ErrorKind::Denied));
+        lab.later(120);
+        other.pass();
+        assert_eq!(lab.phases().last().unwrap(), "failed");
+        lab.store.away(false);
+        asked.join().unwrap()
+    });
+    assert_eq!(told, Err(ResultReason::GeneralFailure));
+    assert_eq!(here(&lab, &id), None);
+    lab.settled();
+}
+
 #[test]
 fn an_object_has_so_many_attributes_and_so_many_bytes_of_them() {
     let settings = Settings {
