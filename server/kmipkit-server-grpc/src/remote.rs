@@ -455,6 +455,10 @@ fn mark(connection: &Connection, stream: &StreamRef) -> StreamRef {
     StreamRef([&connection.number.to_be_bytes(), stream.0.as_slice()].concat())
 }
 
+fn is_too_long(stream: &StreamRef) -> bool {
+    stream.0.len() > StreamRef::MAX_BYTES
+}
+
 fn unmark(connection: &Connection, stream: &StreamRef) -> Result<StreamRef, BackendError> {
     let own = stream.0.strip_prefix(&connection.number.to_be_bytes());
     own.map(|own| StreamRef(own.to_vec())).ok_or_else(|| {
@@ -484,7 +488,13 @@ macro_rules! ask_piece {
             &$rpc,
             $ctx.deadline,
             proto::$request::new($ctx $(, $arg)*, &piece),
-            |reply: proto::$reply| text(reply.read()),
+            // The core keeps the reference for as long as the data waits.
+            |reply: proto::$reply| match text(reply.read())? {
+                Ok(answer) if answer.stream.as_ref().is_some_and(is_too_long) => {
+                    Err("a reference of long data that is too long".to_owned())
+                }
+                answer => Ok(answer),
+            },
         )?;
         answer.stream = answer.stream.map(|stream| mark(&connection, &stream));
         Ok(answer)

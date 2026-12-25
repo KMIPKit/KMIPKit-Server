@@ -44,7 +44,8 @@ use crate::types::{
 /// An answer of the backend larger than its own limit is turned into
 /// [`Internal`](ErrorKind::Internal). So is one that does not say what its
 /// step asks for: the last piece has the signature, the MAC or whether it is
-/// valid, and any other has the reference to go on.
+/// valid, and any other has the reference to go on. And so are random bytes
+/// that are not as many as were asked for.
 ///
 /// A plugin returns its backend wrapped from
 /// [`open`](crate::Plugin::open). The capabilities are read once, here.
@@ -361,7 +362,15 @@ impl Backend for Checked {
         self.declared(ctx, Call::Random, "random")?;
         // The answer is as large as what is asked.
         self.fits(bytes as usize, ErrorKind::NoSpace, "the random data")?;
-        self.backend.random(ctx, bytes)
+        let random = self.backend.random(ctx, bytes)?;
+        if random.len() != bytes as usize {
+            let why = format!(
+                "random was asked for {bytes} bytes and gave {}",
+                random.len()
+            );
+            return Err(BackendError::new(ErrorKind::Internal, why));
+        }
+        Ok(random)
     }
 
     fn list_keys(
@@ -540,7 +549,8 @@ mod tests {
             self.piece(&req.step, Verified::new(true), Verified::more)
         }
         fn random(&self, _: &Context<'_>, bytes: u32) -> Result<Secret<Vec<u8>>, BackendError> {
-            self.called(Secret::new(vec![0; bytes as usize]))
+            let more = usize::from(self.backwards);
+            self.called(Secret::new(vec![0; bytes as usize + more]))
         }
         fn list_keys(
             &self,
@@ -946,6 +956,21 @@ mod tests {
             for step in &steps {
                 assert_eq!(pieces(backend.as_ref(), step), [expected; 5], "{step:?}");
             }
+        }
+    }
+
+    #[test]
+    fn random_bytes_are_as_many_as_asked() {
+        for backwards in [false, true] {
+            let backend = checked(Box::new(Open {
+                capabilities: everything_declared(),
+                calls: Arc::default(),
+                answer: 8,
+                backwards,
+            }));
+            let random = backend.random(&context(&[]), 8);
+            let error = random.err().map(|error| error.kind);
+            assert_eq!(error, backwards.then_some(ErrorKind::Internal));
         }
     }
 

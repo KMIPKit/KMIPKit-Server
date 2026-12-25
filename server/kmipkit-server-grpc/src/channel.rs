@@ -192,6 +192,32 @@ mod tests {
     use super::*;
     use crate::socket::tests::{Folder, me};
 
+    /// A plugin that takes no call: there is never a place for it among the
+    /// streams of the connection, and the wait for one ends too.
+    #[test]
+    fn a_plugin_that_lets_no_call_begin_is_cut_at_the_deadline() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let folder = Folder::new("none");
+        let (listener, path) = folder.listener();
+        let socket = Socket::new(path, me()).unwrap();
+        let connection = runtime.block_on(Connection::new(&socket, 1)).unwrap();
+        let (mut plugin, _) = listener.accept().unwrap();
+        // SETTINGS_MAX_CONCURRENT_STREAMS = 0 (RFC 9113, section 6.5.2).
+        plugin
+            .write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0])
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        for _ in 0..2 {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let path = "/kmipkit.plugin.Plugin/Close";
+            let answer = connection.call(path, proto::CloseRequest {}, 1024, deadline);
+            let answer = async { tokio::time::timeout(Duration::from_secs(5), answer).await };
+            let answer: Result<proto::CloseReply, Failed> =
+                runtime.block_on(answer).expect("it ends at its deadline");
+            assert!(matches!(answer, Err(Failed::NoAnswer(_))), "{answer:?}");
+        }
+    }
+
     /// A plugin that is stopped with the socket full: what is left to send
     /// would wait for it, and be sent, after the connection is given up.
     #[test]

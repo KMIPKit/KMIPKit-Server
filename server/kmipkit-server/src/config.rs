@@ -54,7 +54,15 @@ pub struct Plugin {
 
 /// Reads the file. An error says the file, the key and what is wrong.
 pub fn load(path: &Path) -> Result<Config, String> {
-    load_with(path, |file, folder| read(file, folder, false))
+    let config = load_with(path, |file, folder| read(file, folder, false))?;
+    if std::fs::metadata(path).is_ok_and(|file| file.permissions().mode() & 0o004 != 0) {
+        eprintln!(
+            "{}: any user of this machine can read it, and the settings of a plugin may have a \
+             secret: chmod 600, unless yours have none",
+            path.display()
+        );
+    }
+    Ok(config)
 }
 
 /// Reads the block `plugin` of a file, and nothing else of it. It may be of
@@ -74,10 +82,14 @@ pub fn load_lab(path: &Path, lab: &Lab) -> Result<Config, String> {
 }
 
 fn load_with<T>(path: &Path, read: impl Fn(Node, &Path) -> Result<T, String>) -> Result<T, String> {
-    let folder = path.parent().unwrap_or(Path::new("."));
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string());
-    text.and_then(|text| read(parse(&text)?, folder))
-        .map_err(|error| format!("{}: {error}", path.display()))
+    let loaded = || {
+        // From the root, for the plugins that take no other path.
+        let whole = std::path::absolute(path).map_err(|error| error.to_string())?;
+        let folder = whole.parent().unwrap_or(Path::new("/"));
+        let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        read(parse(&text)?, folder)
+    };
+    loaded().map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Whether a block `plugin` is of the bridge: the lab makes its master key
@@ -227,6 +239,7 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         limits: Limits::default(),
     };
     listen.end()?;
+    door.check().map_err(|why| format!("listen.{why}"))?;
 
     if let Some(mut limits) = file.section("limits")? {
         let all = &mut door.limits;
@@ -278,35 +291,35 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
     let authorities = std::fs::read(&door.client_ca_file);
     let authorities = authorities.map_err(|e| format!("listen.client_ca_file: {e}"))?;
     let (mut clients, mut permissions) = (Clients::default(), WrittenPermissions::default());
-    let mut seen = Vec::new();
     for (number, client) in file.list("clients")?.into_iter().enumerate() {
         let mut client = Section::of(format!("clients[{number}]"), client)?;
         let name = client.required("name")?;
+        // The audit trail has it in each line, and what cannot be audited is
+        // refused.
+        if name.len() > NAME_BYTES || name.contains('\0') {
+            let why = format!("must have {NAME_BYTES} bytes at most, and no U+0000");
+            return Err(client.wrong("name", &why));
+        }
         let fingerprint = client.text("certificate_sha256")?;
         let like = client.text("issuer_and_subject_of")?;
         let (key, enrolment) = match (fingerprint, like) {
             (Some(fingerprint), None) => {
-                let key = "certificate_sha256";
-                (
-                    key,
-                    Enrolment::fingerprint(&fingerprint)
-                        .map(|e| (e, fingerprint.replace(':', "").to_lowercase())),
-                )
+                ("certificate_sha256", Enrolment::fingerprint(&fingerprint))
             }
             (None, Some(like)) => {
-                let key = "issuer_and_subject_of";
-                let pem = std::fs::read(folder.join(&like)).map_err(|e| e.to_string());
-                let enrolment =
-                    pem.and_then(|pem| Enrolment::issuer_and_subject_of(&pem, &authorities));
-                (key, enrolment.map(|e| (e, like)))
+                let pem = std::fs::read(folder.join(like)).map_err(|e| e.to_string());
+                (
+                    "issuer_and_subject_of",
+                    pem.and_then(|pem| Enrolment::issuer_and_subject_of(&pem, &authorities)),
+                )
             }
             _ => {
                 let why = "give certificate_sha256 or issuer_and_subject_of, one of the two";
                 return Err(client.wrong("name", why));
             }
         };
-        let (enrolment, certificate) = enrolment.map_err(|why| client.wrong(key, &why))?;
-        if seen.contains(&name) || seen.contains(&certificate) {
+        let enrolment = enrolment.map_err(|why| client.wrong(key, &why))?;
+        if clients.has(&name, &enrolment) {
             return Err(client.wrong("name", "this client, or its certificate, is written twice"));
         }
         let mut operations = Vec::new();
@@ -333,7 +346,6 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         clients.enrol(&name, enrolment);
         permissions.allow(&name, operations);
         permissions.allow_processing_with(&name, states);
-        seen.extend([name, certificate]);
     }
 
     let mut section = file.section("catalogue")?.ok_or("catalogue: is missing")?;
@@ -357,6 +369,8 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         catalogue.idle_connections = connections as usize;
     }
     section.end()?;
+    let checked = catalogue.check();
+    checked.map_err(|error| format!("catalogue: {error}"))?;
 
     let mut core = core::Settings::default();
     let plugin = plugin(&mut file, folder, lab)?;
@@ -448,6 +462,9 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         log_level,
     })
 }
+
+/// The longest name of a client, which is what the catalogue keeps of it.
+const NAME_BYTES: usize = 1024;
 
 /// The longest time a setting can say, in seconds.
 const DAY: u64 = 24 * 60 * 60;
@@ -620,7 +637,11 @@ impl Section {
     }
 
     fn required(&mut self, key: &str) -> Result<String, String> {
-        self.text(key)?.ok_or_else(|| self.wrong(key, "is missing"))
+        match self.text(key)? {
+            None => Err(self.wrong(key, "is missing")),
+            Some(text) if text.is_empty() => Err(self.wrong(key, "is empty")),
+            Some(text) => Ok(text),
+        }
     }
 
     /// A path, taken from the folder of the configuration file unless it

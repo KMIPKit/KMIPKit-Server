@@ -37,8 +37,10 @@ with.
 
 ## How it starts
 
-1. It reads the file. What is wrong in it stops the server here, and
-   `validate` says the same without starting anything.
+1. It reads the file, and the files it names. What is wrong in them stops
+   the server here, and `validate` says the same without starting anything.
+   Not looked at yet: whether a file with a master key, or with a key of the
+   KMIP bridge, is there, which the plugin says when it opens.
 2. If the plugin runs in a process of its own, it connects to it, looks at
    who is there and greets it. A plugin that is not there, or is another,
    stops the server.
@@ -144,6 +146,8 @@ log_level: info
 - **The file holds no secret.** The private key, the password of the
   catalogue and the master key of the software plugin are in files of
   their own, and the file names them. It can be kept in a repository.
+  The `settings` of a plugin of another maker may have a secret: `run` and
+  `validate` warn if any user of the machine can read the file, and go on.
 - **A file with a secret that others can open is refused.** `key_file`,
   `password_file` and a master key must be files that only their owner can
   read or write (`chmod 600`).
@@ -193,9 +197,9 @@ key, nobody gets in.
 
 | Setting | What it is |
 |---|---|
-| `name` | The name of the client, of your choice. It is what the log says, and who owns what the client creates |
+| `name` | The name of the client, of your choice. It is what the log says, and who owns what the client creates. 1024 bytes at most, and written once |
 | `certificate_sha256` | Enrols one certificate: its SHA-256 fingerprint, 64 hexadecimal digits, with or without `:` |
-| `issuer_and_subject_of` | Enrols a certificate and those that renew it: a PEM file with a certificate of the client |
+| `issuer_and_subject_of` | Enrols a certificate and those that renew it: a PEM file with a certificate of the client. Two clients cannot have the same subject from the same authority, in whatever file |
 | `operations` | The operations the client may ask for, named as KMIP writes them in JSON and XML: `DiscoverVersions`, `GetAttributes` |
 | `process_with_keys` | Special permissions, none unless they are written: `Deactivated` and `Compromised`, the states other than *Active* in which the client may still decrypt with its keys. Never encrypt. See below |
 
@@ -521,6 +525,12 @@ The reasons are in
 new request, answers the requests under way, for
 `shutdown_timeout_seconds` at most, and ends. The other connections end
 with it.
+
+The task of the journal ends too. If it is in the middle of a call to the
+plugin it waits for that one, `plugin.timeout_seconds` at most, and leaves
+the rest for the next start. So what stops the server must give it the longer
+of the two times before it kills it: the unit of systemd gives 90 seconds, and
+`deploy/compose.yaml` 45.
 
 ## What it does not do yet
 

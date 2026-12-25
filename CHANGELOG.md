@@ -488,3 +488,38 @@ released yet.
     Compression Type Not Supported*.
   - With no IV and an *IV Length* the software plugin does not make, the
     error says that the IV is the plugin's.
+- **What an outside review found in the program.**
+  - **Two clients enrolled with the same subject of the same authority, from
+    two files or by two paths to one, are refused.** The first was taken for
+    the second, with its permissions and its keys.
+  - `validate` refuses what `run` could not start with: an address that is not
+    one, a certificate or an authority that cannot be read, a private key that
+    is not of the certificate, a bad name of the schema, an empty setting. And
+    a client whose name is empty, has more than 1024 bytes or has a U+0000:
+    each of its requests was *General Failure*.
+  - `kmipkit-server run server.yaml`, with the file named from its own folder
+    and a master key named from there too, starts. It was refused.
+  - A server that is told to stop no longer settles the whole journal first:
+    it ends the row it is at, and the next start takes the rest. With many
+    rows, or a request that hung, the system killed it.
+    `deploy/compose.yaml` gives it 45 seconds.
+  - Every command of the server turns its core dumps off before it reads
+    anything. `create-master-key` and `validate` did not, and the others did
+    after they had read their secrets.
+  - `kmipkit-server health` fails if another program is at that address and
+    says something first.
+  - The folder of a plugin that a lab starts has a random name, and not the
+    number of the process, which another user could take before.
+  - The guide of systemd closes `/etc/kmipkit-server` to other users, and puts
+    the user of the server in the group of the plugin, which `check-plugin`
+    needs by hand.
+  - `run` and `validate` warn if any user of the machine can read the
+    configuration file: the `settings` of a plugin may have a secret.
+- **What an outside review found in the contract and in a plugin in a process of
+  its own.**
+  - `checked` answers `Internal` when a backend gives more or fewer random
+    bytes than it was asked for.
+  - A plugin that is told to stop no longer serves the connection that waited
+    for its turn.
+  - The server does not take a reference of long data of more than 4 KiB from a
+    plugin in another process. It kept up to 20 MiB for each.

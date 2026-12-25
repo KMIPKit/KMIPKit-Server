@@ -1,7 +1,7 @@
 //! The executable, as an operator runs it: the configuration file it
 //! takes and refuses, what it says when it starts, and how it stops.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
@@ -233,6 +233,7 @@ fn example() -> String {
 #[test]
 fn the_example_of_the_documentation_is_valid_and_complete() {
     let folder = Folder::new();
+    std::fs::write(folder.path.join("catalogue-ca.pem"), folder.authority.pem()).unwrap();
     let example = example();
     assert_eq!(folder.validate(&example), None);
     assert_eq!(folder.validate(&folder.configuration()), None);
@@ -392,6 +393,110 @@ fn what_a_setting_cannot_be_is_an_error_that_names_it() {
     folder.refused(&twice, "clients[1]");
     let again = format!("  - name: other\n    certificate_sha256: {fingerprint}\ncatalogue:");
     folder.refused(&valid.replace("catalogue:", &again), "written twice");
+    // The same certificates in another file, or by another path: the first
+    // client would answer for the second.
+    let renewed = folder.authority.issue("app");
+    std::fs::write(
+        folder.path.join("clients/renewed.pem"),
+        renewed.certificate_pem(),
+    )
+    .unwrap();
+    let two = |other: &str| {
+        let more = format!(
+            "  - name: app\n    issuer_and_subject_of: clients/app.pem\n  - name: {other}\ncatalogue:"
+        );
+        valid.replace("catalogue:", &more)
+    };
+    for like in ["./clients/app.pem", "clients/renewed.pem"] {
+        let other = format!("other\n    issuer_and_subject_of: {like}");
+        folder.refused(&two(&other), "clients[2].name: this client, or its");
+    }
+    // A client may have the name of a file.
+    let other = format!(
+        "clients/app.pem\n    certificate_sha256: {}",
+        renewed.fingerprint()
+    );
+    assert_eq!(folder.validate(&two(&other)), None);
+}
+
+/// What `run` would refuse as it starts, or what would fail each request of
+/// a client, is refused by `validate` too.
+#[test]
+fn what_would_not_start_or_not_serve_is_not_valid() {
+    let folder = Folder::new();
+    let valid = folder.configuration();
+    let long = "x".repeat(1025);
+    for name in ["\"\"", "\"a\\0b\"", long.as_str()] {
+        let named = valid.replace("- name: lab", &format!("- name: {name}"));
+        folder.refused(&named, "clients[0].name: ");
+    }
+    let longest = valid.replace("- name: lab", &format!("- name: {}", &long[1..]));
+    assert_eq!(folder.validate(&longest), None);
+
+    folder.write("garbage.pem", "not a certificate\n", 0o600);
+    folder.lab.write(&folder.path, "another");
+    for (good, wrong, why) in [
+        ("127.0.0.1:0", "not-an-address", "listen.address: "),
+        (
+            "_file: server.pem",
+            "_file: none.pem",
+            "listen.certificate_file: ",
+        ),
+        (
+            "_file: server.pem",
+            "_file: garbage.pem",
+            "listen.certificate_file: ",
+        ),
+        ("clients-ca.pem", "garbage.pem", "listen.client_ca_file: "),
+        (
+            "server.key",
+            "garbage.pem",
+            "listen.key_file: it cannot be read",
+        ),
+        (
+            "server.key",
+            "another.key",
+            "listen.key_file: it is not the key",
+        ),
+        ("host: 127.0.0.1", "host: \"\"", "catalogue.host: is empty"),
+        ("  port: 1\n", "  schema: Bad Schema;\n", "catalogue: "),
+        ("  port: 1\n", "  ca_file: none.pem\n", "catalogue: "),
+    ] {
+        assert!(valid.contains(good), "{good}");
+        folder.refused(&valid.replace(good, wrong), why);
+    }
+}
+
+/// A warning and no more: a file with no secret may be of everybody.
+#[test]
+fn a_file_that_any_user_can_read_is_said() {
+    let folder = Folder::new();
+    let valid = folder.configuration();
+    for command in ["validate", "run"] {
+        for (mode, is_said) in [(0o644, true), (0o604, true), (0o640, false), (0o600, false)] {
+            // With no PostgreSQL there, `run` ends after it.
+            let mut server = folder.command(command, &valid);
+            folder.write("server.yaml", &valid, mode);
+            let output = server.output().unwrap();
+            assert_eq!(output.status.success(), command == "validate");
+            let said = String::from_utf8(output.stderr).unwrap();
+            let line = "server.yaml: any user of this machine can read it";
+            assert_eq!(said.matches(line).count(), usize::from(is_said), "{said}");
+        }
+    }
+}
+
+/// As the guide writes the commands: from the folder of the file.
+#[test]
+fn a_file_named_from_its_own_folder_is_read() {
+    let folder = Folder::new();
+    folder.write("server.yaml", &folder.configuration(), 0o644);
+    for file in ["server.yaml", "./server.yaml"] {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+        server.current_dir(&folder.path).args(["validate", file]);
+        let output = server.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
 }
 
 #[test]
@@ -1417,6 +1522,40 @@ fn health_is_a_server_that_attends_and_not_a_port_that_is_open() {
     let hangs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     assert_eq!(health(&hangs.local_addr().unwrap().to_string()), Some(1));
     assert_eq!(health("localhost"), Some(1));
+    // Another program, which speaks first.
+    let speaks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = speaks.local_addr().unwrap().to_string();
+    let speaker = std::thread::spawn(move || {
+        let (mut client, _) = speaks.accept().unwrap();
+        client.write_all(b"SSH-2.0-another\r\n").unwrap();
+        client
+    });
+    assert_eq!(health(&address), Some(1));
+    speaker.join().unwrap();
+}
+
+/// No command reads a secret while another process of its user could read
+/// its memory: a process whose memory is not dumped is of root in `/proc`.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_memory_is_closed_before_the_file_is_read() {
+    use std::os::unix::fs::MetadataExt;
+    let folder = Folder::new();
+    // Nobody writes in it: the command waits where it opens the file.
+    let file = folder.path.join("server.yaml");
+    let made = Command::new("mkfifo").arg(&file).status().unwrap();
+    assert!(made.success());
+    for command in ["validate", "run", "check-plugin"] {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+        let server = server.arg(command).arg(&file).stderr(Stdio::null());
+        let server = Running(server.spawn().unwrap());
+        let memory = format!("/proc/{}/environ", server.id());
+        let start = std::time::Instant::now();
+        while std::fs::metadata(&memory).unwrap().uid() != 0 {
+            assert!(start.elapsed().as_secs() < 5, "{command}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
 
 #[test]
@@ -1906,7 +2045,15 @@ fn a_lab_starts_the_program_of_a_plugin_and_ends_it() {
     let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
     program(&folder, "software");
     let plugin = "plugin:\n  name: software\n  program: software\n";
-    let (server, said, mut log, port) = listening(folder.lab(&catalogue, plugin));
+    // A temporary folder that is a symbolic link, as that of macOS.
+    let (place, mut lab) = (Place::new("tmp"), folder.lab(&catalogue, plugin));
+    let real = place.0.join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, place.0.join("link")).unwrap();
+    lab.env("TMPDIR", place.0.join("link"));
+    let (server, said, mut log, port) = listening(lab);
+    let folders = || std::fs::read_dir(&real).unwrap().count();
+    assert_eq!(folders(), 1);
     let of = folder.path.join("lab/clients");
     let tls = TlsConfig::new()
         .ca_file(of.join("test-ca.pem"))
@@ -1917,13 +2064,11 @@ fn a_lab_starts_the_program_of_a_plugin_and_ends_it() {
     let usage = CryptographicUsageMask::ENCRYPT;
     let key = key.cryptographic_usage_mask(usage).send().unwrap();
     client.get(key.unique_identifier).send().unwrap();
-    let id = server.id();
     stop(server, said, &mut log);
     assert!(log.contains("the plugin was started here, as the process"));
     assert!(log.contains("connected to the plugin software"), "{log}");
     assert!(!log.contains("ERROR"), "{log}");
-    let left = std::env::temp_dir().join(format!("kmipkit-lab-{id}"));
-    assert!(!left.exists());
+    assert_eq!(folders(), 0);
 
     // A server that is not a lab starts no plugin.
     let configuration = folder.configuration();

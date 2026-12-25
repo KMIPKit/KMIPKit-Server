@@ -157,7 +157,8 @@ plugin:
   unless it is whole. It is started with `--socket`, `--server-user` and
   `--log-level`, which is what a plugin made with
   [`kmipkit-plugin-process`](plugin-author.md) takes. The socket is in a
-  folder of its own in `/tmp`.
+  folder of its own, with a new name each time, in the temporary folder of
+  the system (`TMPDIR`, or `/tmp`).
 - `name`, `settings` and `timeout_seconds` are those of any
   [`plugin`](configuration.md#a-plugin-in-another-process). The software
   plugin with no `settings` takes the master key of the lab: with
@@ -208,7 +209,8 @@ kmipkit-server health 127.0.0.1:5696
 
 It ends with 0 if a server attends at that address, and with 1 if not. It
 opens a connection, says nothing and waits for the server to close it, so a
-server that hangs with its port open is not well. It needs no certificate,
+server that hangs with its port open is not well, and a program that says
+something first is another. It needs no certificate,
 asks for nothing, and leaves no line in the audit trail; in the log, one at
 `debug`.
 
@@ -222,8 +224,8 @@ starts, with certificates and a master key of your own and the clients you
 enrol, is in [`configuration.md`](configuration.md). The image runs it too:
 its entry point is the program, and what it reads is given to it in volumes.
 
-**Its memory has keys.** The server turns its own core dumps off when it
-starts, on Linux, and so does a plugin made with `kmipkit-plugin-process`.
+**Its memory has keys.** The server, and each of its commands, turns its own
+core dumps off before it reads anything, on Linux, and so does a plugin made with `kmipkit-plugin-process`.
 Swap is of the machine: turn it off, or keep the services out of it, as the
 units below do.
 
@@ -241,16 +243,19 @@ Each side has its user, and they share the group of the socket:
 
 ```bash
 sudo groupadd --system kmipkit-plugin
-sudo useradd --system --user-group --shell /usr/sbin/nologin kmipkit-server
+sudo useradd --system --user-group --groups kmipkit-plugin --shell /usr/sbin/nologin kmipkit-server
 sudo useradd --system --gid kmipkit-plugin --shell /usr/sbin/nologin kmipkit-plugin-example
 sudo install kmipkit-server kmipkit-plugin-example /usr/local/bin
 sudo install --mode 644 kmipkit-server.service kmipkit-plugin-example.service /etc/systemd/system
 echo "SERVER_USER=$(id -u kmipkit-server)" | sudo tee /etc/kmipkit-plugin.env
+sudo install --directory --owner kmipkit-server --group kmipkit-server --mode 700 /etc/kmipkit-server
+sudo install --owner kmipkit-server --group kmipkit-server --mode 600 server.yaml server.key postgres-password /etc/kmipkit-server   # and every other file it names
 ```
 
 `SERVER_USER` is the only user the plugin serves. In
 `/etc/kmipkit-server/server.yaml`, which is of the user `kmipkit-server` as
-every file it names:
+every file it names. Nobody else reads it: it says who the clients are, and
+the `settings` of a plugin may have a secret:
 
 ```yaml
 plugin:
@@ -264,6 +269,7 @@ plugin:
 
 ```bash
 sudo systemctl enable --now kmipkit-plugin-example
+sudo -u kmipkit-server kmipkit-server validate /etc/kmipkit-server/server.yaml
 sudo systemctl enable --now kmipkit-server
 ```
 

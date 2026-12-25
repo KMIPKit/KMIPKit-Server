@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use openssl::rand::rand_bytes;
 use rustix::process::{Pid, Signal, geteuid, kill_process};
 
 /// How long it has to listen.
@@ -32,10 +33,16 @@ impl Program {
     pub fn new(path: &Path) -> Result<Program, String> {
         // One with no `/` would be looked for in the PATH.
         let path = std::path::absolute(path).map_err(|error| format!("plugin.program: {error}"))?;
-        let folder = format!("kmipkit-lab-{}", std::process::id());
+        // A name nobody can take before, nor an earlier plugin still have. And
+        // with no symbolic link, which the path of a socket cannot have.
+        let place = std::env::temp_dir().canonicalize();
+        let place = place.map_err(|error| format!("the temporary folder: {error}"))?;
+        let mut name = [0; 8];
+        rand_bytes(&mut name).map_err(|error| error.to_string())?;
+        let name = u64::from_ne_bytes(name);
         Ok(Program {
             path,
-            folder: std::env::temp_dir().join(folder),
+            folder: place.join(format!("kmipkit-lab-{name:016x}")),
         })
     }
 

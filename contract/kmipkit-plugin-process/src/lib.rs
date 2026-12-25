@@ -321,6 +321,10 @@ async fn connection(stream: UnixStream, process: i32, shared: Shared) {
         );
         return;
     };
+    // Who waited for its turn has it before the process that ends.
+    if *shared.stop.borrow() {
+        return;
+    }
     log::debug!("the process {process} connects");
     let session = Arc::new(Session::new(shared.plugin, shared.info, shared.changes));
     let own = Arc::clone(&session);

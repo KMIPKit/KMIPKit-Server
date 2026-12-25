@@ -163,7 +163,8 @@ WHERE outcome LIKE '% key)' ORDER BY seq;
 
 The buffers of the data are erased from memory when the answer has been
 sent, and those of data that nobody ended when it is forgotten. The
-buffers of TLS are OpenSSL's.
+buffers of TLS are OpenSSL's, and with a plugin in another process those of
+gRPC and of its socket are not erased.
 
 ## What it does not do yet
 

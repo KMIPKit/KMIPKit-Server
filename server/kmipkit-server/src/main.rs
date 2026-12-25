@@ -42,6 +42,8 @@ const NOTICE: &str = "KMIPKit-Server is NOT FOR PRODUCTION: it has had no extern
                       must not hold keys that protect anything real.";
 
 fn main() -> ExitCode {
+    // Before anything is read: every command but `health` has a secret.
+    no_core_dumps();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let done = match arguments.as_slice() {
@@ -94,13 +96,17 @@ fn health(address: &str) -> Result<(), String> {
     let at: SocketAddr = address
         .parse()
         .map_err(|_| format!("{address}: not an address and a port, as 127.0.0.1:5696"))?;
-    let attended = TcpStream::connect_timeout(&at, wait).and_then(|mut server| {
+    let said = TcpStream::connect_timeout(&at, wait).and_then(|mut server| {
         server.set_read_timeout(Some(wait))?;
         server.shutdown(Shutdown::Write)?;
         server.read(&mut [0])
     });
-    attended.map_err(|error| format!("{address}: nobody attends: {error}"))?;
-    println!("{address}: a server attends");
+    match said {
+        Ok(0) => println!("{address}: a server attends"),
+        // This server says nothing to who says nothing.
+        Ok(_) => return Err(format!("{address}: what attends is another program")),
+        Err(error) => return Err(format!("{address}: nobody attends: {error}")),
+    }
     Ok(())
 }
 
@@ -134,7 +140,6 @@ fn check_plugin(
 ) -> Result<(), String> {
     let config = config::load_plugin(file)?;
     log_from(log::LevelFilter::Info)?;
-    no_core_dumps();
     let program = config.program.as_ref();
     let started = program
         .map(|program| program.start(log::LevelFilter::Info, false))
@@ -180,8 +185,6 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
         let registered = signal_hook::flag::register(signal, Arc::clone(&stop));
         registered.map_err(|error| format!("the stop signals cannot be caught: {error}"))?;
     }
-
-    no_core_dumps();
 
     // Who the plugin is, then the catalogue, then the backend: a catalogue
     // that was made with another plugin stops the server here, before the
@@ -242,10 +245,10 @@ fn no_core_dumps() {
     if let Err(error) =
         rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
     {
-        log::warn!("the core dumps of the server cannot be turned off: {error}");
+        eprintln!("the core dumps of the server cannot be turned off: {error}");
     }
     #[cfg(not(target_os = "linux"))]
-    log::warn!("the core dumps of the server are not turned off: this system has another way");
+    eprintln!("the core dumps of the server are not turned off: this system has another way");
 }
 
 /// Makes a master key of the software plugin in a new file, which only

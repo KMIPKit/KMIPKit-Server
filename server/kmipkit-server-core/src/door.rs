@@ -8,6 +8,7 @@
 //! it, in [`clients`]. `docs/configuration.md` has the settings.
 
 use std::collections::HashMap;
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,6 +17,8 @@ use std::time::{Duration, Instant};
 use kmipkit::Secret;
 use kmipkit::transport::listener::{Incoming, Listener, ListenerConfig, is_accept_timeout};
 use kmipkit::transport::{Error as Transport, Responder as _};
+use openssl::pkey::PKey;
+use openssl::x509::X509;
 
 #[cfg(feature = "lab")]
 pub mod certificates;
@@ -42,6 +45,36 @@ pub struct Settings {
     pub client_ca_file: PathBuf,
     /// How much of everything a client may take.
     pub limits: Limits,
+}
+
+impl Settings {
+    /// Whether the door could open with these files and this address,
+    /// without opening it. The error starts with the setting that is wrong,
+    /// and quotes nothing of a file.
+    pub fn check(&self) -> Result<(), String> {
+        if let Err(error) = self.address.to_socket_addrs() {
+            return Err(format!("address: {error}"));
+        }
+        let read = |setting: &str, file: &PathBuf| {
+            std::fs::read(file).map_err(|error| format!("{setting}: {error}"))
+        };
+        let certificates = |setting: &str, file: &PathBuf| {
+            X509::stack_from_pem(&read(setting, file)?)
+                .ok()
+                .filter(|certificates| !certificates.is_empty())
+                .ok_or_else(|| format!("{setting}: it cannot be read as PEM certificates"))
+        };
+        certificates("client_ca_file", &self.client_ca_file)?;
+        let chain = certificates("certificate_file", &self.certificate_file)?;
+        let key = Secret::new(read("key_file", &self.key_file)?);
+        // With no password: OpenSSL would ask for one at the terminal.
+        let key = PKey::private_key_from_pem_callback(&key, |_| Ok(0))
+            .map_err(|_| "key_file: it cannot be read as a private key in PEM with no password")?;
+        match chain[0].public_key() {
+            Ok(public) if public.public_eq(&key) => Ok(()),
+            _ => Err("key_file: it is not the key of certificate_file".to_owned()),
+        }
+    }
 }
 
 /// The limits of the door. Each is a setting, with a default.
