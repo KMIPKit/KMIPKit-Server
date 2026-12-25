@@ -555,7 +555,7 @@ impl Core {
                 }
                 Err(StoreError::Busy) => {
                     let why = "another operation on this object is not finished";
-                    return Err(catalogue_refusal(why));
+                    return self.answer(call, id, Err(catalogue_refusal(why)));
                 }
                 Err(error) => {
                     // The change and its line are saved together or not at

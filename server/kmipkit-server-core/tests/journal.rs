@@ -212,6 +212,28 @@ fn a_response_that_would_not_fit_is_refused_before_anything_is_made() {
     lab.settled();
 }
 
+#[test]
+fn what_the_door_answers_itself_and_does_not_fit_is_not_written_as_done() {
+    let lab = Lab::new();
+    let version = Version::V2_1;
+    let request = QueryRequest {
+        query_functions: vec![QueryFunction::QueryOperations.into()],
+        ..QueryRequest::default()
+    };
+    let item = RequestBatchItem::new(Operation::Query, request.encode(version).unwrap());
+    let mut request = RequestMessage::new(version, vec![item]);
+    request.header.maximum_response_size = Some(150);
+    let response = lab.ask_as("lab", &request);
+    assert_eq!(
+        answer_of(&response, 0).unwrap_err(),
+        ResultReason::ResponseTooLarge
+    );
+    let lines = lab.audit();
+    let said: Vec<_> = lines.iter().map(|line| line.3.as_str()).collect();
+    assert_eq!(said, ["failed: ResponseTooLarge"]);
+    lab.settled();
+}
+
 // --- Create: each place it can be cut ------------------------------------------
 
 /// The writes of a creation: the row and the line of the intention (1, 2)

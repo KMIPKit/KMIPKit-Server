@@ -178,3 +178,77 @@ fn an_undo_that_is_not_saved_leaves_the_items_done_and_says_so() {
     assert_eq!(lab.state(&id), State::Active);
     lab.settled();
 }
+
+#[test]
+fn a_failure_that_does_not_fit_in_the_response_undoes_the_batch_too() {
+    let lab = lab();
+    // Whatever the client lets the response be: the batch is done whole,
+    // or nothing of it is. The sizes go from where nothing fits to where
+    // everything does, past the one where the first answer fits and the
+    // failure of the second does not.
+    for most in (96..640).step_by(8) {
+        let id = lab.create_with(V, vec![]).unwrap();
+        let items = vec![
+            activate_item(V, Some(&id)),
+            get_attributes_item(V, Some(&id), &[]),
+        ];
+        let mut request = batch(V, items);
+        request.header.batch_error_continuation_option =
+            Some(BatchErrorContinuationOption::Undo.into());
+        request.header.maximum_response_size = Some(most);
+        let response = lab.ask_as("lab", &request);
+        let statuses = response.batch_items.iter();
+        let done = statuses.filter(|item| item.result_status == ResultStatus::Success);
+        let whole = done.count() == 2;
+        let expected = if whole {
+            State::Active
+        } else {
+            State::PreActive
+        };
+        assert_eq!(lab.state(&id), expected, "with {most} bytes");
+    }
+    lab.settled();
+}
+
+#[test]
+fn a_permission_comes_before_what_can_be_undone_and_a_refusal_has_its_lines() {
+    // This backend keeps the state of its keys: an Activate is not undone.
+    let lab = Lab::new();
+    let id = lab.create().unwrap();
+    let items = vec![
+        activate_item(V, Some(&id)),
+        check_item(V, Some(&id), None),
+    ];
+    let mut request = batch(V, items);
+    request.header.batch_error_continuation_option =
+        Some(BatchErrorContinuationOption::Undo.into());
+    // "reader" may ask for neither: it is told so, and nothing of what the
+    // server can undo.
+    let response = lab.ask_as("reader", &request);
+    assert_eq!(
+        answer_of(&response, 0).unwrap_err(),
+        ResultReason::PermissionDenied
+    );
+    assert_eq!(response.batch_items.len(), 1);
+    // "lab" may: the request is refused whole, each item with its line.
+    let before = lab.audit().len();
+    let response = lab.ask_as("lab", &request);
+    for item in 0..2 {
+        assert_eq!(
+            answer_of(&response, item).unwrap_err(),
+            ResultReason::FeatureNotSupported
+        );
+    }
+    let lines = lab.audit();
+    let said: Vec<_> = lines[before..]
+        .iter()
+        .map(|line| (line.0.as_str(), line.1.as_str(), line.3.as_str()))
+        .collect();
+    let failed = "failed: FeatureNotSupported";
+    assert_eq!(
+        said,
+        [("lab", "Activate", failed), ("lab", "Check", failed)]
+    );
+    assert_eq!(lab.state(&id), State::PreActive);
+    lab.settled();
+}

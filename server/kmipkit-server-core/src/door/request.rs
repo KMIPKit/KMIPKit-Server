@@ -297,14 +297,31 @@ impl Responder {
         if header.client_correlation_value.is_some() {
             response.header.server_correlation_value = None;
         }
+        // The whole request is refused: every item of it fails, with its
+        // line of the audit trail, or with why that could not be written.
+        let refuse_all = |mut response: ResponseMessage, refusal: Refusal| {
+            for item in &request.batch_items {
+                let call = Call {
+                    client,
+                    identity,
+                    permissions: &*self.permissions,
+                    version,
+                    correlation,
+                    request: number,
+                    item,
+                    placeholder: &mut None,
+                    undo: None,
+                    so_far: &response,
+                    most: None,
+                };
+                let audited = self.operations.audit(&call, Some(&refusal));
+                let said = audited.err().unwrap_or_else(|| refusal.clone());
+                response.batch_items.push(failure(item, said));
+            }
+            response
+        };
         if let Some(refusal) = unsupported(request) {
-            // The whole request is refused: every item of it fails.
-            response.batch_items = request
-                .batch_items
-                .iter()
-                .map(|item| failure(item, refusal.clone()))
-                .collect();
-            return response;
+            return refuse_all(response, refusal);
         }
         // *Undo* (KMIP 2.1, section 9.6: "If any operation in the request
         // fails, then the server SHALL undo all the previous operations").
@@ -313,9 +330,14 @@ impl Responder {
         // last, which is never undone, has to be one that can.
         let undo = on_error == Some(BatchErrorContinuationOption::Undo);
         let last = request.batch_items.len().saturating_sub(1);
+        // An operation the client may not ask for fails, and is told so
+        // when its turn comes: nothing of it is undone, and nothing is said
+        // here of what the server can undo (decision 0013, point 6).
         let cannot = request.batch_items[..last].iter().find(|item| {
             let operation = item.operation.known();
-            operation.is_some_and(|operation| !self.undoes(operation))
+            operation.is_some_and(|operation| {
+                self.permissions.may(client, operation) && !self.undoes(operation)
+            })
         });
         if let Some(item) = cannot.filter(|_| undo) {
             let operation = item.operation;
@@ -324,12 +346,7 @@ impl Responder {
                  only be the last item"
             );
             let refusal = Refusal::new(ResultReason::FeatureNotSupported, why);
-            response.batch_items = request
-                .batch_items
-                .iter()
-                .map(|item| failure(item, refusal.clone()))
-                .collect();
-            return response;
+            return refuse_all(response, refusal);
         }
         let steps = RefCell::new(Vec::new());
         // In the order of the request, always. *Batch Order Option* false
@@ -372,14 +389,13 @@ impl Responder {
                     encode(response).is_ok_and(|bytes| !fits(bytes.len(), most))
                 })
             };
+            let mut ends = false;
             if too_large(&response) {
-                let why = "the response is larger than the Maximum Response Size";
-                answered = failure(item, Refusal::new(ResultReason::ResponseTooLarge, why));
+                answered = failure(item, too_large_refusal());
                 response.batch_items.pop();
                 response.batch_items.push(answered.clone());
-                if too_large(&response) {
-                    break;
-                }
+                // After what a failure undoes: it is a failure too.
+                ends = too_large(&response);
             }
             if !answered.is_success() && undo {
                 let undone = self.operations.undo(client, number, &steps.borrow());
@@ -404,7 +420,8 @@ impl Responder {
             // *Stop* unless told: what follows a failure is not performed,
             // and has no response (KMIP 2.1, section 9.6: "If not
             // specified, then Stop is assumed").
-            if !answered.is_success() && on_error != Some(BatchErrorContinuationOption::Continue) {
+            let goes_on = on_error == Some(BatchErrorContinuationOption::Continue);
+            if ends || (!answered.is_success() && !goes_on) {
                 break;
             }
         }
@@ -432,7 +449,11 @@ impl Responder {
             return self.operations.perform(call);
         }
         let answer = if allowed {
-            self.own(call)
+            // Asked before its line is written, which says how it went.
+            self.own(call).and_then(|payload| match call.fits(&payload) {
+                true => Ok(payload),
+                false => Err(too_large_refusal()),
+            })
         } else {
             let why = format!("this client may not ask for {}", call.item.operation);
             Err(Refusal::new(ResultReason::PermissionDenied, why))
@@ -623,6 +644,11 @@ fn discover_versions(request: &DiscoverVersionsRequest) -> DiscoverVersionsRespo
             .collect(),
         ..DiscoverVersionsResponse::default()
     }
+}
+
+fn too_large_refusal() -> Refusal {
+    let why = "the response is larger than the Maximum Response Size";
+    Refusal::new(ResultReason::ResponseTooLarge, why)
 }
 
 fn not_supported(operation: Enumerated<Operation>) -> Refusal {
