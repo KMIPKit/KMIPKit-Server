@@ -415,6 +415,12 @@ released yet.
   `check-plugin --endurance <seconds>`, and are "not tried" without it. The
   fake backend goes away with `FakePlugin::set_away`, and has 17 faults more,
   in `Fault::ENDURANCE`.
+- **The kit for authors is tried from outside.**
+  `scripts/test-plugin-outside.sh` follows
+  [`docs/plugin-author.md`](docs/plugin-author.md) in an empty folder that is
+  not of the repository, with the blocks of the page itself, and the
+  continuous integration runs it. Nothing the plugin is built on is under the
+  AGPL: it looks at every crate. The page says what there is in the kit.
 - **A call about another key no longer ends long data**, in the software
   plugin, the PKCS#11 one and the KMIP bridge. It was refused, and the long
   data was lost with it.

@@ -13,6 +13,19 @@ matter.
 [`contract.md`](contract.md) has the rules a plugin keeps. Read it before you
 write one for a real backend.
 
+## What there is for you
+
+Everything here is under Apache-2.0, and depends on nothing under the AGPL.
+
+| | What it is |
+|---|---|
+| [`kmipkit-plugin`](../contract/kmipkit-plugin/src/backend.rs) | The contract: the two traits you write, and their types. [`contract.md`](contract.md) has its rules |
+| [`kmipkit-plugin-process`](../contract/kmipkit-plugin-process/src/lib.rs) | Makes a process of your plugin: the socket, who may connect, the messages, the end |
+| [`kmipkit-plugin-check`](../contract/kmipkit-plugin-check/src/lib.rs) | The checker. [`contract-checks.md`](contract-checks.md) says what it looks at, and [`plugin-report.md`](plugin-report.md) how to read what it says |
+| [`kmipkit-plugin-fake`](../contract/kmipkit-plugin-fake/src/lib.rs) | A backend in memory with every call. To read, and to try what calls a plugin |
+| [`kmipkit-plugin-grpc`](../contract/kmipkit-plugin-grpc/proto/plugin.proto) | The messages, for a plugin that is not in Rust |
+| [`kmipkit-plugin-example`](../contract/kmipkit-plugin-example/src/main.rs) | The plugin of this page, to copy, with its [unit of systemd](../contract/kmipkit-plugin-example/systemd/kmipkit-plugin-example.service) |
+
 ## Why a process of its own
 
 A plugin can be compiled into the server, or run apart. Apart:
@@ -29,7 +42,9 @@ You write the same code either way: two traits.
 
 ## 1. The folder
 
-You need Rust 1.94 or later, a C compiler, and OpenSSL 3 with its headers.
+You need Linux, Rust 1.94 or later ([rustup](https://rustup.rs)), a C
+compiler, and OpenSSL 3 with its headers. In Debian and Ubuntu, all but Rust
+is `sudo apt install build-essential pkg-config libssl-dev git curl`.
 Nothing is published yet, so the packages come from the repository.
 
 ```bash
@@ -209,6 +224,11 @@ For a plugin that is running already, write `process` with its socket and
 its user in the place of `program`
 ([`configuration.md`](configuration.md#a-plugin-in-another-process)). It has
 one connection: stop the server first.
+
+**Before you give it to anybody**, run the checker with a time, from a test:
+[the endurance part](plugin-report.md#the-endurance-part) makes many calls at
+once, turns your backend off and on, and looks at what grows. Tell it your
+secrets too (`Options::secrets`), so that it looks for them in your errors.
 
 ## 7. A server with it
 
