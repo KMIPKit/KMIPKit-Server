@@ -610,9 +610,14 @@ pub(super) fn asked(
         // for elliptic curve public keys", and the three versions say the
         // same. This server compresses no point: a key is given in the
         // compression its Key Block says it came in (section 3.1), and in
-        // no other.
+        // no other; and in another format its point is written whole.
         let has = match &object {
-            ManagedObject::PublicKey(block) => block.key_compression_type,
+            ManagedObject::PublicKey(block) => {
+                let converted = format.is_some_and(|format| format != block.key_format_type);
+                let whole = KeyCompressionType::EcPublicKeyTypeUncompressed.into();
+                let kept = block.key_compression_type;
+                kept.map(|kept| if converted { whole } else { kept })
+            }
             _ => None,
         };
         if has != Some(asked) {
