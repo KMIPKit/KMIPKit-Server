@@ -291,7 +291,7 @@ plugin:
 | It is put in again | | The next call finds it by its serial number, and logs in. Long data that was half way is lost |
 | A session dies, or somebody ends the login | Nothing: the call opens another | It says so in its log |
 | The PIN is changed while it runs | Nothing, until the login is lost. Then as with the token out | It tries the new one of the file. If it is the old one: once, and never again until the server starts |
-| The device fails while it creates or destroys | *Protection Storage Unavailable*, or *General Failure* | Nobody knows. The journal looks for the key by its label, and undoes or finishes ([`journal.md`](journal.md)) |
+| The device fails, or the session is closed, while it creates or destroys | *Protection Storage Unavailable*, or *General Failure* | Nobody knows. The journal looks for the key by its label, and undoes or finishes ([`journal.md`](journal.md)) |
 | A key is destroyed with another tool | *Encrypt* and the others are *Key Value Not Present*, and *Destroy* works | The catalogue has its object until somebody destroys it |
 | Its uses are changed with another tool | *Permission Denied* for what it lost | The token applies them, and the server what the catalogue says: both |
 | Two keys have one label and one `CKA_ID` | *General Failure* | The plugin does not choose |

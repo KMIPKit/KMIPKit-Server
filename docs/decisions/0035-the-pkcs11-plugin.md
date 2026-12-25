@@ -130,7 +130,10 @@ why.
 
 21. **A failure of the device in a function that changes the token is
     `OutcomeUnknown`**, though PKCS#11 does not say whether it did it. The
-    journal looks for the key by its label.
+    journal looks for the key by its label. So is a session or a token that
+    went "during the execution of the function" (PKCS#11 2.40, section
+    5.1.2). A session or a token that was not there when the function was
+    called is `Unavailable`: it did nothing.
 
 ## Dependencies
 
