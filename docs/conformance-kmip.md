@@ -28,9 +28,9 @@ a draft.
 
 | KMIP | Cases | Pass | Fail, as expected |
 |---|---:|---:|---:|
-| 2.0 | 59 | 15 | 44 |
-| 2.1 | 59 | 15 | 44 |
-| 3.0 | 68 | 15 | 53 |
+| 2.0 | 59 | 40 | 19 |
+| 2.1 | 59 | 41 | 18 |
+| 3.0 | 68 | 42 | 26 |
 
 No other case fails: one that did would fail the run, and so would one of
 these that passed.
@@ -42,40 +42,15 @@ these that passed.
 | AKLC-M-1-20 | It asks the *Digest* of a key the other server made. Cosmian KMS 5.30.0 gives one that is not of the key material, so the bridge does not pass it on (decision 0036) |
 | AKLC-M-2-20 | As AKLC-M-1-20 |
 | AKLC-M-3-20 | As AKLC-M-1-20 |
-| BL-M-11-20 | As BL-M-3-20 |
 | BL-M-13-20 | It registers a DSA key. The bridge takes private keys of RSA and of the curves (decision 0036) |
 | BL-M-2-20 | It undoes an *Activate* in a batch. The other server has the state, and KMIP has no operation that takes a key back to Pre-Active (decision 0024) |
-| BL-M-3-20 | It makes or registers a key with an *Activation Date*. This server is not able yet to take that date to a backend that keeps the state of its keys, and says so with Feature Not Supported (decision 0019). *Create* and then *Activate* does work |
-| BL-M-4-20 | As BL-M-3-20 |
-| BL-M-5-20 | As BL-M-3-20 |
-| BL-M-7-20 | As BL-M-3-20 |
-| CS-AC-M-1-20 | As BL-M-3-20 |
-| CS-AC-M-3-20 | As BL-M-3-20 |
-| CS-AC-M-4-20 | As BL-M-3-20 |
-| CS-AC-M-5-20 | As BL-M-3-20 |
-| CS-AC-M-6-20 | As BL-M-3-20 |
-| CS-AC-M-8-20 | As BL-M-3-20 |
-| CS-BC-M-1-20 | As BL-M-3-20 |
-| CS-BC-M-10-20 | As BL-M-3-20 |
-| CS-BC-M-11-20 | As BL-M-3-20 |
-| CS-BC-M-12-20 | As BL-M-3-20 |
-| CS-BC-M-13-20 | As BL-M-3-20 |
-| CS-BC-M-14-20 | As BL-M-3-20 |
-| CS-BC-M-2-20 | As BL-M-3-20 |
-| CS-BC-M-3-20 | As BL-M-3-20 |
-| CS-BC-M-4-20 | As BL-M-3-20 |
-| CS-BC-M-5-20 | As BL-M-3-20 |
-| CS-BC-M-6-20 | As BL-M-3-20 |
-| CS-BC-M-7-20 | As BL-M-3-20 |
-| CS-BC-M-8-20 | As BL-M-3-20 |
-| CS-BC-M-9-20 | As BL-M-3-20 |
-| CS-BC-M-CHACHA20-1-20 | As BL-M-3-20 |
-| CS-BC-M-CHACHA20-2-20 | As BL-M-3-20 |
-| CS-BC-M-CHACHA20-3-20 | As BL-M-3-20 |
-| CS-BC-M-CHACHA20POLY1305-1-20 | As BL-M-3-20 |
-| CS-BC-M-GCM-1-20 | As BL-M-3-20 |
-| CS-BC-M-GCM-2-20 | As BL-M-3-20 |
-| CS-BC-M-GCM-3-20 | As BL-M-3-20 |
+| BL-M-4-20 | It registers a key with a *Protect Stop Date* or a *Deactivation Date*. This server is not able yet to take such a date to a backend that keeps the state of its keys, and says so with Feature Not Supported (decision 0037). An *Activation Date* that has come is taken |
+| BL-M-5-20 | It registers an *Opaque Object* with an *Activation Date*. Cosmian KMS 5.30.0 does not activate one: it answers Invalid Object Type to *Activate*, though the operation is for any managed object (KMIP 2.1, section 6.1.1). So the object is undone, and the client is refused (decision 0037) |
+| BL-M-7-20 | As BL-M-4-20 |
+| CS-AC-M-6-20 | The player, not the server. The case asks a MAC, and then verifies `$MAC_DATA`; it does not write that symbol where the MAC came, so nothing says that they are the same. The player puts bytes of its own in place of a symbol nobody gave a value, "a reasonable appearing datum of the expected type" (KMIP Profiles 2.0, section 4), and the server answers Invalid, which is right. The MAC of the step before is the one of the case, and CS-AC-M-5 verifies that same one (decision 0034) |
+| CS-AC-M-8-20 | As BL-M-4-20 |
+| CS-BC-M-13-20 | The player, not the server. The case asks for a random IV and has as the answer the IV and the data of one run. The profiles let both vary, where "the operation inherently contains variable output" (KMIP Profiles 2.0, section 4.1.1), and the player lets them vary only for a key the server made. The same case of 2.1 and 3.0 has symbols in their place, and passes (decision 0026) |
+| CS-BC-M-14-20 | As BL-M-4-20 |
 | SKFF-M-10-20 | As AKLC-M-1-20 |
 | SKFF-M-11-20 | As AKLC-M-1-20 |
 | SKFF-M-12-20 | As AKLC-M-1-20 |
@@ -86,40 +61,14 @@ these that passed.
 | AKLC-M-1-21 | It asks the *Digest* of a key the other server made. Cosmian KMS 5.30.0 gives one that is not of the key material, so the bridge does not pass it on (decision 0036) |
 | AKLC-M-2-21 | As AKLC-M-1-21 |
 | AKLC-M-3-21 | As AKLC-M-1-21 |
-| BL-M-11-21 | As BL-M-3-21 |
 | BL-M-13-21 | It registers a DSA key. The bridge takes private keys of RSA and of the curves (decision 0036) |
 | BL-M-2-21 | It undoes an *Activate* in a batch. The other server has the state, and KMIP has no operation that takes a key back to Pre-Active (decision 0024) |
-| BL-M-3-21 | It makes or registers a key with an *Activation Date*. This server is not able yet to take that date to a backend that keeps the state of its keys, and says so with Feature Not Supported (decision 0019). *Create* and then *Activate* does work |
-| BL-M-4-21 | As BL-M-3-21 |
-| BL-M-5-21 | As BL-M-3-21 |
-| BL-M-7-21 | As BL-M-3-21 |
-| CS-AC-M-1-21 | As BL-M-3-21 |
-| CS-AC-M-3-21 | As BL-M-3-21 |
-| CS-AC-M-4-21 | As BL-M-3-21 |
-| CS-AC-M-5-21 | As BL-M-3-21 |
-| CS-AC-M-6-21 | As BL-M-3-21 |
-| CS-AC-M-8-21 | As BL-M-3-21 |
-| CS-BC-M-1-21 | As BL-M-3-21 |
-| CS-BC-M-10-21 | As BL-M-3-21 |
-| CS-BC-M-11-21 | As BL-M-3-21 |
-| CS-BC-M-12-21 | As BL-M-3-21 |
-| CS-BC-M-13-21 | As BL-M-3-21 |
-| CS-BC-M-14-21 | As BL-M-3-21 |
-| CS-BC-M-2-21 | As BL-M-3-21 |
-| CS-BC-M-3-21 | As BL-M-3-21 |
-| CS-BC-M-4-21 | As BL-M-3-21 |
-| CS-BC-M-5-21 | As BL-M-3-21 |
-| CS-BC-M-6-21 | As BL-M-3-21 |
-| CS-BC-M-7-21 | As BL-M-3-21 |
-| CS-BC-M-8-21 | As BL-M-3-21 |
-| CS-BC-M-9-21 | As BL-M-3-21 |
-| CS-BC-M-CHACHA20-1-21 | As BL-M-3-21 |
-| CS-BC-M-CHACHA20-2-21 | As BL-M-3-21 |
-| CS-BC-M-CHACHA20-3-21 | As BL-M-3-21 |
-| CS-BC-M-CHACHA20POLY1305-1-21 | As BL-M-3-21 |
-| CS-BC-M-GCM-1-21 | As BL-M-3-21 |
-| CS-BC-M-GCM-2-21 | As BL-M-3-21 |
-| CS-BC-M-GCM-3-21 | As BL-M-3-21 |
+| BL-M-4-21 | It registers a key with a *Protect Stop Date* or a *Deactivation Date*. This server is not able yet to take such a date to a backend that keeps the state of its keys, and says so with Feature Not Supported (decision 0037). An *Activation Date* that has come is taken |
+| BL-M-5-21 | It registers an *Opaque Object* with an *Activation Date*. Cosmian KMS 5.30.0 does not activate one: it answers Invalid Object Type to *Activate*, though the operation is for any managed object (KMIP 2.1, section 6.1.1). So the object is undone, and the client is refused (decision 0037) |
+| BL-M-7-21 | As BL-M-4-21 |
+| CS-AC-M-6-21 | The player, not the server. The case asks a MAC, and then verifies `$MAC_DATA`; it does not write that symbol where the MAC came, so nothing says that they are the same. The player puts bytes of its own in place of a symbol nobody gave a value, "a reasonable appearing datum of the expected type" (KMIP Profiles 2.1, section 4), and the server answers Invalid, which is right. The MAC of the step before is the one of the case, and CS-AC-M-5 verifies that same one (decision 0034) |
+| CS-AC-M-8-21 | As BL-M-4-21 |
+| CS-BC-M-14-21 | As BL-M-4-21 |
 | SKFF-M-10-21 | As AKLC-M-1-21 |
 | SKFF-M-11-21 | As AKLC-M-1-21 |
 | SKFF-M-12-21 | As AKLC-M-1-21 |
@@ -130,7 +79,6 @@ these that passed.
 | AKLC-M-1-30 | It asks the *Digest* of a key the other server made. Cosmian KMS 5.30.0 gives one that is not of the key material, so the bridge does not pass it on (decision 0036) |
 | AKLC-M-2-30 | As AKLC-M-1-30 |
 | AKLC-M-3-30 | As AKLC-M-1-30 |
-| BL-M-11-30 | As BL-M-3-30 |
 | BL-M-13-30 | It registers a DSA key. The bridge takes private keys of RSA and of the curves (decision 0036) |
 | BL-M-14-30 | It registers an AES key and expects a *Protection Storage Mask* of *Software*. The key is in another server, and the bridge says *Off System* and no more (decision 0036) |
 | BL-M-15-30 | Users: it enters with the user name and password of an administrator and asks Create Credential (KMIP 3.0, section 6.1.9), of a password. The server knows a client by its certificate and takes no credentials (decision 0014) |
@@ -141,38 +89,12 @@ these that passed.
 | BL-M-2-30 | It undoes an *Activate* in a batch. The other server has the state, and KMIP has no operation that takes a key back to Pre-Active (decision 0024) |
 | BL-M-20-30 | The case and the specification disagree. After an Obliterate the case expects Item Not Found of Get Attributes, and the specification says of what was obliterated: "Any attempt to reference an object with the Unique Identifier SHALL return an Object Not Found error" (KMIP 3.0, section 6.1.41); Item Not Found is not among the errors of Get Attributes (section 6.1.26.1). The server follows the specification: every step but that one passes (decision 0020) |
 | BL-M-21-30 | Users: it enters as BL-M-15-30 and asks Create Group (KMIP 3.0, section 6.1.10) |
-| BL-M-3-30 | It makes or registers a key with an *Activation Date*. This server is not able yet to take that date to a backend that keeps the state of its keys, and says so with Feature Not Supported (decision 0019). *Create* and then *Activate* does work |
-| BL-M-4-30 | As BL-M-3-30 |
-| BL-M-5-30 | As BL-M-3-30 |
-| BL-M-7-30 | As BL-M-3-30 |
-| CS-AC-M-1-30 | As BL-M-3-30 |
-| CS-AC-M-3-30 | As BL-M-3-30 |
-| CS-AC-M-4-30 | As BL-M-3-30 |
-| CS-AC-M-5-30 | As BL-M-3-30 |
-| CS-AC-M-6-30 | As BL-M-3-30 |
-| CS-AC-M-8-30 | As BL-M-3-30 |
-| CS-BC-M-1-30 | As BL-M-3-30 |
-| CS-BC-M-10-30 | As BL-M-3-30 |
-| CS-BC-M-11-30 | As BL-M-3-30 |
-| CS-BC-M-12-30 | As BL-M-3-30 |
-| CS-BC-M-13-30 | As BL-M-3-30 |
-| CS-BC-M-14-30 | As BL-M-3-30 |
-| CS-BC-M-2-30 | As BL-M-3-30 |
-| CS-BC-M-3-30 | As BL-M-3-30 |
-| CS-BC-M-4-30 | As BL-M-3-30 |
-| CS-BC-M-5-30 | As BL-M-3-30 |
-| CS-BC-M-6-30 | As BL-M-3-30 |
-| CS-BC-M-7-30 | As BL-M-3-30 |
-| CS-BC-M-8-30 | As BL-M-3-30 |
-| CS-BC-M-9-30 | As BL-M-3-30 |
-| CS-BC-M-CHACHA20-1-30 | As BL-M-3-30 |
-| CS-BC-M-CHACHA20-2-30 | As BL-M-3-30 |
-| CS-BC-M-CHACHA20-3-30 | As BL-M-3-30 |
-| CS-BC-M-CHACHA20-4-30 | As BL-M-3-30 |
-| CS-BC-M-CHACHA20POLY1305-1-30 | As BL-M-3-30 |
-| CS-BC-M-GCM-1-30 | As BL-M-3-30 |
-| CS-BC-M-GCM-2-30 | As BL-M-3-30 |
-| CS-BC-M-GCM-3-30 | As BL-M-3-30 |
+| BL-M-4-30 | It registers a key with a *Protect Stop Date* or a *Deactivation Date*. This server is not able yet to take such a date to a backend that keeps the state of its keys, and says so with Feature Not Supported (decision 0037). An *Activation Date* that has come is taken |
+| BL-M-5-30 | It registers an *Opaque Object* with an *Activation Date*. Cosmian KMS 5.30.0 does not activate one: it answers Invalid Object Type to *Activate*, though the operation is for any managed object (KMIP 2.1, section 6.1.1). So the object is undone, and the client is refused (decision 0037) |
+| BL-M-7-30 | As BL-M-4-30 |
+| CS-AC-M-6-30 | The player, not the server. The case asks a MAC, and then verifies `$MAC_DATA`; it does not write that symbol where the MAC came, so nothing says that they are the same. The player puts bytes of its own in place of a symbol nobody gave a value, "a reasonable appearing datum of the expected type" (KMIP Profiles 3.0, section 4), and the server answers Invalid, which is right. The MAC of the step before is the one of the case, and CS-AC-M-5 verifies that same one (decision 0034) |
+| CS-AC-M-8-30 | As BL-M-4-30 |
+| CS-BC-M-14-30 | As BL-M-4-30 |
 | SKFF-M-10-30 | As AKLC-M-1-30 |
 | SKFF-M-11-30 | As AKLC-M-1-30 |
 | SKFF-M-12-30 | As AKLC-M-1-30 |
@@ -191,7 +113,7 @@ The reasons are those of the files in [`conformance/kmip/`](../conformance/kmip)
 |---|:---:|:---:|:---:|
 | BL-M-1 | pass | pass | pass |
 | BL-M-2 | **fails** | **fails** | **fails** |
-| BL-M-3 | **fails** | **fails** | **fails** |
+| BL-M-3 | pass | pass | pass |
 | BL-M-4 | **fails** | **fails** | **fails** |
 | BL-M-5 | **fails** | **fails** | **fails** |
 | BL-M-6 | pass | pass | pass |
@@ -199,7 +121,7 @@ The reasons are those of the files in [`conformance/kmip/`](../conformance/kmip)
 | BL-M-8 | pass | pass | pass |
 | BL-M-9 | pass | pass | pass |
 | BL-M-10 | pass | pass | pass |
-| BL-M-11 | **fails** | **fails** | **fails** |
+| BL-M-11 | pass | pass | pass |
 | BL-M-12 | pass | pass | pass |
 | BL-M-13 | **fails** | **fails** | **fails** |
 | BL-M-14 | | | **fails** |
@@ -248,38 +170,38 @@ The reasons are those of the files in [`conformance/kmip/`](../conformance/kmip)
 
 | Case | 2.0 | 2.1 | 3.0 |
 |---|:---:|:---:|:---:|
-| CS-BC-M-1 | **fails** | **fails** | **fails** |
-| CS-BC-M-2 | **fails** | **fails** | **fails** |
-| CS-BC-M-3 | **fails** | **fails** | **fails** |
-| CS-BC-M-4 | **fails** | **fails** | **fails** |
-| CS-BC-M-5 | **fails** | **fails** | **fails** |
-| CS-BC-M-6 | **fails** | **fails** | **fails** |
-| CS-BC-M-7 | **fails** | **fails** | **fails** |
-| CS-BC-M-8 | **fails** | **fails** | **fails** |
-| CS-BC-M-9 | **fails** | **fails** | **fails** |
-| CS-BC-M-10 | **fails** | **fails** | **fails** |
-| CS-BC-M-11 | **fails** | **fails** | **fails** |
-| CS-BC-M-12 | **fails** | **fails** | **fails** |
-| CS-BC-M-13 | **fails** | **fails** | **fails** |
+| CS-BC-M-1 | pass | pass | pass |
+| CS-BC-M-2 | pass | pass | pass |
+| CS-BC-M-3 | pass | pass | pass |
+| CS-BC-M-4 | pass | pass | pass |
+| CS-BC-M-5 | pass | pass | pass |
+| CS-BC-M-6 | pass | pass | pass |
+| CS-BC-M-7 | pass | pass | pass |
+| CS-BC-M-8 | pass | pass | pass |
+| CS-BC-M-9 | pass | pass | pass |
+| CS-BC-M-10 | pass | pass | pass |
+| CS-BC-M-11 | pass | pass | pass |
+| CS-BC-M-12 | pass | pass | pass |
+| CS-BC-M-13 | **fails** | pass | pass |
 | CS-BC-M-14 | **fails** | **fails** | **fails** |
-| CS-BC-M-CHACHA20-1 | **fails** | **fails** | **fails** |
-| CS-BC-M-CHACHA20-2 | **fails** | **fails** | **fails** |
-| CS-BC-M-CHACHA20-3 | **fails** | **fails** | **fails** |
-| CS-BC-M-CHACHA20-4 | | | **fails** |
-| CS-BC-M-CHACHA20POLY1305-1 | **fails** | **fails** | **fails** |
-| CS-BC-M-GCM-1 | **fails** | **fails** | **fails** |
-| CS-BC-M-GCM-2 | **fails** | **fails** | **fails** |
-| CS-BC-M-GCM-3 | **fails** | **fails** | **fails** |
+| CS-BC-M-CHACHA20-1 | pass | pass | pass |
+| CS-BC-M-CHACHA20-2 | pass | pass | pass |
+| CS-BC-M-CHACHA20-3 | pass | pass | pass |
+| CS-BC-M-CHACHA20-4 | | | pass |
+| CS-BC-M-CHACHA20POLY1305-1 | pass | pass | pass |
+| CS-BC-M-GCM-1 | pass | pass | pass |
+| CS-BC-M-GCM-2 | pass | pass | pass |
+| CS-BC-M-GCM-3 | pass | pass | pass |
 
 **Advanced Cryptographic Server, the cases of signatures and MACs**
 
 | Case | 2.0 | 2.1 | 3.0 |
 |---|:---:|:---:|:---:|
-| CS-AC-M-1 | **fails** | **fails** | **fails** |
+| CS-AC-M-1 | pass | pass | pass |
 | CS-AC-M-2 | pass | pass | pass |
-| CS-AC-M-3 | **fails** | **fails** | **fails** |
-| CS-AC-M-4 | **fails** | **fails** | **fails** |
-| CS-AC-M-5 | **fails** | **fails** | **fails** |
+| CS-AC-M-3 | pass | pass | pass |
+| CS-AC-M-4 | pass | pass | pass |
+| CS-AC-M-5 | pass | pass | pass |
 | CS-AC-M-6 | **fails** | **fails** | **fails** |
 | CS-AC-M-8 | **fails** | **fails** | **fails** |
 
@@ -293,10 +215,10 @@ server does not have, and says so.
 
 | Configuration | Checks | Pass | Pass, flexible only | Server refuses | Library error | Wrong result | Not in this version | Transport error |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2.0 TTLV/TLS | 629 | 285 | 0 | 260 | 1 | 18 | 65 | 0 |
-| 2.1 TTLV/TLS | 629 | 285 | 0 | 288 | 1 | 18 | 37 | 0 |
-| 3.0 TTLV/TLS | 629 | 275 | 0 | 317 | 1 | 27 | 9 | 0 |
-| **Total** | 1887 | 845 | 0 | 865 | 3 | 63 | 111 | 0 |
+| 2.0 TTLV/TLS | 629 | 287 | 0 | 258 | 1 | 18 | 65 | 0 |
+| 2.1 TTLV/TLS | 629 | 287 | 0 | 286 | 1 | 18 | 37 | 0 |
+| 3.0 TTLV/TLS | 629 | 277 | 0 | 315 | 1 | 27 | 9 | 0 |
+| **Total** | 1887 | 851 | 0 | 859 | 3 | 63 | 111 | 0 |
 
 *Flexible only*: it passed with an option of the library for servers that
 depart from the standard. *Not in this version*: that version of KMIP does
