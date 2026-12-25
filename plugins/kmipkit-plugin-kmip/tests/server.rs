@@ -40,7 +40,7 @@ use kmipkit_plugin::{
     ErrorKind, Health, ImportKey, KeyClass, KeyFacts, KeyRef, KeySpec, Material, ObjectId, Plugin,
     RequestId, StateChange,
 };
-use kmipkit_plugin_check::check;
+use kmipkit_plugin_check::{Options, Switch, check_with};
 use kmipkit_plugin_kmip::BridgePlugin;
 
 const NEEDS: &str = "needs a KMIP server: its settings in KMIPKIT_BRIDGE_SETTINGS";
@@ -150,7 +150,18 @@ fn moved(before: &KeyFacts, after: &KeyFacts) -> Vec<String> {
 #[test]
 #[ignore = "needs a KMIP server: its settings in KMIPKIT_BRIDGE_SETTINGS"]
 fn the_bridge_passes_the_checker() {
-    let report = check(&BridgePlugin, &config(&settings()));
+    // Through the proxy, which takes the other server away: each request,
+    // on a connection that was open or on a new one, closes it.
+    let settings = settings();
+    let proxy = Proxy::start(address(&settings));
+    let through = through(&settings, &proxy);
+    let mut options = Options::default();
+    options.endurance = Some(Duration::from_secs(15));
+    options.switch = Some(Switch::new(move |there| {
+        proxy.cut(if there { Cut::Nothing } else { Cut::Request }, 0);
+        Ok(())
+    }));
+    let report = check_with(&BridgePlugin, &config(&through), &options);
     println!("{report}");
     assert!(report.passed(), "{report}");
 }
@@ -196,6 +207,23 @@ struct Plan {
     pass: AtomicU8,
     /// The request to cut has come.
     now: AtomicBool,
+}
+
+/// Where the server listens.
+fn address(settings: &serde_json::Value) -> String {
+    let host = settings["host"].as_str().unwrap();
+    format!("{host}:{}", settings["port"].as_u64().unwrap_or(5696))
+}
+
+/// The same settings, with the proxy in front of the server.
+fn through(settings: &serde_json::Value, proxy: &Proxy) -> serde_json::Value {
+    let mut through = settings.clone();
+    through["host"] = "127.0.0.1".into();
+    through["port"] = proxy.port.into();
+    if through.get("server_name").is_none() {
+        through["server_name"] = settings["host"].clone();
+    }
+    through
 }
 
 impl Proxy {
@@ -277,19 +305,12 @@ fn pump(mut from: TcpStream, mut to: TcpStream, plan: Arc<Plan>, from_client: bo
 #[ignore = "needs a KMIP server: its settings in KMIPKIT_BRIDGE_SETTINGS"]
 fn a_cut_connection_is_unavailable_only_if_nothing_can_have_changed() {
     let settings = settings();
-    let host = settings["host"].as_str().unwrap().to_owned();
-    let port = settings["port"].as_u64().unwrap_or(5696);
     let truth = open(&settings);
     let found = |id: &ObjectId| truth.find_key(&ctx(30), id).unwrap();
 
-    let proxy = Proxy::start(format!("{host}:{port}"));
-    let mut through = settings.clone();
-    through["host"] = "127.0.0.1".into();
-    through["port"] = proxy.port.into();
+    let proxy = Proxy::start(address(&settings));
+    let mut through = through(&settings, &proxy);
     through["connections"] = 1.into();
-    if through.get("server_name").is_none() {
-        through["server_name"] = host.into();
-    }
     let bridge = open(&through);
     let connect = || {
         proxy.cut(Cut::Nothing, 0);

@@ -10,6 +10,7 @@ mod common;
 
 use std::env;
 use std::fs;
+use std::time::Duration;
 
 use common::*;
 use cryptoki::object::ObjectClass;
@@ -19,7 +20,7 @@ use kmipkit_plugin::kmipkit::spec::{
     RecommendedCurve,
 };
 use kmipkit_plugin::{Backend, Crypt, Direction, ErrorKind, Health, Mac, Plugin, Step};
-use kmipkit_plugin_check::check;
+use kmipkit_plugin_check::{Options, Switch, check, check_with};
 use kmipkit_plugin_pkcs11::Pkcs11Plugin;
 
 const DEVICE_ERROR: &str = "0x30";
@@ -118,6 +119,22 @@ fn a_token_that_is_taken_out_and_put_in_again() {
     }
     assert_eq!(orders.count("C_Login"), logins + 2, "one login each time");
     backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+}
+
+/// The endurance part of the checker, with the token taken out and put in.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn the_plugin_passes_the_endurance_part() {
+    let orders = Orders::new();
+    let mut options = Options::default();
+    options.endurance = Some(Duration::from_secs(15));
+    options.switch = Some(Switch::new(move |there| {
+        orders.are(if there { "" } else { "removed" });
+        Ok(())
+    }));
+    let report = check_with(&Pkcs11Plugin::default(), &config(&settings()), &options);
+    println!("{report}");
+    assert!(report.passed(), "{report}");
 }
 
 /// The token goes between the pieces of long data: the data is lost, and

@@ -601,7 +601,7 @@ jobs:
   # job skipped (the sign-off outside a pull request) counts as passed.
   passed:
     name: CI passed
-    needs: [checks, conformance, units, sign-off, deny, msrv, cosmian, softhsm]
+    needs: [checks, conformance, units, author, sign-off, deny, msrv, cosmian, softhsm]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -5,7 +5,7 @@ the checker and serves keys to KMIPKit-Server.
 
 The plugin of this page is
 [`contract/kmipkit-plugin-example`](../contract/kmipkit-plugin-example/src/main.rs):
-some 250 lines in one file, under Apache-2.0, as all you need to write
+some 300 lines in one file, under Apache-2.0, as all you need to write
 yours. Its backend is a folder with a file for each key. **It protects
 nothing**: it shows how a plugin is written, and is not for keys that
 matter.
@@ -161,6 +161,18 @@ wrong:
 - **A creation that is cut leaves nothing behind.** The process can be
   killed at any line. The example takes away what one left when it opens: a
   file with a key that nobody would destroy.
+- **A backend that is away has not lost its keys.** `KeyNotFound` says that
+  a key was destroyed. If the network is down, the device is off or the
+  login was lost, the answer is `Unavailable`. The example looks at its
+  folder before it says that a file is not there:
+
+  ```rust
+        match self.0.is_dir() {
+            true => nothing_done(error),
+            false => BackendError::new(ErrorKind::Unavailable, "the folder is not there"),
+        }
+  ```
+
 - **A reference is for ever.** It holds nothing that changes at a restart,
   and its first byte is the version of its format:
 
@@ -225,10 +237,43 @@ its user in the place of `program`
 ([`configuration.md`](configuration.md#a-plugin-in-another-process)). It has
 one connection: stop the server first.
 
-**Before you give it to anybody**, run the checker with a time, from a test:
-[the endurance part](plugin-report.md#the-endurance-part) makes many calls at
-once, turns your backend off and on, and looks at what grows. Tell it your
-secrets too (`Options::secrets`), so that it looks for them in your errors.
+### Before you give it to anybody
+
+Run the checker with a time, from a test.
+[The endurance part](plugin-report.md#the-endurance-part) makes many calls at
+once, takes your backend away and brings it back, and looks at what grows.
+
+**Only you know how to take your backend away**, so you give the checker a
+switch: a function that does it with `false`, and brings it back with `true`.
+It returns when it is done, and an error says why it could not. That of the
+example moves its folder:
+
+```rust
+        let (here, away) = (folder.clone(), folder.with_extension("away"));
+        let switch = Switch::new(move |there| {
+            let (from, to) = match there {
+                true => (&away, &here),
+                false => (&here, &away),
+            };
+            std::fs::rename(from, to).map_err(|error| error.to_string())
+        });
+        let mut options = Options::default();
+        options.endurance = Some(Duration::from_secs(5));
+        options.switch = Some(switch);
+        let report = check_with(&Example, &Config::new(settings), &options);
+```
+
+| Your backend | A switch |
+|---|---|
+| Is another server | Stop its container and start it, or put a proxy in front that closes the connections: [the tests of the KMIP bridge](../plugins/kmipkit-plugin-kmip/tests/server.rs) have one |
+| Is a device with a library | A library in front that fails when it is told: [the tests of the PKCS#11 plugin](../plugins/kmipkit-plugin-pkcs11/tests/failures.rs) have one. Or a person who takes the token out |
+
+The plugin stays open meanwhile. A switch that starts the device again tries
+that its keys are there after a restart. Without a switch that check is "not
+tried", and `check-plugin` has none.
+
+Give it minutes and not seconds the last time, and tell it your secrets
+(`Options::secrets`), so that it looks for them in your errors.
 
 ## 7. A server with it
 

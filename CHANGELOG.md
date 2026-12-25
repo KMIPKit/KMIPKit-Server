@@ -420,7 +420,14 @@ released yet.
   [`docs/plugin-author.md`](docs/plugin-author.md) in an empty folder that is
   not of the repository, with the blocks of the page itself, and the
   continuous integration runs it. Nothing the plugin is built on is under the
-  AGPL: it looks at every crate. The page says what there is in the kit.
+  AGPL: it looks at every crate. The page says what there is in the kit, and
+  how to give the checker a switch that takes a backend away.
+- **The example plugin no longer says that its keys are gone when its folder
+  is.** With the folder away it answered `KeyNotFound`, which the server
+  takes for a key that was destroyed. It answers `Unavailable`.
+- **The endurance part is played in the continuous integration** against
+  SoftHSM, with a token that is taken out, and against Cosmian KMS, with
+  connections that are cut.
 - **A call about another key no longer ends long data**, in the software
   plugin, the PKCS#11 one and the KMIP bridge. It was refused, and the long
   data was lost with it.

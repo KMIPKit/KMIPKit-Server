@@ -109,15 +109,25 @@ impl Folder {
         Ok(self.0.join(name))
     }
 
+    /// What went wrong with a file of the folder. If the folder is not there,
+    /// as when its disk was taken out, the backend is away and its keys are
+    /// not destroyed: never `KeyNotFound`.
+    fn failed(&self, error: io::Error) -> BackendError {
+        match self.0.is_dir() {
+            true => nothing_done(error),
+            false => BackendError::new(ErrorKind::Unavailable, "the folder is not there"),
+        }
+    }
+
     /// Reads a key: whether it can leave, and its bytes.
     fn read(&self, key: &KeyRef) -> Result<(KeyFacts, Secret<Vec<u8>>), BackendError> {
-        let mut file = File::open(self.file(key)?).map_err(nothing_done)?;
+        let mut file = File::open(self.file(key)?).map_err(|error| self.failed(error))?;
         let mut extractable = [0];
         let mut bytes = vec![0; 32];
         let read = file
             .read_exact(&mut extractable)
             .and_then(|()| file.read(&mut bytes));
-        bytes.truncate(read.map_err(nothing_done)?);
+        bytes.truncate(read.map_err(|error| self.failed(error))?);
         let facts = aes(bytes.len() as u32 * 8, extractable == [1]);
         Ok((facts, bytes.into()))
     }
@@ -187,7 +197,7 @@ impl Backend for Folder {
             })
             .and_then(|()| hard_link(&draft, &path));
         remove_file(&draft).ok();
-        written.map_err(nothing_done)?;
+        written.map_err(|error| self.failed(error))?;
         self.keep()?;
         Ok(Created::new(key, facts))
     }
@@ -225,7 +235,7 @@ impl Backend for Folder {
         key: &KeyRef,
     ) -> Result<Destroyed, BackendError> {
         in_time(ctx)?;
-        match remove_file(self.file(key)?).map_err(nothing_done) {
+        match remove_file(self.file(key)?).map_err(|error| self.failed(error)) {
             // Destroying a key that is gone already is not an error.
             Err(error) if error.kind != ErrorKind::KeyNotFound => Err(error),
             _ => self.keep().map(|()| Destroyed::Now),
@@ -250,7 +260,9 @@ impl Backend for Folder {
 
 #[cfg(test)]
 mod tests {
-    use kmipkit_plugin_check::check;
+    use std::time::Duration;
+
+    use kmipkit_plugin_check::{Options, Switch, check, check_with};
 
     use super::*;
 
@@ -266,5 +278,30 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(report.passed(), "{report}");
         assert_eq!(left, 0, "the checker destroys what it creates");
+    }
+
+    #[test]
+    fn it_lasts() {
+        let folder = std::env::temp_dir().join(format!("kmipkit-lasts-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let settings = serde_json::json!({ "folder": folder }).to_string();
+
+        // The folder goes away, as when a disk is taken out, and comes back.
+        let (here, away) = (folder.clone(), folder.with_extension("away"));
+        let switch = Switch::new(move |there| {
+            let (from, to) = match there {
+                true => (&away, &here),
+                false => (&here, &away),
+            };
+            std::fs::rename(from, to).map_err(|error| error.to_string())
+        });
+        let mut options = Options::default();
+        options.endurance = Some(Duration::from_secs(5));
+        options.switch = Some(switch);
+        let report = check_with(&Example, &Config::new(settings), &options);
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(report.passed(), "{report}");
+        println!("{report}");
     }
 }

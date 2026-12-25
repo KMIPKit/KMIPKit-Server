@@ -97,6 +97,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo test --workspace --locked
 cargo deny check        # cargo install --locked cargo-deny
+scripts/test-plugin-outside.sh <new folder>     # the guide for authors, followed
 ```
 
 The tests of the catalogue need a PostgreSQL, and fail without one. They
