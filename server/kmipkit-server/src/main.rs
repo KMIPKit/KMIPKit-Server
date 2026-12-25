@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use kmipkit_plugin::Health;
+use kmipkit_plugin_check::{Options, Process, check_with};
 use kmipkit_server_core::core::Core;
 use kmipkit_server_core::door::Door;
 use kmipkit_server_core::gate::Gate;
@@ -54,7 +55,8 @@ fn main() -> ExitCode {
             lab(Path::new(file), Path::new(folder))
         }
         ["health", address] => health(address),
-        ["check-plugin", file] => check_plugin(Path::new(file)),
+        ["check-plugin", file, asked @ ..] => check_asked(asked)
+            .and_then(|(json, endurance)| check_plugin(Path::new(file), json, endurance)),
         ["validate", file] => config::load(Path::new(file)).map(|_| println!("{file}: valid")),
         ["create-master-key", file] => create_master_key(file),
         _ => {
@@ -64,6 +66,7 @@ fn main() -> ExitCode {
             eprintln!("       kmipkit-server lab <lab file> <folder>");
             eprintln!("       kmipkit-server health <address and port>");
             eprintln!("       kmipkit-server check-plugin <file with the block plugin>");
+            eprintln!("           [--json <file for the report>] [--endurance <seconds>]");
             return ExitCode::from(2);
         }
     };
@@ -101,15 +104,39 @@ fn health(address: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What follows the file of `check-plugin`: where the JSON goes, and how
+/// long the endurance part may take.
+fn check_asked<'a>(asked: &[&'a str]) -> Result<(Option<&'a Path>, Option<Duration>), String> {
+    let (mut json, mut endurance) = (None, None);
+    for two in asked.chunks(2) {
+        match *two {
+            ["--json", file] => json = Some(Path::new(file)),
+            ["--endurance", seconds] => {
+                let seconds = seconds.parse();
+                let seconds = seconds.map_err(|_| "--endurance takes a number of seconds")?;
+                endurance = Some(Duration::from_secs(seconds));
+            }
+            _ => return Err(format!("check-plugin does not take {}", two.join(" "))),
+        }
+    }
+    Ok((json, endurance))
+}
+
 /// Plays the checker of the contract against the plugin of a file, as the
 /// server would reach it. It needs no catalogue, no certificate and no
-/// client. The checker makes keys in the backend, and destroys them.
-fn check_plugin(file: &Path) -> Result<(), String> {
+/// client. The checker makes keys in the backend, and destroys them. The
+/// report goes to the standard output, and as JSON to a file if one is
+/// named. Its endurance part is tried if it is given a time.
+fn check_plugin(
+    file: &Path,
+    json: Option<&Path>,
+    endurance: Option<Duration>,
+) -> Result<(), String> {
     let config = config::load_plugin(file)?;
     log_from(log::LevelFilter::Info)?;
     no_core_dumps();
     let program = config.program.as_ref();
-    let _started = program
+    let started = program
         .map(|program| program.start(log::LevelFilter::Info, false))
         .transpose()?;
     let timeout = config
@@ -119,8 +146,19 @@ fn check_plugin(file: &Path) -> Result<(), String> {
     let plugin = plugin::find(name, config.process.as_ref(), timeout)
         .map_err(|error| format!("the plugin {name}: {error}"))?;
     let settings = kmipkit_plugin::Config::new(config.settings.as_str());
-    let report = kmipkit_plugin_check::check(&*plugin, &settings);
+    let mut options = Options::default();
+    options.endurance = endurance;
+    options.process = match (&started, &config.process) {
+        (Some(started), _) => Process::Other(started.id()),
+        (None, Some(_)) => Process::Unknown,
+        (None, None) => Process::This,
+    };
+    let report = check_with(&*plugin, &settings, &options);
     println!("{report}");
+    if let Some(json) = json {
+        std::fs::write(json, report.to_json() + "\n")
+            .map_err(|error| format!("{}: {error}", json.display()))?;
+    }
     match report.passed() {
         true => Ok(()),
         false => Err(format!("the plugin {name} does not keep the contract")),

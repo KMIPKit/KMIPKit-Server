@@ -187,16 +187,22 @@ plugin:
 KMIPKit-Server/target/debug/kmipkit-server check-plugin plugin.yaml
 ```
 
-It starts your program where you are, plays the fourteen checks over its
-socket, stops it and ends with 0 if none failed:
+It starts your program where you are, plays the checks over its
+socket, stops it and ends with 0 if none failed. The report ends with:
 
 ```
-9 passed, 0 failed, 5 skipped
+9 passed, 0 failed, 5 not declared, 5 not tried
 ```
 
-A check is skipped when the backend does not declare what it is about: the
-example does not encrypt, sign nor make MACs, keeps no states and does not
-list its keys. **The
+A check is not declared when the backend does not say it does what the
+check is about: the example does not encrypt, sign nor make MACs, keeps no
+states and does not list its keys. It is not tried when the backend says so
+and the checker does not know how to try it, or was not asked to: the last
+five are the
+[endurance part](plugin-report.md#the-endurance-part), which `--endurance
+<seconds>` asks for. With `--json <file>` the same
+report is written for a machine. [`plugin-report.md`](plugin-report.md) says
+how to read a report, and what one with no failure does not say. **The
 checker creates keys and destroys them**: give it a backend for tests.
 
 For a plugin that is running already, write `process` with its socket and

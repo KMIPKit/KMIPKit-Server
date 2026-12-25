@@ -22,8 +22,11 @@ use kmipkit_plugin::{
 const FEWEST: usize = 8;
 /// The fewest bytes of a secret the author named: a PIN is short.
 const FEWEST_NAMED: usize = 4;
-/// The bytes of a secret that are looked for: its first ones.
-const LONGEST: usize = 64;
+/// The bytes of a secret that are looked for: its first ones. A multiple of
+/// three, so that their base64 is the start of the base64 of them all.
+const LONGEST: usize = 63;
+/// What a report has in the place of something hidden.
+pub(crate) const MARK: &str = "<hidden>";
 /// The secrets of the calls that are remembered: the last ones.
 const MOST: usize = 64;
 
@@ -51,12 +54,45 @@ impl Hidden {
         if let Ok(text) = std::str::from_utf8(bytes)
             && !text.chars().any(char::is_control)
         {
+            // `Debug` and JSON write a quote and a backslash with another.
+            let escaped = format!("{text:?}");
+            forms.push(("as it is", escaped[1..escaped.len() - 1].to_owned()));
             forms.push(("as it is", text.to_owned()));
         }
         Hidden {
             what,
             bytes: bytes.to_vec(),
             forms,
+        }
+    }
+
+    /// The text with [`MARK`] in the place of it, and of what follows it
+    /// that is written in the same way: only the start of something long is
+    /// looked for.
+    fn taken_from(&self, text: &mut String) {
+        for (how, form) in &self.forms {
+            let more: fn(char) -> bool = match *how {
+                "in hexadecimal" => |letter| letter.is_ascii_hexdigit(),
+                "in base64" => |letter| letter.is_ascii_alphanumeric() || "+/-_=".contains(letter),
+                "as numbers" => |letter| letter.is_ascii_digit() || ", ".contains(letter),
+                _ => |_| false,
+            };
+            let mut from = 0;
+            loop {
+                // Hexadecimal in any letters; nothing else changes its length.
+                let small = match *how {
+                    "in hexadecimal" => text[from..].to_ascii_lowercase(),
+                    _ => text[from..].to_owned(),
+                };
+                let Some(at) = small.find(form.as_str()) else {
+                    break;
+                };
+                let start = from + at;
+                let after = &text[start + form.len()..];
+                let rest = after.find(|letter| !more(letter)).unwrap_or(after.len());
+                text.replace_range(start..start + form.len() + rest, MARK);
+                from = start + MARK.len();
+            }
         }
     }
 
@@ -131,6 +167,19 @@ impl Watched {
         looked.hidden.push(Hidden::new(what, bytes));
     }
 
+    /// A text of the backend as a report may say it: with a mark in the
+    /// place of everything that is hidden. A report is pasted where anybody
+    /// reads it.
+    pub(crate) fn without(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        let looked = self.looked();
+        let mut all: Vec<&Hidden> = looked.named.iter().chain(&looked.hidden).collect();
+        // The longest first: one may be the start of another.
+        all.sort_by_key(|hidden| std::cmp::Reverse(hidden.bytes.len()));
+        all.iter().for_each(|hidden| hidden.taken_from(&mut text));
+        text
+    }
+
     /// Reads an error for what is hidden. `open` gives its own here: it is
     /// not a call of the backend.
     pub(crate) fn read_error(&self, call: &str, error: &BackendError) {
@@ -154,18 +203,22 @@ impl Watched {
         }
     }
 
-    /// Reads the answer of a call, and gives it on.
+    /// Reads the answer of a call, and gives it on: an error without what is
+    /// hidden, while it is still remembered.
     fn seen<T: Debug>(
         &self,
         call: &str,
-        answer: Result<T, BackendError>,
+        mut answer: Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        match &answer {
+        match &mut answer {
             Ok(value) => {
                 self.read(call, "the answer", &format!("{value:?}"));
                 self.looked().answers += 1;
             }
-            Err(error) => self.read_error(call, error),
+            Err(error) => {
+                self.read_error(call, error);
+                error.detail = self.without(&error.detail);
+            }
         }
         answer
     }
@@ -373,6 +426,37 @@ mod tests {
         let pin = Hidden::new("a PIN", b"0000-1234");
         let text = "the token refused the PIN 0000-1234";
         assert_eq!(pin.shown_in(text, text), Some("as it is"));
+    }
+
+    #[test]
+    fn a_report_has_a_mark_where_something_hidden_was() {
+        let watched = Watched::new(Box::new(crate::checks::Closed));
+        // Longer than what is looked for: what follows goes with it.
+        let key: Vec<u8> = (0..200_u8)
+            .map(|index| index.wrapping_mul(7) ^ 0x3C)
+            .collect();
+        watched.hide("a key", &key);
+        for pin in ["0000", "0000-1234", "a\"b\\c"] {
+            watched.name(pin);
+        }
+        let hex: String = key.iter().map(|byte| format!("{byte:02X}")).collect();
+        let base64 = openssl::base64::encode_block(&key);
+        for (text, clean) in [
+            (
+                format!("no room for {hex}, sorry"),
+                "no room for <hidden>, sorry",
+            ),
+            (format!("the key {base64}!"), "the key <hidden>!"),
+            (format!("bytes {key:?}"), "bytes [<hidden>]"),
+            (
+                "PIN 0000-1234, I said 0000-1234".to_owned(),
+                "PIN <hidden>, I said <hidden>",
+            ),
+            (format!("PIN {:?}", "a\"b\\c"), "PIN \"<hidden>\""),
+            ("nothing of it".to_owned(), "nothing of it"),
+        ] {
+            assert_eq!(watched.without(&text), clean);
+        }
     }
 
     #[test]

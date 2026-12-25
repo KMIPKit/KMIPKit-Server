@@ -1841,16 +1841,46 @@ fn a_plugin_in_another_process_passes_the_checker() {
     );
     let (code, report, said) = check(&format!("plugin:\n  name: fake\n{process}"));
     assert_eq!(code, Some(0), "{report}{said}");
-    assert!(report.contains(" 0 failed, 0 skipped"), "{report}");
+    assert!(
+        report.contains(" 0 failed, 0 not declared, 5 not tried"),
+        "{report}"
+    );
 
     // One it starts, which is not running afterwards.
     program(&folder, "fake");
     let (code, report, said) = check("plugin:\n  name: fake\n  program: fake\n");
     assert_eq!(code, Some(0), "{report}{said}");
-    assert!(report.contains(" 0 failed, 0 skipped"), "{report}");
+    assert!(
+        report.contains(" 0 failed, 0 not declared, 5 not tried"),
+        "{report}"
+    );
     let (_, id) = said.split_once("as the process ").unwrap();
     let (id, _) = id.split_once(':').unwrap();
     assert!(!PathBuf::from(format!("/proc/{id}")).exists());
+
+    // The same report for a machine, in a file.
+    let json = folder.path.join("report.json");
+    let mut again = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+    let again = again
+        .arg("check-plugin")
+        .arg(folder.path.join("plugin.yaml"))
+        .arg("--json")
+        .arg(&json)
+        .args(["--endurance", "2"]);
+    assert_eq!(again.output().unwrap().status.code(), Some(0));
+    let json = std::fs::read_to_string(json).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["plugin"]["name"], "fake");
+    // All but the one that asks for a backend that goes away.
+    assert_eq!(json["totals"]["passed"], 18, "{json}");
+    assert_eq!(json["checks"][17]["outcome"], "not_tried");
+    // What was measured is the plugin, and not this program.
+    let measured = json["checks"][18]["notes"][0].as_str().unwrap();
+    assert!(
+        measured.contains("files that it lets nobody count"),
+        "{measured}"
+    );
+    assert_eq!(json["no_check_failed"], true);
 
     // What does not pass, and what does not start.
     let (code, report, said) =
