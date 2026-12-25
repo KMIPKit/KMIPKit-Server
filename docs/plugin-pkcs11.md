@@ -162,6 +162,12 @@ all the clients, and `streams.max_per_client` of the server is 16 too
 token has the sessions. With several clients that use long data, raise
 `max_streams` if the token has them, or lower `max_per_client`.
 
+**A 3DES key that is registered goes to the token as it comes.** If its first and
+second part are equal, or its second and third, what it does is single DES, with
+a key of 56 bits. NIST SP 800-67 does not allow such a key, and an OASIS test
+case registers one (`TC-STREAM-ENC-2`), so the plugin does not refuse it: whoever
+registers 3DES keys has to check them. A token may refuse one by itself.
+
 ## The PIN
 
 It is in a file or in a credential, as **one line**. Never in the settings,
