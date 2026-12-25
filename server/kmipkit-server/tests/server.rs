@@ -1556,6 +1556,12 @@ fn the_plugin_and_the_journal_are_settings_like_any_other() {
         &leased("4294967296"),
         "objects.lease_time_seconds: must be a whole number",
     );
+    let named = |value: &str| format!("{valid}locate:\n  maximum_attributes: {value}\n");
+    assert_eq!(folder.validate(&named("200")), None);
+    folder.refused(
+        &named("201"),
+        "locate.maximum_attributes: must be a whole number",
+    );
     for setting in ["max_attributes", "max_attribute_bytes"] {
         let with = |value: &str| format!("{valid}objects:\n  {setting}: {value}\n");
         assert_eq!(folder.validate(&with("7")), None);

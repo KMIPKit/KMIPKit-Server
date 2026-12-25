@@ -798,6 +798,7 @@ fn an_object_has_so_many_attributes_and_so_many_bytes_of_them() {
     let settings = Settings {
         most_attributes: 40,
         most_attribute_bytes: 4096,
+        locate_most_attributes: 3,
         ..Settings::default()
     };
     let lab = Lab::with(FakePlugin::new(), settings);
@@ -813,8 +814,9 @@ fn an_object_has_so_many_attributes_and_so_many_bytes_of_them() {
         lab.create_with(Version::V2_1, vec![large.clone()]),
         Err(limit)
     );
-    let search = locate_request(groups(41));
-    assert_eq!(lab.locate_as("lab", Version::V2_1, &search), Err(limit));
+    let search = |count| lab.locate_as("lab", Version::V2_1, &locate_request(groups(count)));
+    assert_eq!(search(4), Err(limit));
+    assert_eq!(search(3), Ok((Vec::new(), Some(0))));
     // And one by one, until there are too many; one that goes makes room.
     let id = lab.create_with(Version::V2_1, vec![]).unwrap();
     let change = |change| lab.change_as("lab", Version::V2_1, &id, change);

@@ -115,6 +115,7 @@ journal:
 locate:
   maximum_items: 1000
   count_up_to: 10000
+  maximum_attributes: 64
 
 objects:
   lease_time_seconds: 3600
@@ -426,6 +427,7 @@ The block is optional.
 |---|---|---|
 | `maximum_items` | 1000 | The most identifiers one *Locate* answers, and how many it answers when the client names no *Maximum Items*. A client reads the rest in pages, with *Offset Items*. From 1 to 100000 |
 | `count_up_to` | 10000 | Up to how many objects a *Locate* counts to say its *Located Items*. A search that finds more is answered without it. Higher, and a search that finds many objects costs more each time. From 1 to 10000000 |
+| `maximum_attributes` | 64 | The most attributes a *Locate* names. More is *Server Limit Exceeded*. The time PostgreSQL takes grows much faster than their number: on one machine, 0.1 seconds with 64 and 1.4 with 200. From 1 to 200 |
 
 ## `objects`: what every object is given, and how much it may have
 
@@ -434,7 +436,7 @@ The block is optional.
 | Setting | Default | What it is |
 |---|---|---|
 | `lease_time_seconds` | 3600 | The *Lease Time* of every object made from then on: the longest lease the server would give for it, which a *Check* is held to. The server grants no lease yet (*Obtain Lease*), so today it is what a client reads and no more. From 1 to 4294967295 |
-| `max_attributes` | 1000 | The most attributes an object may have, and a *Locate* may name. Those the server gives are counted when a client adds one more, and not when the object is made. More is *Server Limit Exceeded*; an object that has more already keeps them, and may lose some. From 1 to 10000 |
+| `max_attributes` | 1000 | The most attributes an object may have. Those the server gives are counted when a client adds one more, and not when the object is made. More is *Server Limit Exceeded*; an object that has more already keeps them, and may lose some. From 1 to 10000 |
 | `max_attribute_bytes` | 1048576 (1 MiB) | The most bytes the attributes of an object may have together, counted in the same way. From 1 to 4294967295 |
 
 ## `streams`: data in several requests

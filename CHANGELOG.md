@@ -395,10 +395,11 @@ released yet.
   whole, and for a change that waited for another until its time ended. An
   answer that did not fit is no longer written as a success.
 - **An object has 1000 attributes at most, and 1 MiB of them; a response has
-  16 MiB** (decision 0060). Three settings, `objects.max_attributes`,
-  `objects.max_attribute_bytes` and `limits.max_response_bytes`. One request
-  could make two thousand million comparisons, or ask for more memory than the
-  server has.
+  16 MiB; a *Locate* names 64 attributes** (decision 0060). Four settings,
+  `objects.max_attributes`, `objects.max_attribute_bytes`,
+  `limits.max_response_bytes` and `locate.maximum_attributes`. One request
+  could make two thousand million comparisons, ask for more memory than the
+  server has, or leave PostgreSQL without an answer for anybody.
 - In KMIP 3.0 a *Set Attribute* or a *Modify Attribute* of one kind of link
   put it in the place of a link of another kind, such as the one from a public
   key to its private key.

@@ -95,8 +95,7 @@ pub(super) fn wanted(attributes: &[Given], settings: &Settings) -> Result<Wanted
     })
 }
 
-/// Whether an object may have so many attributes, and a request name them:
-/// asked before they are looked at one by one (decision 0060).
+/// Whether an object may have so many attributes: asked before they are looked at one by one (decision 0060).
 pub(super) fn few(count: usize, settings: &Settings) -> Result<(), Refusal> {
     if count <= settings.most_attributes {
         return Ok(());

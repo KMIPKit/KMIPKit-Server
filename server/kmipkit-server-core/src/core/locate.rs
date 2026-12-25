@@ -26,7 +26,7 @@ use kmipkit::spec::{
 };
 use kmipkit::ttlv::{Ttlv, Value};
 
-use super::operations::{few, identifier, invalid, refusal, too_large};
+use super::operations::{identifier, invalid, refusal, too_large};
 use super::{Core, TENANT, attributes, catalogue_refusal};
 use crate::door::{Call, Operations};
 use crate::store::{Condition, Match, ObjectId, Search, StateAt};
@@ -104,7 +104,11 @@ impl Core {
             limit,
             ..Search::default()
         };
-        few(request.attributes.len(), &self.settings)?;
+        let most = self.settings.locate_most_attributes;
+        if request.attributes.len() > most {
+            let why = format!("a search names at most {most} attributes here");
+            return Err(refusal(ResultReason::ServerLimitExceeded, why));
+        }
         let mut possible = asked(&request.attributes, &mut search, call.version, now)?;
 
         // "If omitted, then only on-line objects SHALL be returned."

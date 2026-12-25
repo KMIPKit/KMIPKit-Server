@@ -85,6 +85,9 @@ pub struct Settings {
     /// Up to how many objects a *Locate* counts to say its *Located
     /// Items*. A search that finds more does not say how many. 10000.
     pub locate_count_most: u32,
+    /// The most attributes a *Locate* names. 64. Each is one more table for
+    /// PostgreSQL to join, and the time grows much faster than their number.
+    pub locate_most_attributes: usize,
     /// The *Lease Time* of every object: the longest lease the server
     /// gives, in seconds. 3600.
     pub lease_time: u32,
@@ -117,6 +120,7 @@ impl Default for Settings {
             journal_look_for: Duration::from_secs(300),
             locate_most: 1000,
             locate_count_most: 10_000,
+            locate_most_attributes: 64,
             lease_time: 3600,
             most_attributes: 1000,
             most_attribute_bytes: 1024 * 1024,

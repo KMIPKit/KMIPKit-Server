@@ -381,6 +381,9 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         if let Some(items) = locate.number("count_up_to", 10_000_000)? {
             core.locate_count_most = items as u32;
         }
+        if let Some(count) = locate.number("maximum_attributes", 200)? {
+            core.locate_most_attributes = count as usize;
+        }
         locate.end()?;
     }
 
