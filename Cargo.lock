@@ -546,6 +546,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmipkit-plugin-kmip"
+version = "0.1.0"
+dependencies = [
+ "kmipkit-plugin",
+ "kmipkit-plugin-check",
+ "kmipkit-plugin-common",
+ "openssl",
+ "serde_json",
+]
+
+[[package]]
 name = "kmipkit-plugin-pkcs11"
 version = "0.1.0"
 dependencies = [
@@ -607,6 +618,7 @@ dependencies = [
  "kmipkit-plugin",
  "kmipkit-plugin-check",
  "kmipkit-plugin-fake",
+ "kmipkit-plugin-kmip",
  "kmipkit-plugin-process",
  "kmipkit-plugin-software",
  "kmipkit-server-core",
@@ -1345,15 +1357,6 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys",
-]
-
-[[package]]
-name = "spike-bridge"
-version = "0.1.0"
-dependencies = [
- "kmipkit-plugin",
- "kmipkit-plugin-check",
- "serde_json",
 ]
 
 [[package]]

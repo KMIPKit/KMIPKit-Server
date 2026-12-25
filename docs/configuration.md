@@ -299,19 +299,19 @@ block is required.
 
 | Setting | Default | What it is |
 |---|---|---|
-| `name` | none | The plugin. This program has one: `software`, which keeps the keys itself, sealed inside the catalogue ([`plugin-software.md`](plugin-software.md)). With `process`, the name the plugin gives itself |
+| `name` | none | The plugin. This program has two: `software`, which keeps the keys itself, sealed inside the catalogue ([`plugin-software.md`](plugin-software.md)), and `kmip`, which keeps them in another KMIP server ([`plugin-kmip.md`](plugin-kmip.md)). With `process`, the name the plugin gives itself |
 | `process` | none | Where the plugin is, if it runs in a process of its own. [See below](#a-plugin-in-another-process) |
 | `timeout_seconds` | 30 | How long one call to the plugin may take, its wait for a place among the calls of the others included. From 1 to 86400. A call that finds no place in nine tenths of that time is answered *Server Limit Exceeded* |
-| `settings` | none | The settings of the plugin, which are its own: the server passes them on and the plugin checks them. Those of `software` are in [`plugin-software.md`](plugin-software.md), "Settings" |
+| `settings` | none | The settings of the plugin, which are its own: the server passes them on and the plugin checks them. Those of `software` are in [`plugin-software.md`](plugin-software.md), "Settings", and those of `kmip` in [`plugin-kmip.md`](plugin-kmip.md#settings) |
 
 - **The settings are written in YAML and reach the plugin as JSON.** A
   value without quotes is a whole number if it reads as one, `true` or
   `false` if it is one of the two, and a text otherwise. A value in quotes
   is a text.
-- A file the settings of `software` name is taken from the folder of the
+- A file the settings of `software` or of `kmip` name is taken from the folder of the
   configuration file unless it starts at the root, as any other file.
 - `validate` checks the settings as far as it can without opening a file.
-  A master key file that is missing, or that others can read, is found
+  A file with a key that is missing, or that others can read, is found
   when the server starts, and stops it.
 - **The plugin of a catalogue is not changed.** To use another, start
   with an empty schema.

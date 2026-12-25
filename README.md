@@ -56,8 +56,9 @@ guide, with Docker and without it.
 not wrap keys and does not make a key again (*Re-key*); it has no users nor
 passwords, no JSON, XML nor HTTPS; it runs as one node,
 with no other to take its place; and nobody has tried it with an HSM: its
-PKCS#11 plugin was tried with SoftHSM, which is a program. It claims no KMIP
-profile yet.
+PKCS#11 plugin was tried with SoftHSM, which is a program. With the KMIP
+bridge a client cannot create a key that is already *Active* yet. It claims no
+KMIP profile yet.
 
 **What it was tried with** is in
 [`docs/conformance.md`](docs/conformance.md), which a program writes on
@@ -74,7 +75,7 @@ Each folder has one licence, and each package states it in its `Cargo.toml`.
 | Folder | What is in it | Licence |
 |---|---|---|
 | `server/` | The core: the server as a library, its catalogue on PostgreSQL, its side of a plugin in another process, the executable | AGPL-3.0-only |
-| `plugins/` | The plugins of this project: software, compiled in or in a process of its own; PKCS#11, in a process of its own, with its systemd unit; a bridge to another KMIP server and ESKM later | AGPL-3.0-only |
+| `plugins/` | The plugins of this project: software, compiled in or in a process of its own; PKCS#11, in a process of its own, with its systemd unit; a bridge to another KMIP server, compiled in | AGPL-3.0-only |
 | `contract/` | What the author of a plugin builds on: the contract (a Rust trait and its types), the checker a plugin must pass, a fake backend for tests, the contract as gRPC messages, the library that puts a plugin in a process of its own, an example plugin with its systemd unit | Apache-2.0 |
 | Everything else | The image, the lab and the systemd unit of the server (`deploy/`), the cases expected to fail (`conformance/`), the rules of the repository (`xtask/`), the documentation, the workflows | AGPL-3.0-only |
 
@@ -135,6 +136,11 @@ The PKCS#11 plugin keeps the keys in a token, from where they never leave.
 It was tried with SoftHSM and with no HSM:
 [`docs/plugin-pkcs11.md`](docs/plugin-pkcs11.md) says what was tried, how to
 install it and how its PIN is kept.
+
+The KMIP bridge keeps the keys in another KMIP server, of which this one is
+a client. It was tried with Cosmian KMS:
+[`docs/plugin-kmip.md`](docs/plugin-kmip.md) says what was tried, what
+happens when the two do not agree, and what is lost when the other is away.
 
 The software plugin keeps the keys in the server itself, sealed with a
 master key that lives in a file. It is not an HSM:

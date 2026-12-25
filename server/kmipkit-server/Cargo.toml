@@ -15,6 +15,7 @@ kmipkit-server-postgres = { path = "../kmipkit-server-postgres" }
 # The contract, and the plugins this program is built with
 # (docs/decisions/0007-one-server-one-plugin.md).
 kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+kmipkit-plugin-kmip = { path = "../../plugins/kmipkit-plugin-kmip" }
 kmipkit-plugin-software = { path = "../../plugins/kmipkit-plugin-software" }
 # The command `check-plugin`.
 kmipkit-plugin-check = { path = "../../contract/kmipkit-plugin-check" }

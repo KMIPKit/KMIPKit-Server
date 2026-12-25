@@ -123,7 +123,8 @@ kmipkit-server lab <lab file> <folder>
 
 - **The lab file is a [configuration file](configuration.md) without what
   the lab makes.** `clients` is refused, `listen` has `address` alone, and
-  `plugin` is only for [a plugin the lab starts](#a-plugin-the-lab-starts).
+  `plugin` is only for [a plugin the lab starts](#a-plugin-the-lab-starts)
+  and for the [KMIP bridge](plugin-kmip.md).
   Any other setting may be written, with the same meaning and default.
 - **It listens on `127.0.0.1:5696`** unless `listen.address` says otherwise.
   If it is asked to listen beyond the machine it does, and warns each time.
