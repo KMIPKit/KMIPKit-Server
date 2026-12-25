@@ -63,7 +63,9 @@ profile yet.
 [`docs/conformance.md`](docs/conformance.md), which a program writes on
 every change: the mandatory OASIS test cases of five server profiles and
 those of signatures and MACs of a sixth, with the reason of each that fails,
-and the battery of KMIPKit. That is with the software plugin.
+and the battery of KMIPKit. That is with the software plugin;
+[`docs/conformance-pkcs11.md`](docs/conformance-pkcs11.md) is the same with the
+PKCS#11 one.
 
 ## Licences
 

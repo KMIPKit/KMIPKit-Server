@@ -404,6 +404,61 @@ jobs:
           export KMIPKIT_SHIM_REAL="$SOFTHSM" KMIPKIT_SHIM_CONTROL="$RUNNER_TEMP/orders"
           export KMIPKIT_PKCS11_SETTINGS="{\"library\": \"$RUNNER_TEMP/shim.so\", \"token\": \"kmipkit\", \"pin_file\": \"$RUNNER_TEMP/pin\", \"import\": true}"
           cargo test -p kmipkit-plugin-pkcs11 --locked --test failures -- --ignored --nocapture --test-threads=1
+
+      # The program, as the server uses it. The journal cut in every place, and
+      # the process killed under its clients; then the server's own checker.
+      - name: The journal, with the plugin in its process
+        run: |
+          eval "$(scripts/test-postgres.sh start)"
+          echo "::add-mask::$KMIPKIT_SERVER_TEST_POSTGRES"
+          password="${KMIPKIT_SERVER_TEST_POSTGRES#*kmipkit:}"
+          (umask 077; echo "${password%%@*}" > "$RUNNER_TEMP/postgres-password")
+          cargo build --locked -p kmipkit-server -p kmipkit-plugin-pkcs11
+          export KMIPKIT_SERVER_TEST_POSTGRES KMIPKIT_TEST_PLUGIN="$PWD/target/debug/kmipkit-plugin-pkcs11"
+          export KMIPKIT_TEST_PLUGIN_SETTINGS="{\"library\": \"$SOFTHSM\", \"token\": \"kmipkit\", \"pin_file\": \"$RUNNER_TEMP/pin\", \"import\": true}"
+          cargo test -p kmipkit-server-core --locked --test real -- --ignored --nocapture --test-threads=1
+      # What the cases ask that a token does not do is in conformance/pkcs11/.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: garaguv/KMIPKit
+          ref: f5005f2412ee3b2ad98fcba6b331c5e2b922baf6
+          path: kmipkit
+          persist-credentials: false
+      - name: The OASIS cases and the battery
+        run: |
+          softhsm2-util --init-token --free --label lab --so-pin 12345678 --pin 1234
+          cat > "$RUNNER_TEMP/lab.yaml" <<END
+          listen:
+            address: 127.0.0.1:5696
+          catalogue:
+            host: 127.0.0.1
+            port: 55432
+            database: kmipkit
+            user: kmipkit
+            password_file: postgres-password
+            idle_connections: 32
+          plugin:
+            name: pkcs11
+            program: $PWD/target/debug/kmipkit-plugin-pkcs11
+            settings:
+              library: $SOFTHSM
+              token: lab
+              pin_file: $RUNNER_TEMP/pin
+              import: true
+          END
+          target/debug/kmipkit-server lab "$RUNNER_TEMP/lab.yaml" "$RUNNER_TEMP/lab" 2> "$RUNNER_TEMP/server.log" &
+          server=$!
+          timeout 60 sh -c 'until target/debug/kmipkit-server health 127.0.0.1:5696 2>/dev/null; do sleep 1; done'
+          cargo xtask conformance kmipkit "$RUNNER_TEMP/lab/clients" 5696 pkcs11
+          kill "$server"
+          wait "$server"
+          if grep '^ERROR' "$RUNNER_TEMP/server.log"; then exit 1; fi
+      - name: The page is what they said
+        run: |
+          git diff --exit-code docs/conformance-pkcs11.md || {
+            echo "::error::docs/conformance-pkcs11.md is not what the cases and the battery say: cargo xtask conformance"
+            exit 1
+          }
       # Installed as docs/plugin-pkcs11.md says, with a real user for each
       # side and the PIN as a credential.
       - name: The unit of systemd
@@ -411,7 +466,6 @@ jobs:
           sudo groupadd --system kmipkit-plugin
           sudo useradd --system --user-group --shell /usr/sbin/nologin kmipkit-server
           sudo useradd --system --gid kmipkit-plugin --shell /usr/sbin/nologin kmipkit-plugin-pkcs11
-          cargo build --locked -p kmipkit-server -p kmipkit-plugin-pkcs11
           sudo install target/debug/kmipkit-server target/debug/kmipkit-plugin-pkcs11 /usr/local/bin
           unit=plugins/kmipkit-plugin-pkcs11/systemd/kmipkit-plugin-pkcs11.service
           sudo install --mode 644 "$unit" /etc/systemd/system
@@ -467,7 +521,9 @@ jobs:
           test "$(systemctl show --property Result --value kmipkit-plugin-pkcs11)" = success
       - name: The logs
         if: failure()
-        run: sudo journalctl --no-pager --unit kmipkit-plugin-pkcs11 | tail -200
+        run: |
+          sudo journalctl --no-pager --unit kmipkit-plugin-pkcs11 | tail -200
+          tail -200 "$RUNNER_TEMP/server.log"
 
   # One check that stands for every job above: the one a ruleset of `main`
   # can require, so that a job added or renamed needs no change there. A

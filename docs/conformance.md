@@ -8,7 +8,8 @@
 
 What was played: `kmipkit-server lab`, with the software plugin and
 PostgreSQL, over TTLV on TLS. Another plugin may do less: this page is of
-this one.
+this one. That of the PKCS#11 plugin is
+[`conformance-pkcs11.md`](conformance-pkcs11.md).
 
 **Passing the cases is not claiming the profiles.** The profiles ask for
 more than their mandatory cases try, and the server does not do all of it
@@ -215,6 +216,6 @@ at the commit that `.github/workflows/ci.yml` names:
 cargo xtask conformance ../KMIPKit lab-clients
 ```
 
-A port other than 5696 is a third argument. It writes this page. **The
-catalogue must be empty**: some cases leave an object with a name, and a
-second run finds the name taken.
+A port other than 5696 is a third argument, and the name of the plugin a
+fourth. It writes this page. **The catalogue must be empty**: some cases
+leave an object with a name, and a second run finds the name taken.

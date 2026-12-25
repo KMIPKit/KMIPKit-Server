@@ -24,9 +24,13 @@ an HSM, and it claims none.
 | A wrong PIN, a PIN that is locked or in its last try | Wrong: SoftHSM, which never locks. The other two: the flags, set on purpose | A token that locks |
 | A library of one thread | With a library that says so on purpose | One that really is |
 | A login that another part of the process ends | SoftHSM | |
+| The process of the plugin, killed under its clients | SoftHSM: no key without its object, and none lost | |
 | A token that is full | | `CKR_DEVICE_MEMORY` is `NoSpace`, as written |
 | A library that hangs or crashes | | See [below](#what-happens-when) |
 | PKCS#11 3.0 | | The plugin uses what 2.40 has |
+
+[`conformance-pkcs11.md`](conformance-pkcs11.md) has the OASIS cases and the
+battery of KMIPKit with this plugin.
 
 **Before a token that matters**, play the checker against one of its
 partitions with no keys: `kmipkit-server check-plugin` makes keys and destroys
@@ -323,6 +327,7 @@ cargo test -p kmipkit-plugin-pkcs11
 runs those that need no token. The others are ignored, and need a PKCS#11
 library: `tests/token.rs` says how to give them one. They make tokens and
 keys: not with a token that has keys. The job `PKCS#11 plugin / SoftHSM` of
-the continuous integration runs them all.
+the continuous integration runs them all, with those of the journal
+(`server/kmipkit-server-core/tests/real.rs`) and the OASIS cases.
 `tests/failures.rs` needs besides a library that fails on purpose, in front of
 SoftHSM: `tests/shim/shim.c`.

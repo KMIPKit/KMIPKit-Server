@@ -136,6 +136,12 @@ plugin:
 It is the program of `cargo build -p kmipkit-plugin-software-process`
 ([`docs/installation.md`](docs/installation.md#a-plugin-the-lab-starts)).
 
+**With the PKCS#11 plugin** the page is another,
+[`docs/conformance-pkcs11.md`](docs/conformance-pkcs11.md), with its own cases
+expected to fail, in `conformance/pkcs11/`. Its lab needs a PKCS#11 token: CI
+has SoftHSM, and its log has the page when it is not the one that was
+committed.
+
 `git config core.hooksPath .githooks` turns on a hook that runs the first
 two before each push.
 

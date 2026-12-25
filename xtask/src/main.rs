@@ -153,11 +153,15 @@ fn main() -> ExitCode {
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match arguments.as_slice() {
         ["check"] => check(),
-        ["conformance", kmipkit, clients] => conformance::run(kmipkit, clients, "5696"),
-        ["conformance", kmipkit, clients, port] => conformance::run(kmipkit, clients, port),
+        ["conformance", kmipkit, clients, more @ ..] if more.len() <= 2 => {
+            let port = more.first().unwrap_or(&"5696");
+            let plugin = more.get(1).unwrap_or(&"software");
+            conformance::plugin(plugin)
+                .and_then(|plugin| conformance::run(kmipkit, clients, port, plugin))
+        }
         _ => Err(
             "usage: cargo xtask check\n       cargo xtask conformance <checkout of \
-                  KMIPKit> <folder of the lab's clients> [port]"
+                  KMIPKit> <folder of the lab's clients> [port [plugin]]"
                 .to_owned(),
         ),
     };
