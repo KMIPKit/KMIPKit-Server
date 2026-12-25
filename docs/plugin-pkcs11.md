@@ -288,7 +288,7 @@ plugin:
 | The server starts and the token is not there | | The server does not start, and says why |
 | The PIN is wrong, or could be the last | | The same. [See above](#a-wrong-pin) |
 | The token is taken out | *Protection Storage Unavailable* if it creates, *General Failure* if not. What only the catalogue answers goes on | The backend is down. No key is said to be gone, and none is said to be destroyed |
-| It is put in again | | The next call finds it by its serial number, and logs in. Long data that was half way is lost |
+| It is put in again | | The next call finds it by its serial number, and logs in. Long data that was half way is lost: its sessions are closed before any is opened, and its places among `max_streams` are free |
 | A session dies, or somebody ends the login | Nothing: the call opens another | It says so in its log |
 | The PIN is changed while it runs | Nothing, until the login is lost. Then as with the token out | It tries the new one of the file. If it is the old one: once, and never again until the server starts |
 | The device fails, or the session is closed, while it creates or destroys | *Protection Storage Unavailable*, or *General Failure* | Nobody knows. The journal looks for the key by its label, and undoes or finishes ([`journal.md`](journal.md)) |
@@ -297,7 +297,7 @@ plugin:
 | Two keys have one label and one `CKA_ID` | *General Failure* | The plugin does not choose |
 | The library crashes | As any plugin that falls | systemd starts the plugin again, and the journal settles what was under way |
 | The library hangs | As any plugin that does not answer, after `plugin.timeout_seconds` | The call cannot be cut: `systemctl restart kmipkit-plugin-pkcs11`, which kills it after 90 seconds |
-| There are no more sessions, or the token is full | *Server Limit Exceeded* if the token says that it is full | |
+| There are no more sessions, or the token is full | *Server Limit Exceeded* if the token says that it is full | With no more sessions the next call looks for the token again, as when it is put in again |
 
 ## What it answers when it refuses
 

@@ -52,10 +52,16 @@ impl Orders {
         format!("{}.log", self.0)
     }
 
+    /// What the shim wrote in its log.
+    fn said(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.log()).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
+    }
+
     /// How many lines of the log say this.
     fn count(&self, what: &str) -> usize {
-        let log = fs::read_to_string(self.log()).unwrap_or_default();
-        log.lines().filter(|line| line.contains(what)).count()
+        let said = self.said();
+        said.iter().filter(|line| line.contains(what)).count()
     }
 }
 
@@ -147,6 +153,58 @@ fn long_data_ends_with_the_session_it_was_in() {
         for stream in [one, two] {
             piece(Step::Finish(stream)).unwrap();
         }
+    }
+    backend.destroy_key(&ctx(), &name, &key).unwrap();
+}
+
+/// The token goes with as many long data half way as there may be, and comes
+/// back before the plugin is asked anything. Their sessions are closed
+/// before another is opened, because a library may give the number of one
+/// that died to the next: a piece that came late would go into the session
+/// of another client. And their places are free.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn long_data_is_forgotten_before_a_session_is_opened_again() {
+    let orders = Orders::new();
+    let mut settings = settings();
+    settings["max_streams"] = 2.into();
+    let backend = open(&settings);
+    let name = id("forgotten");
+    let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
+    let parameters = gcm();
+    let piece = |step| {
+        let mut request = Crypt::new(Direction::Encrypt, &parameters, &[1; 16]);
+        request.step = step;
+        backend.crypt(&ctx(), &name, &key, &request)
+    };
+    let begin = || piece(Step::Begin).unwrap().stream.unwrap();
+    let before = [begin(), begin()];
+
+    // The library is initialized by the backend that is open. Who asks for
+    // the slots finds the token out, and its sessions die.
+    orders.are("removed");
+    let library = cryptoki::context::Pkcs11::new(settings["library"].as_str().unwrap()).unwrap();
+    assert!(library.get_slots_with_token().unwrap().is_empty());
+    orders.are("");
+    let said = orders.said().len();
+    assert_eq!(backend.health(deadline()), Health::Ok);
+    let said = &orders.said()[said..];
+    let is = |function: &'static str| move |line: &String| line.starts_with(function);
+    let opened = said.iter().position(is("C_OpenSession"));
+    let opened = opened.expect("the plugin opened a session when the token came back");
+    let closed = said[..opened]
+        .iter()
+        .filter(|line| is("C_CloseSession")(line));
+    // The one that kept the login, and those of the two long data.
+    assert!(closed.count() >= 3, "{said:?}");
+
+    let after = [begin(), begin()];
+    for stream in before {
+        let lost = piece(Step::Finish(stream));
+        assert_eq!(kind(lost), Some(ErrorKind::BadParameters), "it ended");
+    }
+    for stream in after {
+        piece(Step::Finish(stream)).unwrap();
     }
     backend.destroy_key(&ctx(), &name, &key).unwrap();
 }

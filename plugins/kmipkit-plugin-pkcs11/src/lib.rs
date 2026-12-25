@@ -85,7 +85,15 @@ impl Plugin for Pkcs11Plugin {
             path: settings.library.display().to_string(),
             sha256: fingerprint(&settings.library)?,
         };
-        let token = Token::open(&settings, Arc::clone(&self.refused))?;
+        let streams = Arc::new(Streams::new(settings.max_streams, settings.stream_idle));
+        // The token does not keep the long data alive: the backend does.
+        let kept = Arc::downgrade(&streams);
+        let lost = move || {
+            if let Some(streams) = kept.upgrade() {
+                streams.clear();
+            }
+        };
+        let token = Token::open(&settings, Arc::clone(&self.refused), Box::new(lost))?;
         let slot = token.slot();
         let about = token.library().get_token_info(slot).map_err(read)?;
         let able = Able::ask(token.library(), slot, about.rng())?;
@@ -110,7 +118,7 @@ impl Plugin for Pkcs11Plugin {
         capabilities.supports = able.supports(settings.import);
         capabilities.loaded = vec![loaded];
         Ok(checked(Box::new(Pkcs11Backend {
-            streams: Streams::new(settings.max_streams, settings.stream_idle),
+            streams,
             token,
             able,
             import: settings.import,
@@ -146,8 +154,9 @@ impl TryFrom<Work> for Hashing {
 }
 
 struct Pkcs11Backend {
-    // Before the token: its sessions are closed first.
-    streams: Streams<Work>,
+    // Before the token: its sessions are closed first. The token forgets
+    // them all when it loses its own.
+    streams: Arc<Streams<Work>>,
     token: Token,
     able: Able,
     import: bool,

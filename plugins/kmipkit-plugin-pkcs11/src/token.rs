@@ -90,14 +90,24 @@ pub(crate) struct Token {
     label: String,
     settings: Settings,
     refused: Arc<Refused>,
+    /// What is done when the sessions of the token are found lost, before
+    /// another is opened.
+    lost: Lost,
 }
+
+/// What forgets the sessions somebody else keeps, when the token lost them.
+pub(crate) type Lost = Box<dyn Fn() + Send + Sync>;
 
 /// While it lives, this thread may be in the library.
 pub(crate) type Turn<'a> = Option<MutexGuard<'a, ()>>;
 
 impl Token {
     /// Loads the library, finds the token and logs in: the PIN is tried once.
-    pub(crate) fn open(settings: &Settings, refused: Arc<Refused>) -> Result<Token, BackendError> {
+    pub(crate) fn open(
+        settings: &Settings,
+        refused: Arc<Refused>,
+        lost: Lost,
+    ) -> Result<Token, BackendError> {
         let library = Pkcs11::new(&settings.library)
             .map_err(|failed| wrong(format!("the library cannot be loaded: {failed}")))?;
         let start = |flags| library.initialize(CInitializeArgs::new(flags));
@@ -129,6 +139,7 @@ impl Token {
             label: about.label().to_owned(),
             settings: settings.clone(),
             refused,
+            lost,
         };
         let session = token.library.0.open_rw_session(slot).map_err(read)?;
         match token.login(&session, slot) {
@@ -210,6 +221,11 @@ impl Token {
         let there = |anchor: &Session| anchor.get_session_info().is_ok();
         if !state.anchor.as_ref().is_some_and(there) {
             state.anchor = None;
+            // A library may give the number of a session that died to the
+            // next one it opens. So every session that is kept elsewhere is
+            // closed now, before one is opened: a piece of long data that
+            // came later would go into the session of another client.
+            (self.lost)();
             let (slot, _) = find(&self.library.0, &self.label, Some(&self.serial))
                 .map_err(|lost| error(ErrorKind::Unavailable, lost.detail))?;
             state.slot = slot;

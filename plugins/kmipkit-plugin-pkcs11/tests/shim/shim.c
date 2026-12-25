@@ -20,7 +20,8 @@
  *
  * A number is decimal, or hexadecimal with 0x. What the tests count is added
  * to the file KMIPKIT_SHIM_CONTROL with `.log` at the end: each C_Login with
- * its answer, and `overlap` if two threads are in the library at once.
+ * its answer, each C_OpenSession that opened one and each C_CloseSession with
+ * the session, and `overlap` if two threads are in the library at once.
  */
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -108,7 +109,6 @@ static CK_RV leave(const char *name, CK_RV answer) {
 #define OUT(N) CK_BYTE_PTR N, CK_ULONG_PTR N##_len
 #define GONE CKR_DEVICE_REMOVED
 
-PASS(C_CloseSession, GONE, (S), (s))
 PASS(C_GetSessionInfo, GONE, (S, CK_SESSION_INFO_PTR i), (s, i))
 PASS(C_CreateObject, GONE, (S, CK_ATTRIBUTE_PTR t, CK_ULONG n, CK_OBJECT_HANDLE_PTR o),
      (s, t, n, o))
@@ -134,9 +134,21 @@ PASS(C_GenerateKeyPair, GONE,
       CK_OBJECT_HANDLE_PTR po, CK_OBJECT_HANDLE_PTR o),
      (s, m, p, pn, t, n, po, o))
 PASS(C_GenerateRandom, GONE, (S, IN(a)), (s, a, a_len))
-PASS(C_OpenSession, CKR_TOKEN_NOT_PRESENT,
-     (CK_SLOT_ID i, CK_FLAGS f, CK_VOID_PTR a, CK_NOTIFY n, CK_SESSION_HANDLE_PTR s),
-     (i, f, a, n, s))
+
+CK_RV C_OpenSession(CK_SLOT_ID i, CK_FLAGS f, CK_VOID_PTR a, CK_NOTIFY n, CK_SESSION_HANDLE_PTR s) {
+    CK_RV answer;
+    if (!enter("C_OpenSession", CKR_TOKEN_NOT_PRESENT, &answer)) return answer;
+    answer = real->C_OpenSession(i, f, a, n, s);
+    if (answer == CKR_OK) note("C_OpenSession", *s);
+    return leave("C_OpenSession", answer);
+}
+
+CK_RV C_CloseSession(S) {
+    CK_RV answer;
+    note("C_CloseSession", s);
+    if (!enter("C_CloseSession", GONE, &answer)) return answer;
+    return leave("C_CloseSession", real->C_CloseSession(s));
+}
 
 CK_RV C_Initialize(CK_VOID_PTR given) {
     CK_C_INITIALIZE_ARGS *args = given;
