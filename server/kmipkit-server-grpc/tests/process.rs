@@ -564,30 +564,54 @@ fn another_plugin_at_the_same_socket_is_not_taken_for_the_first() {
     until_it_is_back(&*backend);
 }
 
-/// A wrong PIN tried again and again locks a token.
+/// A wrong PIN tried again and again locks a token. Also with a token that
+/// refuses it after the server has stopped waiting.
 #[test]
 fn settings_the_plugin_refuses_are_not_tried_again() {
+    for late in [false, true] {
+        let place = Place::new();
+        let served = place.serve(&Arc::new(FakePlugin::new()));
+        let backend = place.open();
+        drop(served);
+        let served = Served::new(changed(|plugin| plugin.refuses = true), &place.socket()).unwrap();
+        if late {
+            served.next("Open", Fault::Late(SECOND * 3 / 2));
+        }
+        let mut said = Vec::new();
+        for _ in 0..150 {
+            let health = backend.health(Instant::now() + SECOND);
+            assert!(matches!(health, Health::Down(_)), "{health:?}");
+            said.push(health);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(served.calls(), ["Greet", "Close", "Open"], "{late}");
+        let Some(Health::Down(said)) = said.pop() else {
+            unreachable!()
+        };
+        // One line of the log, whatever the plugin writes.
+        assert!(
+            said.contains("not asked again") && said.ends_with("wrong PIN"),
+            "{said}"
+        );
+    }
+}
+
+/// It is waited for, and not opened again meanwhile.
+#[test]
+fn a_plugin_that_is_slow_to_open_is_opened_once() {
     let place = Place::new();
     let served = place.serve(&Arc::new(FakePlugin::new()));
     let backend = place.open();
     drop(served);
-    let served = Served::new(changed(|plugin| plugin.refuses = true), &place.socket()).unwrap();
-    let mut said = Vec::new();
-    for _ in 0..150 {
-        let health = backend.health(Instant::now() + SECOND);
-        assert!(matches!(health, Health::Down(_)), "{health:?}");
-        said.push(health);
+    let served = place.serve(&Arc::new(FakePlugin::new()));
+    served.next("Open", Fault::Late(3 * SECOND));
+    let start = Instant::now();
+    while backend.health(Instant::now() + SECOND / 2) != Health::Ok {
+        assert!(start.elapsed() < 20 * SECOND);
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(served.calls(), ["Greet", "Close", "Open"]);
-    let Some(Health::Down(said)) = said.pop() else {
-        unreachable!()
-    };
-    // One line of the log, whatever the plugin writes.
-    assert!(
-        said.contains("not asked again") && said.ends_with("wrong PIN"),
-        "{said}"
-    );
+    assert!(start.elapsed() >= 3 * SECOND);
+    assert_eq!(served.calls(), AGAIN);
 }
 
 /// The core may ask as often as it wants: it is the wait that decides.

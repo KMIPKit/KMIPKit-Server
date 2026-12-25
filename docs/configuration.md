@@ -406,7 +406,8 @@ told the `program` of one
 | A use of a key in several requests was half way | It is lost: *Invalid Correlation Value*, and the client begins again |
 | The plugin comes back | The server connects by itself, some seconds later. It waits longer after each attempt that fails, up to 30 seconds |
 | It comes back with another name, or able to do other things than before | It is not used, and the log says it. Start the server again |
-| It refuses its settings when it comes back | It is not asked again until the server starts again: a wrong PIN tried many times locks a token |
+| It refuses its settings when it comes back | It is not asked again until the server starts again: a wrong PIN tried many times locks a token. Also if it takes longer to refuse them than the server waits |
+| It takes long to open when it comes back | The backend is down until it opens. It is not asked a second time meanwhile |
 
 A plugin that hangs is noticed by the task of the journal, which asks it how
 it is every `journal.interval_seconds` and gives it `timeout_seconds` to

@@ -558,3 +558,6 @@ released yet.
   - Every *Get* looks at the object again before it gives the key. Only the
     first one of each object did: a later one gave a key that was destroyed,
     obliterated or made sensitive while the backend answered.
+  - A plugin in a process of its own that takes long to refuse its settings is
+    not asked again. The server stopped waiting, took it for one that was not
+    there and tried again, so a slow token was given a wrong PIN several times.
