@@ -41,7 +41,10 @@ pub(super) struct Wanted {
     fresh: bool,
     /// Those the catalogue keeps as the client gave them.
     pub rows: Vec<Attribute>,
-    /// Whether one of them is a date that moves the state by itself.
+    /// Whether its *Activation Date* has come, by the clock of the server
+    /// when it was read: the object is born Active.
+    pub active: bool,
+    /// Whether one of them is a date that will move the state by itself.
     pub dated: bool,
 }
 
@@ -72,6 +75,8 @@ pub(super) fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
         )
     };
     let rows = given.iter().filter(|attribute| !written(attribute));
+    let activation = first!(given, ActivationDate);
+    let active = activation.is_some_and(|date| date <= attributes::now());
     Ok(Wanted {
         // KMIP 2.1, sections 4.23, 4.55 and 4.24: true, false and true
         // "if not provided by the client".
@@ -79,12 +84,10 @@ pub(super) fn wanted(attributes: &[Given]) -> Result<Wanted, Refusal> {
         sensitive: first!(given, Sensitive).unwrap_or(false),
         fresh: first!(given, Fresh).unwrap_or(true),
         rows: rows.map(attributes::kept).collect::<Result<_, _>>()?,
-        dated: given.iter().any(|attribute| {
-            matches!(
-                attribute,
-                Given::ActivationDate(_) | Given::DeactivationDate(_) | Given::ProtectStopDate(_)
-            )
-        }),
+        active,
+        dated: (activation.is_some() && !active)
+            || first!(given, DeactivationDate).is_some()
+            || first!(given, ProtectStopDate).is_some(),
         given,
     })
 }
@@ -176,15 +179,15 @@ fn key_wanted(
     Ok((algorithm, bits(length)?, usage))
 }
 
-/// The answer to a date that moves the state by itself, when the backend
-/// has states of its own.
+/// The answer to a date that will move the state by itself, when the
+/// backend has states of its own.
 // shortcut: a backend with states of its own is told of a change when an
 // operation makes it, and nothing tells it that a date has come. It gets
-// no such date until a task of the server does that: with the first
-// plugin that keeps State.
+// no such date until a task of the server does that. An Activation Date
+// that has come already is told in the creation itself (decision 0037).
 pub(super) fn no_dates() -> Refusal {
     let why = "the backend keeps the state of its keys, and this server does not move it by a \
-               date yet";
+               date that is still to come, nor by a Deactivation Date or a Protect Stop Date";
     refusal(ResultReason::FeatureNotSupported, why)
 }
 
@@ -349,6 +352,7 @@ impl Core {
             &journal::Asked::of(call),
             &id,
             JournalKind::Create,
+            wanted.active,
             |backend, context| backend.create_key(context, &request),
             object,
         )?;
@@ -387,10 +391,19 @@ impl Core {
         // Values of fixed types, and a Digest of the plugin: a row that
         // cannot be written is an attribute less, not a key lost.
         let made = made.iter().filter_map(|made| attributes::kept(made).ok());
+        // What a backend with states of its own was told is written: the
+        // journal compares the two. Any other state is counted from the
+        // dates when it is asked.
+        let told = wanted.active && body.key.is_some() && self.keeps_state();
         Object {
             id: id.clone(),
             object_type: body.object_type.into(),
-            state: State::PreActive.into(),
+            state: if told {
+                State::Active
+            } else {
+                State::PreActive
+            }
+            .into(),
             owner: call.client.to_owned(),
             key: body.key,
             class: body.class,
@@ -555,7 +568,7 @@ impl Core {
                 }
                 Err(StoreError::Busy) => {
                     let why = "another operation on this object is not finished";
-                    return Err(catalogue_refusal(why));
+                    return self.answer(call, id, Err(catalogue_refusal(why)));
                 }
                 Err(error) => {
                     // The change and its line are saved together or not at
@@ -601,7 +614,7 @@ impl Core {
             }
         });
         let payload = self.answer(call, &id, found)?;
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 
@@ -642,7 +655,7 @@ impl Core {
             Err(refused) => self.answer(call, &id, Err(refused)),
         };
         done?;
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 
@@ -712,6 +725,7 @@ impl Core {
                     &journal::Asked::of(call),
                     &id,
                     JournalKind::Import,
+                    wanted.active,
                     |backend, context| backend.import_key(context, &request),
                     |created: &Created| {
                         let key = Some(created.key.clone());
@@ -908,7 +922,11 @@ impl Core {
         // audit trail: if neither is written, nothing is given.
         match fresh {
             true => self.alter(call, &id, |stored| {
-                let mut object = visible(call, stored)?.clone();
+                // Asked again, with what the object is now: this waits for
+                // an operation that has the object, which may destroy it.
+                let object = visible(call, stored)?;
+                retrievable(object, call.version)?;
+                let mut object = object.clone();
                 let now = attributes::now();
                 for served in [Given::Fresh(false), Given::LastChangeDate(now)] {
                     attributes::set(&mut object.attributes, &served)?;
@@ -917,7 +935,7 @@ impl Core {
             })?,
             false => self.answer(call, &id, Ok(()))?,
         }
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 
@@ -933,25 +951,7 @@ impl Core {
             Option<Enumerated<KeyCompressionType>>,
         ),
     ) -> Result<(Vec<Ttlv>, bool), Refusal> {
-        let state = attributes::state_of(object, call.version, attributes::now())?;
-        if matches!(state, Some(State::Destroyed | State::DestroyedCompromised)) {
-            // Section 11.46: "object exists, but has already been
-            // destroyed". The test cases BL-M-8 expect it of a Get.
-            let why = "the object is destroyed";
-            return Err(refusal(ResultReason::ObjectDestroyed, why));
-        }
-        let kept = attributes::read_all(object)?;
-        // Section 11.46: "sensitive keys may not be retrieved unwrapped",
-        // and this server wraps nothing yet. Of any object: the test
-        // cases BL-M-12 have a public key.
-        if first!(kept, Sensitive) == Some(true) {
-            let why = "a sensitive object is not given in the clear";
-            return Err(refusal(ResultReason::Sensitive, why));
-        }
-        if first!(kept, Extractable) == Some(false) {
-            let why = "the object is not extractable";
-            return Err(refusal(ResultReason::NotExtractable, why));
-        }
+        let kept = retrievable(object, call.version)?;
         let no_form = || catalogue_refusal("the catalogue does not have the form of this object");
         let shell = object.public.as_deref().ok_or_else(no_form)?;
         // Before the backend is asked for a key: one that would not be
@@ -1015,6 +1015,11 @@ impl Core {
             Ok(id) => id,
             Err(refused) => return self.refuse(call, refused),
         };
+        // Asked before anything changes (decision 0013, point 8): what is
+        // removed does not come back for a client told that it failed.
+        if !call.fits(&[]) {
+            return self.refuse(call, too_large());
+        }
         // As a Destroy: the key through the journal, and then the object
         // is removed where a Destroy would say it is destroyed.
         let done = match self.keyed(call, &id) {
@@ -1056,6 +1061,31 @@ pub(super) fn visible<'a>(
 ) -> Result<&'a Object, Refusal> {
     let found = stored.map(|stored| (stored.object.owner.as_str(), &stored.object));
     seen(call.permissions, call.client, found)
+}
+
+/// Whether a *Get* gives an object as it is now: its attributes, or why
+/// not.
+fn retrievable(object: &Object, version: Version) -> Result<Vec<Given>, Refusal> {
+    let state = attributes::state_of(object, version, attributes::now())?;
+    if matches!(state, Some(State::Destroyed | State::DestroyedCompromised)) {
+        // Section 11.46: "object exists, but has already been
+        // destroyed". The test cases BL-M-8 expect it of a Get.
+        let why = "the object is destroyed";
+        return Err(refusal(ResultReason::ObjectDestroyed, why));
+    }
+    let kept = attributes::read_all(object)?;
+    // Section 11.46: "sensitive keys may not be retrieved unwrapped",
+    // and this server wraps nothing yet. Of any object: the test
+    // cases BL-M-12 have a public key.
+    if first!(kept, Sensitive) == Some(true) {
+        let why = "a sensitive object is not given in the clear";
+        return Err(refusal(ResultReason::Sensitive, why));
+    }
+    if first!(kept, Extractable) == Some(false) {
+        let why = "the object is not extractable";
+        return Err(refusal(ResultReason::NotExtractable, why));
+    }
+    Ok(kept)
 }
 
 /// The object of a *Destroy*, if the client sees it and it is not in use.

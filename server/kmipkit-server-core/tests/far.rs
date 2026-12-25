@@ -83,7 +83,8 @@ fn nothing_new_is_sent_before_what_was_left_open_is_settled() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(lab.core.gate().is_open());
-    let settled = [&AGAIN[..], &["FindKey", "DestroyKey"]].concat();
+    let undone = ["FindKey", "DescribeKey", "DestroyKey"];
+    let settled = [&AGAIN[..], &undone].concat();
     assert_eq!(served.calls(), settled);
     assert!(lab.keys().is_empty());
     lab.create().unwrap();

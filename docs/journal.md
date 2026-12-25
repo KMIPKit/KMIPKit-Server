@@ -93,6 +93,41 @@ at once, ends the row "undone", and the client is told *General Failure*.
 | The same, and the catalogue cannot be asked | *General Failure* | **The key is not touched.** Either the object is whole, a success whose answer did not arrive; or it is not there and the row is open | Nobody, or the task: "undone" | the same |
 | The success was saved and the response did not reach the client | Nothing | The object and its key | Nobody. A client that asks again creates another: KMIP is so | — |
 
+**A key that is born Active** in a backend that keeps *State* takes two calls
+in step 2: the creation, and `set_state` with *Activate*
+([decision 0037](decisions/0037-a-key-that-is-born-active.md)). The row says when
+the second is sent, and the client gets a key that is Active, or none. The rows
+above hold for it, and it has these more. One test has them all, for each of the
+three operations: `a_key_is_born_active_in_the_backend_too_or_is_not_left`, in
+`tests/states.rs`. `tests/bridge.rs` does the same with a KMIP server at the
+other side.
+
+| Where it is cut | The client is told | What is left | Who repairs it |
+|---|---|---|---|
+| The note of the second call is not saved | *General Failure* | A key in Pre-Active. The activation was not sent | The request destroys it at once: "undone" |
+| The backend says no to the activation (`Denied`, `WrongState`...) | Its reason | The same | The same |
+| Nobody knows whether it activated it | *Protection Storage Unavailable* (of a pair, *Private Protection Storage Unavailable*) | A key that is Active or not. An open row | The task: `find_key`, and undoes it as below |
+| It is Active, and step 3 is not saved | *General Failure* | A key that is Active, which the catalogue does not know | The request, or the task if it cannot |
+
+**Two servers on one catalogue.** The task saves that it takes a row before it
+destroys anything. A request that is still at that row in the other server finds
+it so when it goes to save its object, in the same transaction: every write of a
+row counts in its `attempts`, and there is one it did not make. It saves nothing
+and leaves the row to the task. The client is told *General Failure*, and that
+the server undoes it. In `tests/journal.rs`, with two servers:
+
+| Where the task is | What is left | Test |
+|---|---|---|
+| It ended | No key and no object. The row is "undone" | `a_request_does_not_save_what_a_task_of_another_node_undid` |
+| It took the row, and fell before it destroyed, or could not destroy | No object, and an open row. A later pass of any of the two undoes it | `a_row_a_task_took_and_did_not_end_is_ended_by_a_later_pass` |
+| It found the key and has not taken the row | The object and its key: the request was first, and the task destroys nothing | `a_task_of_another_node_does_not_undo_what_the_request_saved_first` |
+
+**To undo a key in such a backend is up to three calls**, whether it had a date
+or not: `describe_key`, for the state it has there; `set_state`, a *Revoke* that
+deactivates, if it is Active; and `destroy_key`. Cut in any of them, the row
+stays open with the reason, and the next pass asks again from the start. A key
+that is refused because its state moved meanwhile is asked again too.
+
 ### *Destroy*
 
 | Where it is cut | The client is told | What is left | Who repairs it | Test |
@@ -373,21 +408,20 @@ follows the backend.** The tests are in
 
 ## What it does not do yet
 
-- *Create Key Pair*: the journal has its kind, and it arrives with its
-  operation.
 - An attribute the backend keeps that has several values is not changed:
   the contract cannot say which value.
 - Nothing compares the attributes a backend keeps with the catalogue
   unless a row is open on the object.
-- A change of state by a date is not taken to a backend that keeps
-  *State*: such a backend gets no date
-  ([`objects.md`](objects.md)).
+- A date that comes later is not taken to a backend that keeps *State*: such a
+  backend gets no date but an *Activation Date* that has come when the key is
+  made ([`objects.md`](objects.md)).
 - Nothing compares the state of a key in the backend with the catalogue
   unless a row is open on it. A state changed behind the server is seen
   only then.
 - A backend that erases a key some days after it is asked
   (`DestroyKind::Scheduled`): the contract leaves it to a setting that
-  does not exist yet, so *Destroy* is not offered with such a backend.
+  does not exist yet, so neither *Destroy* nor *Obliterate* is offered
+  with such a backend.
 - No report: the rows that ended "failed" are in the table `journal`,
   with their notes, and nothing lists them. Nor does anything compare the
   list of keys of a backend with the catalogue, which is what would find

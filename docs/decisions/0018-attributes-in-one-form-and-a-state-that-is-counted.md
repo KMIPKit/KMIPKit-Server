@@ -121,6 +121,10 @@ or a *Protect Stop Date* to a server whose backend keeps *State* is
 refused, *Feature Not Supported***, and nothing is made. With any other
 backend the dates work whole. The software plugin keeps no state.
 
+*Since [decision 0037](0037-a-key-that-is-born-active.md) an *Activation Date*
+that has already come is taken to the backend when the key is made. The others
+are refused as here.*
+
 ## Consequences
 
 - An object made in one version is read in the other two, with its

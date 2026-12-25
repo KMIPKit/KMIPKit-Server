@@ -334,10 +334,19 @@ released yet.
   the other server is always checked. Every signature is verified before it is
   given. An answer that is lost is an outcome nobody knows only if something may
   have changed, and the journal settles it. The number of each request goes in
-  its *Client Correlation Value*. **It was tried with Cosmian KMS 5.30.0.** A key
-  cannot be created with an *Activation Date* through it yet: create it, and then
-  *Activate* it. [`docs/conformance-kmip.md`](docs/conformance-kmip.md) has the
-  OASIS cases. A lab takes `name: kmip` too.
+  its *Client Correlation Value*. **It was tried with Cosmian KMS 5.30.0.**
+  [`docs/conformance-kmip.md`](docs/conformance-kmip.md) has the OASIS cases. A
+  lab takes `name: kmip` too.
+- **A key with an *Activation Date* that has come, in a backend that keeps the
+  state of its keys** (decision 0037): *Create*, *Create Key Pair* and *Register*
+  make it and activate it there. The client gets a key that is *Active*, or none.
+  A key that is undone there is revoked first if it is *Active*. A date that is
+  still to come, a *Deactivation Date* and a *Protect Stop Date* are refused as
+  before.
+- With two servers on one catalogue, a creation that took longer than its time in
+  one could be saved with a key that the other had just destroyed, if the other
+  fell at that moment. The journal says now that it takes a creation before it
+  undoes it.
 - `cargo xtask conformance` takes the plugin as a fourth argument, and writes
   the page of each.
 - **The checker looks at every promise of the contract, or says why it
@@ -364,6 +373,27 @@ released yet.
 - The fake backend no longer loses the long data of a key to a call about
   another key that uses its reference, and takes as an EC key on P-256 only
   a key on that curve.
+- **A batch that asks for *Undo* is undone also when its answer is too
+  large.** A failure that did not fit in the *Maximum Response Size* ended
+  the batch with what the items before it had done still done, and answered
+  as a success.
+- *Obliterate* asks first whether its answer fits in the *Maximum Response
+  Size*: it removed the object and its key, and answered that it had failed.
+  It is not offered with a backend that destroys its keys some days later, as
+  *Destroy* is not.
+- A *Get* that waits for another operation on the same object looks at the
+  object again before it gives the key: it gave one that had been destroyed,
+  or made sensitive, in the meantime.
+- In KMIP 2.0 and 2.1 only an item that makes or finds an object leaves the
+  *ID Placeholder*, as their section 6.1 says. An *Activate* or a *Get* of
+  another object replaced it, and the items that followed went to that one.
+- An unknown *Revocation Reason Code*, *Batch Error Continuation Option* or
+  *Asynchronous Indicator* is answered *Invalid Field*. Such a *Revoke*
+  deactivated the key as if it had not been compromised, and the other two
+  were ignored.
+- The audit trail has a line for each item of a request that is refused
+  whole, and for a change that waited for another until its time ended. An
+  answer that did not fit is no longer written as a success.
 - **The report of the checker says what it is, and what it is not**
   (decision 0041, [`docs/plugin-report.md`](docs/plugin-report.md)). Its
   first line has the checker and its version, the plugin, its version and
