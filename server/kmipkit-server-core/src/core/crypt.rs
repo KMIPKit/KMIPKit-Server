@@ -699,7 +699,8 @@ impl Core {
     /// "the server SHALL obtain an allocation from the current Usage Limits
     /// value prior to performing the encryption operation" (KMIP 2.1,
     /// section 6.1.17; 6.1.55 says it of a signature). What was taken is
-    /// not given back if the use then fails. It is a change of the object, so its
+    /// not given back if the use then fails, unless its batch is undone
+    /// (decision 0026, point 6). It is a change of the object, so its
     /// transaction has the line of the intention, as the journal's do; the
     /// line of the result comes after.
     fn allocate(&self, call: &Call<'_>, piece: Piece<'_>, units: i64) -> Result<(), Refusal> {
@@ -717,15 +718,7 @@ impl Core {
                 attributes::set(&mut object.attributes, &changed)?;
             }
             Ok(Some(object))
-        })?;
-        // What was taken is not given back, by a batch that is undone
-        // either (decision 0024: the last item is never undone, and no
-        // other is a use of a key). `alter_said` has just left one step:
-        // the change above always answers an object.
-        if let Some(steps) = call.undo {
-            steps.borrow_mut().pop();
-        }
-        Ok(())
+        })
     }
 
     /// The call to the backend, and the answer. No lock is held and no

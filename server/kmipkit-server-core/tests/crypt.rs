@@ -787,12 +787,10 @@ fn usage_limits_are_taken_before_and_only_by_what_protects() {
     assert_eq!((done, lab.count_left(&id)), (1, Some(0)));
 }
 
-/// KMIP 2.1, section 4.59: the total "SHALL NOT be changed once the object
-/// begins to be used for applying cryptographic protection".
-/// "What was taken is not given back": by a batch that is undone neither
-/// (decision 0024, the last item is never undone).
+/// What a use that failed took is given back by a batch that is undone: the
+/// client has no output (decision 0026, point 6).
 #[test]
-fn usage_limits_a_failed_use_took_are_not_given_back_by_an_undo() {
+fn usage_limits_a_failed_use_took_are_given_back_by_an_undo() {
     let lab = lab();
     let other = lab.create_with(V, vec![]).unwrap();
     let id = lab.key(vec![limits(10, UsageLimitsUnit::Byte)]);
@@ -807,13 +805,13 @@ fn usage_limits_a_failed_use_took_are_not_given_back_by_an_undo() {
         Some(BatchErrorContinuationOption::Undo.into());
     let response = lab.ask_as("lab", &request);
     let statuses = response.batch_items.iter();
-    let statuses: Vec<_> = statuses.map(|item| item.result_status.known().unwrap()).collect();
+    let statuses: Vec<_> = statuses
+        .map(|item| item.result_status.known().unwrap())
+        .collect();
     let expected = [ResultStatus::OperationUndone, ResultStatus::OperationFailed];
     assert_eq!(statuses, expected);
     assert_eq!(lab.state(&other), State::PreActive);
-    assert_eq!(lab.count_left(&id), Some(4));
-    let undone = lab.texts("SELECT operation FROM audit WHERE operation LIKE 'undo:%'");
-    assert_eq!(undone, [vec![Some("undo: Activate".to_owned())]]);
+    assert_eq!(lab.count_left(&id), Some(10));
 }
 
 /// A piece that asks for more than is left is refused for its key, and its
@@ -833,6 +831,8 @@ fn usage_limits_refuse_a_piece_and_not_its_data_and_no_bytes_when_spent() {
     assert_eq!(nothing.unwrap_err(), ResultReason::PermissionDenied);
 }
 
+/// KMIP 2.1, section 4.59: the total "SHALL NOT be changed once the object
+/// begins to be used for applying cryptographic protection".
 #[test]
 fn usage_limits_are_not_changed_once_they_are_used() {
     let lab = lab();
