@@ -72,7 +72,6 @@ fn failure(failed: &Error, changes: bool) -> BackendError {
         | R::AttributeValueInvalid
         | R::ArgumentsBad => ErrorKind::BadParameters,
         R::EncryptedDataInvalid | R::EncryptedDataLenRange => ErrorKind::CryptoFailure,
-        R::ObjectHandleInvalid | R::KeyHandleInvalid => ErrorKind::KeyNotFound,
         // The function did nothing. PKCS#11 2.40 gives the handle that is
         // not valid (5.1.2) and the token that is not present (5.1.3) for
         // "the time that the function was invoked", and the others (5.1.6)
@@ -80,7 +79,16 @@ fn failure(failed: &Error, changes: bool) -> BackendError {
         //
         // CKR_SESSION_CLOSED and CKR_DEVICE_REMOVED are not here: they are
         // for what happened "during the execution of the function" (5.1.2).
-        R::UserNotLoggedIn
+        //
+        // The handle of a key is looked for in every call, just before it
+        // is used. One that is not good a moment later says that the key
+        // was destroyed meanwhile, or that the login ended, and with it
+        // "any of the application's handles to private objects" (5.6.8,
+        // C_Logout). The token does not say which, so it is not "the key is
+        // gone": the next call looks for it again, and that says it.
+        R::ObjectHandleInvalid
+        | R::KeyHandleInvalid
+        | R::UserNotLoggedIn
         | R::SessionHandleInvalid
         | R::SessionCount
         | R::TokenNotPresent
@@ -163,7 +171,8 @@ mod tests {
             (R::TemplateInconsistent, K::UnsupportedParameters),
             (R::MechanismParamInvalid, K::BadParameters),
             (R::EncryptedDataInvalid, K::CryptoFailure),
-            (R::ObjectHandleInvalid, K::KeyNotFound),
+            (R::ObjectHandleInvalid, K::Unavailable),
+            (R::KeyHandleInvalid, K::Unavailable),
             (R::UserNotLoggedIn, K::Unavailable),
             (R::SessionHandleInvalid, K::Unavailable),
             (R::SessionCount, K::Unavailable),

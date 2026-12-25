@@ -204,15 +204,14 @@ fn handle(
 }
 
 /// The keys a search finds, each as the contract sees it.
+///
+/// One that cannot be read is not left out: it was destroyed since the
+/// search, or the login ended and every key looks so. Who asks again learns
+/// which, and the journal undoes a creation by what it finds here.
 fn seen(session: &Session, template: &[Attribute]) -> Result<Vec<Seen>, BackendError> {
     let mut keys = Vec::new();
     for handle in search(session, template)? {
-        match keys::see(session, handle) {
-            Ok(key) => keys.extend(key),
-            // Destroyed since the search.
-            Err(gone) if gone.kind == ErrorKind::KeyNotFound => {}
-            Err(failed) => return Err(failed),
-        }
+        keys.extend(keys::see(session, handle)?);
     }
     Ok(keys)
 }
@@ -245,7 +244,9 @@ fn undo(session: &Session, objects: &[ObjectHandle], failed: BackendError) -> Ba
 
 /// The place of a key in a list: of its class, `CKA_ID` and label, which
 /// together tell two keys apart. It is a hash because a label may be longer
-/// than a cursor. `None`: destroyed since the search.
+/// than a cursor. `None`: destroyed since the search, which a token with
+/// many keys cannot be asked again for; but not if the login ended, when
+/// every key looks so.
 fn place(
     session: &Session,
     class: usize,
@@ -254,7 +255,9 @@ fn place(
     use cryptoki::object::AttributeType as T;
     let said = match session.get_attributes(handle, &[T::Id, T::Label]) {
         Ok(said) => said,
-        Err(Error::Pkcs11(RvError::ObjectHandleInvalid, _)) => return Ok(None),
+        Err(Error::Pkcs11(RvError::ObjectHandleInvalid, _)) => {
+            return logged_in(session).map(|()| None);
+        }
         Err(failed) => return Err(read(failed)),
     };
     let mut bytes = vec![class as u8];
@@ -791,11 +794,8 @@ impl Backend for Pkcs11Backend {
             let mut keys = Vec::new();
             for (_, handle) in places {
                 in_time(ctx)?;
-                match keys::see(session, handle) {
-                    Ok(key) => keys.extend(key.map(|key| self.as_found(key))),
-                    Err(gone) if gone.kind == ErrorKind::KeyNotFound => {}
-                    Err(failed) => return Err(failed),
-                }
+                let key = keys::see(session, handle)?;
+                keys.extend(key.map(|key| self.as_found(key)));
             }
             Ok(KeyPage::new(keys, next))
         })

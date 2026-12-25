@@ -289,7 +289,7 @@ plugin:
 | The PIN is wrong, or could be the last | | The same. [See above](#a-wrong-pin) |
 | The token is taken out | *Protection Storage Unavailable* if it creates, *General Failure* if not. What only the catalogue answers goes on | The backend is down. No key is said to be gone, and none is said to be destroyed |
 | It is put in again | | The next call finds it by its serial number, and logs in. Long data that was half way is lost: its sessions are closed before any is opened, and its places among `max_streams` are free |
-| A session dies, or somebody ends the login | Nothing: the call opens another | It says so in its log |
+| A session dies, or somebody ends the login | Nothing: the call opens another. One that had found its key and not yet used it is answered as with the token out, and the next one finds it | It says so in its log |
 | The PIN is changed while it runs | Nothing, until the login is lost. Then as with the token out | It tries the new one of the file. If it is the old one: once, and never again until the server starts |
 | The device fails, or the session is closed, while it creates or destroys | *Protection Storage Unavailable*, or *General Failure* | Nobody knows. The journal looks for the key by its label, and undoes or finishes ([`journal.md`](journal.md)) |
 | A key is destroyed with another tool | *Encrypt* and the others are *Key Value Not Present*, and *Destroy* works | The catalogue has its object until somebody destroys it |
@@ -304,7 +304,7 @@ plugin:
 | Kind | When |
 |---|---|
 | `BadSettings` | The plugin does not open: settings that cannot be, a library that does not load, a file of the PIN that is open to others, a PIN the token refuses, few sessions |
-| `Unavailable` | No token, no login, a device that fails while it reads. Also, a call that arrives after its deadline |
+| `Unavailable` | No token, no login, a device that fails while it reads. A key the token knew when the call looked for it and not when it used it: destroyed meanwhile, or the login ended, and the next call says which. Also, a call that arrives after its deadline |
 | `KeyNotFound` | The token has no key with that `CKA_ID`. Or the reference is of another token |
 | `Denied` | The label of the key is of another object, or the token says that the key is not for this use, cannot be changed or cannot be destroyed |
 | `AlreadyExists` | A key of the token has the label |

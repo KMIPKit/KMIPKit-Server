@@ -14,6 +14,8 @@
  *     sessions N             the token has this many sessions
  *     own-iv                 the token writes an IV of its own over that of GCM
  *     extractable            the token says that its keys may leave it
+ *     logout                 the login ends when a search has found something:
+ *                            between the search and the use of what it found
  *     no-mechanism N         the token does not have this mechanism
  *     before NAME CODE       the function answers this, and does nothing
  *     after NAME CODE        the function does its work, and answers this
@@ -115,7 +117,6 @@ PASS(C_CreateObject, GONE, (S, CK_ATTRIBUTE_PTR t, CK_ULONG n, CK_OBJECT_HANDLE_
 PASS(C_DestroyObject, GONE, (S, O), (s, o))
 PASS(C_SetAttributeValue, GONE, (S, O, CK_ATTRIBUTE_PTR t, CK_ULONG n), (s, o, t, n))
 PASS(C_FindObjectsInit, GONE, (S, CK_ATTRIBUTE_PTR t, CK_ULONG n), (s, t, n))
-PASS(C_FindObjects, GONE, (S, CK_OBJECT_HANDLE_PTR o, CK_ULONG n, CK_ULONG_PTR f), (s, o, n, f))
 PASS(C_Encrypt, GONE, (S, IN(a), OUT(b)), (s, a, a_len, b, b_len))
 PASS(C_EncryptUpdate, GONE, (S, IN(a), OUT(b)), (s, a, a_len, b, b_len))
 PASS(C_EncryptFinal, GONE, (S, OUT(b)), (s, b, b_len))
@@ -203,6 +204,14 @@ CK_RV C_GetAttributeValue(S, O, CK_ATTRIBUTE_PTR t, CK_ULONG n) {
         for (CK_ULONG i = 0; i < n; i++)
             if (t[i].type == CKA_EXTRACTABLE && t[i].pValue) *(CK_BBOOL *)t[i].pValue = CK_TRUE;
     return leave("C_GetAttributeValue", answer);
+}
+
+CK_RV C_FindObjects(S, CK_OBJECT_HANDLE_PTR o, CK_ULONG n, CK_ULONG_PTR f) {
+    CK_RV answer;
+    if (!enter("C_FindObjects", GONE, &answer)) return answer;
+    answer = real->C_FindObjects(s, o, n, f);
+    if (answer == CKR_OK && *f > 0 && ordered("logout", NULL, NULL)) real->C_Logout(s);
+    return leave("C_FindObjects", answer);
 }
 
 CK_RV C_EncryptInit(S, M, O) {

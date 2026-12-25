@@ -27,6 +27,8 @@ const DEVICE_ERROR: &str = "0x30";
 const SESSION_CLOSED: &str = "0xb0";
 /// It was not valid "at the time that the function was invoked".
 const SESSION_HANDLE_INVALID: &str = "0xb3";
+const KEY_HANDLE_INVALID: &str = "0x60";
+const OBJECT_HANDLE_INVALID: &str = "0x82";
 
 /// What the shim is told, until this is dropped.
 struct Orders(String);
@@ -207,6 +209,64 @@ fn long_data_is_forgotten_before_a_session_is_opened_again() {
         piece(Step::Finish(stream)).unwrap();
     }
     backend.destroy_key(&ctx(), &name, &key).unwrap();
+}
+
+/// What a call answers that found its key and then cannot use the handle,
+/// with each of these orders. Never "the key is gone".
+fn a_handle_that_stops_being_good(orders: &Orders, bad: [&str; 3]) {
+    let backend = open(&settings());
+    let name = id("handle");
+    let created = backend.create_key(&ctx(), &aes(&name)).unwrap();
+    let [reads, encrypts, destroys] = bad;
+
+    orders.are(reads);
+    let found = backend.find_key(&ctx(), &name);
+    println!("pkcs11: a handle that is no longer good: {}", said(&found));
+    // Not "no key has this label": the journal would leave the key there.
+    assert_eq!(kind(found), Some(ErrorKind::Unavailable));
+    let described = backend.describe_key(&ctx(), &name, &created.key);
+    assert_eq!(kind(described), Some(ErrorKind::Unavailable));
+    orders.are(encrypts);
+    let crypted = encrypt(&*backend, &name, &created.key, &gcm(), b"data");
+    assert_eq!(kind(crypted), Some(ErrorKind::Unavailable));
+    orders.are(destroys);
+    let destroyed = backend.destroy_key(&ctx(), &name, &created.key);
+    assert_eq!(kind(destroyed), Some(ErrorKind::Unavailable));
+
+    // The key is there, and is found by who asks again.
+    orders.are("");
+    assert_eq!(backend.find_key(&ctx(), &name).unwrap().len(), 1);
+    let facts = backend.describe_key(&ctx(), &name, &created.key).unwrap();
+    assert_eq!(facts, created.facts);
+    encrypt(&*backend, &name, &created.key, &gcm(), b"data").unwrap();
+    backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+    // And one that is gone is said to be, by the search.
+    let gone = backend.describe_key(&ctx(), &name, &created.key);
+    assert_eq!(kind(gone), Some(ErrorKind::KeyNotFound));
+    backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+}
+
+/// The token says of a handle the plugin has just found that it is not
+/// good.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_handle_the_token_no_longer_knows_is_not_a_key_that_is_gone() {
+    let orders = Orders::new();
+    let bad = [
+        format!("before C_GetAttributeValue {OBJECT_HANDLE_INVALID}"),
+        format!("before C_EncryptInit {KEY_HANDLE_INVALID}"),
+        format!("before C_DestroyObject {OBJECT_HANDLE_INVALID}"),
+    ];
+    a_handle_that_stops_being_good(&orders, bad.each_ref().map(String::as_str));
+}
+
+/// The login ends between the search of a key and its use: the token forgets
+/// the handles of its private objects (PKCS#11 2.40, section 5.6.8).
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_login_that_ends_in_the_middle_of_a_call_is_not_a_key_that_is_gone() {
+    let orders = Orders::new();
+    a_handle_that_stops_being_good(&orders, ["logout"; 3]);
 }
 
 /// A wrong PIN is given to the token once, however many times the plugin is
