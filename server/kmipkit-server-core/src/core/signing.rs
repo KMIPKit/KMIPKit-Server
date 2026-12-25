@@ -239,6 +239,11 @@ fn settled(
     settled.mask_generator = Some(MaskGenerator::Mgf1.into());
     settled.mask_generator_hashing_algorithm = mask.or((signs || !sha1).then_some(hash));
     settled.salt_length = said.salt_length.or(signs.then_some(length));
+    // To verify too: a library may have meanings of its own for a length
+    // below nothing, as OpenSSL does.
+    if settled.salt_length.is_some_and(|salt| salt < 0) {
+        return Err(bad("the Salt Length is not negative"));
+    }
     // What does not fit is said before any data is taken: the backend would
     // see it with the last piece (RFC 8017, section 9.1.1, step 3; the
     // encoded message has the bits of the modulus less one).
@@ -890,6 +895,11 @@ mod tests {
             assert_eq!(sign(&longest, key), Ok(longest.clone()));
             for salt in [207, i32::MAX, -1] {
                 assert_eq!(sign(&of(Some(H::Sha384), Some(salt)), key), bad);
+            }
+            // To verify, a salt below nothing never reaches the backend:
+            // OpenSSL has meanings of its own for -1, -2 and -3.
+            for salt in [-1, -2, -3] {
+                assert_eq!(verify(&of(Some(H::Sha384), Some(salt)), key), bad);
             }
         }
     }
