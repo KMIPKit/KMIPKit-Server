@@ -636,6 +636,14 @@ fn long_data_comes_in_several_requests() {
         };
         let refused = lab.decrypt(&no_tag).unwrap_err();
         assert_eq!(refused, ResultReason::InvalidMessage);
+        // Nor with a tag of a length nothing makes: it is said now, and
+        // not when all the data has been taken.
+        let short_tag = DecryptRequest {
+            authenticated_encryption_tag: Some(vec![0; 8]),
+            ..first.clone()
+        };
+        let refused = lab.decrypt(&short_tag).unwrap_err();
+        assert_eq!(refused, ResultReason::BadCryptographicParameters);
 
         let begun = lab.decrypt(&first).unwrap();
         let value = begun.correlation_value;

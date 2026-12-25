@@ -326,6 +326,21 @@ fn begins_well(
         Direction::Decrypt if takes_iv && !no_tag && asked.tag.is_none() => {
             missing("Authenticated Encryption Tag")
         }
+        // Said with the first piece: the backend sees the tag with the
+        // last, when all the data has been taken.
+        Direction::Decrypt
+            if takes_iv
+                && !no_tag
+                && asked.tag.as_ref().is_some_and(|tag| {
+                    let bytes = i32::try_from(tag.len()).unwrap_or(i32::MAX);
+                    parameters
+                        .tag_length
+                        .map_or(!TAGS.contains(&bytes), |said| said != bytes)
+                }) =>
+        {
+            let why = "the Authenticated Encryption Tag has not the length the parameters say";
+            Err(refusal(ResultReason::BadCryptographicParameters, why))
+        }
         Direction::Decrypt if no_tag && asked.tag.is_some() => {
             let why = "a tag is given, and nothing here verifies it";
             Err(refusal(ResultReason::BadCryptographicParameters, why))
