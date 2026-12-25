@@ -215,10 +215,7 @@ fn a_permission_comes_before_what_can_be_undone_and_a_refusal_has_its_lines() {
     // This backend keeps the state of its keys: an Activate is not undone.
     let lab = Lab::new();
     let id = lab.create().unwrap();
-    let items = vec![
-        activate_item(V, Some(&id)),
-        check_item(V, Some(&id), None),
-    ];
+    let items = vec![activate_item(V, Some(&id)), check_item(V, Some(&id), None)];
     let mut request = batch(V, items);
     request.header.batch_error_continuation_option =
         Some(BatchErrorContinuationOption::Undo.into());

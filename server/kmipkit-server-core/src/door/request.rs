@@ -466,10 +466,11 @@ impl Responder {
         }
         let answer = if allowed {
             // Asked before its line is written, which says how it went.
-            self.own(call).and_then(|payload| match call.fits(&payload) {
-                true => Ok(payload),
-                false => Err(too_large_refusal()),
-            })
+            self.own(call)
+                .and_then(|payload| match call.fits(&payload) {
+                    true => Ok(payload),
+                    false => Err(too_large_refusal()),
+                })
         } else {
             let why = format!("this client may not ask for {}", call.item.operation);
             Err(Refusal::new(ResultReason::PermissionDenied, why))

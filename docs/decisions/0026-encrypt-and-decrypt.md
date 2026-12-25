@@ -61,7 +61,9 @@ requests.
    that is revoked half way is not used for the rest.
 6. ***Usage Limits* are taken before the backend is called**, as section
    6.1.17 says, in a transaction of their own, and are not given back if
-   the encryption then fails. A key that has none has no such transaction.
+   the encryption then fails, unless the batch that holds it is undone
+   ([decision 0024](0024-the-undo-of-a-batch.md)): the client has no output
+   then. A key that has none has no such transaction.
    The unit *Byte* counts the bytes of the data, before any padding;
    *Object* counts one for each *Encrypt*, however many requests its data
    comes in. Only *Encrypt* takes any. With none left the answer is
