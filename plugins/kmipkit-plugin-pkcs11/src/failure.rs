@@ -26,7 +26,7 @@ fn begins(function: Function) -> bool {
 }
 
 /// `CKR_AEAD_DECRYPT_FAILED` of PKCS#11 3.0, which the crate has no name for.
-const AEAD_DECRYPT_FAILED: u64 = 0x35;
+const AEAD_DECRYPT_FAILED: u64 = 0x42;
 
 /// The table.
 ///
@@ -219,6 +219,8 @@ mod tests {
             of(RvError::EncryptedDataInvalid, Function::DecryptFinal),
             of(RvError::EncryptedDataLenRange, Function::Decrypt),
             of(RvError::DataLenRange, Function::EncryptFinal),
+            // CKR_AEAD_DECRYPT_FAILED, as `pkcs11.h` of PKCS#11 3.0 has it.
+            of(RvError::UnknownErrorCode(0x42), Function::DecryptFinal),
         ] {
             assert_eq!(other, tag);
         }
@@ -231,5 +233,8 @@ mod tests {
         assert_eq!(gone.kind, ErrorKind::Unavailable);
         let begins = of(RvError::GeneralError, Function::DecryptInit);
         assert_eq!(begins.kind, ErrorKind::Internal);
+        // 0x35 is no error of PKCS#11.
+        let unknown = of(RvError::UnknownErrorCode(0x35), Function::Decrypt);
+        assert_eq!(unknown.kind, ErrorKind::Internal);
     }
 }
