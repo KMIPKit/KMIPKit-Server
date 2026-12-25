@@ -7,7 +7,7 @@ use cryptoki::error::{Error, RvError};
 use cryptoki::mechanism::{MechanismInfo, MechanismType as M};
 use cryptoki::slot::Slot;
 use kmipkit_plugin::kmipkit::spec::CryptographicAlgorithm as A;
-use kmipkit_plugin::{BackendError, Call, KeyClass, Support};
+use kmipkit_plugin::{BackendError, Call, KeyClass, KeySpec, Support};
 use kmipkit_plugin_common::signature::CURVES;
 
 use crate::failure::read;
@@ -262,6 +262,20 @@ impl Able {
     }
 }
 
+/// Whether the plugin declared this call for a key like this one.
+///
+/// `supports` is a coarse filter for the server, which looks only at whether
+/// the call is there. The last word is the plugin's: it makes and takes the
+/// keys it said, and no other, which the token might not be able to use.
+pub(crate) fn declared(supports: &[Support], call: Call, spec: &KeySpec) -> bool {
+    supports.iter().any(|support| {
+        support.call == call
+            && support.class == Some(spec.class)
+            && support.algorithm == spec.algorithm
+            && (support.lengths.is_empty() || support.lengths.contains(&spec.length_bits))
+    })
+}
+
 /// The bytes of a key of a MAC of these bits, if it is one the plugin asks
 /// for: from the bytes of its hash, below which RFC 2104 (section 3)
 /// "strongly" discourages it, to more than any takes without hashing it.
@@ -342,6 +356,32 @@ mod tests {
         assert_eq!(named(Call::ImportKey), 0);
         assert_eq!(named(Call::ExportKey), 0);
         assert_eq!(named(Call::Random), 1);
+
+        // And only that is made, or taken.
+        let supports = able.supports(true);
+        let key = |class, algorithm: A, bits| KeySpec::new(class, Some(algorithm.into()), bits);
+        let (symmetric, private) = (KeyClass::Symmetric, KeyClass::Private);
+        for (call, spec, is) in [
+            (Call::CreateKey, key(symmetric, A::Aes, 256), true),
+            (Call::CreateKey, key(symmetric, A::Aes, 128), false),
+            (Call::ImportKey, key(symmetric, A::Aes, 256), true),
+            (Call::ImportKey, key(symmetric, A::Aes, 128), false),
+            // No mechanism makes the key of a MAC, and the token has one MAC.
+            (Call::CreateKey, key(symmetric, A::HmacSha256, 256), false),
+            (Call::ImportKey, key(symmetric, A::HmacSha256, 256), true),
+            (Call::ImportKey, key(symmetric, A::HmacSha512, 512), false),
+            (Call::CreateKey, key(symmetric, A::TripleDes, 168), false),
+            (Call::CreateKeyPair, key(private, A::Rsa, 2048), true),
+            (Call::CreateKeyPair, key(private, A::Rsa, 2560), false),
+            (Call::CreateKeyPair, key(private, A::Rsa, 4096), false),
+            (Call::ImportKey, key(private, A::Rsa, 2560), true),
+            (Call::CreateKeyPair, key(private, A::Ec, 384), true),
+            // The token makes the pair and does not sign with it.
+            (Call::CreateKeyPair, key(private, A::Ec, 521), false),
+            (Call::ImportKey, key(private, A::Ec, 521), false),
+        ] {
+            assert_eq!(declared(&supports, call, &spec), is, "{call:?} {spec:?}");
+        }
     }
 
     #[test]

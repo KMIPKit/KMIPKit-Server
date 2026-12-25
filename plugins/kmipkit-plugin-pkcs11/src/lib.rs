@@ -38,11 +38,11 @@ use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::kmipkit::protocol::attributes::{Attribute as Kmip, CryptographicParameters};
 use kmipkit_plugin::kmipkit::spec::{CryptographicUsageMask, ProtectionStorageMask, Tag};
 use kmipkit_plugin::{
-    AttributeChange, Backend, BackendError, Capabilities, Config, Context, CreateKey, Created,
-    Crypt, Crypted, Cursor, Destroyed, ErrorKind, Found, Health, ImportKey, KeyClass, KeyFacts,
-    KeyPage, KeyRef, KeySpec, Listing, LoadedLibrary, Mac, Maced, MaterialForm, ObjectId, Plugin,
-    PluginInfo, RequestId, Sign, Signed, Step, Storage, StreamRef, Verified, Verify, VerifyMac,
-    checked,
+    AttributeChange, Backend, BackendError, Call, Capabilities, Config, Context, CreateKey,
+    Created, Crypt, Crypted, Cursor, Destroyed, ErrorKind, Found, Health, ImportKey, KeyClass,
+    KeyFacts, KeyPage, KeyRef, KeySpec, Listing, LoadedLibrary, Mac, Maced, MaterialForm, ObjectId,
+    Plugin, PluginInfo, RequestId, Sign, Signed, Step, Storage, StreamRef, Verified, Verify,
+    VerifyMac, checked,
 };
 use kmipkit_plugin_common::signature::{self as signatures, Hashed, Hashing, Input, Plan};
 use kmipkit_plugin_common::streams::{Streams, other_use};
@@ -324,11 +324,14 @@ impl Pkcs11Backend {
         id: &ObjectId,
         spec: &KeySpec,
         usage: CryptographicUsageMask,
-        made: bool,
+        call: Call,
         make: impl FnOnce(&Session, Template, Vec<Attribute>) -> Result<Vec<ObjectHandle>, BackendError>,
     ) -> Result<Created, BackendError> {
         let kind = Kind::of(spec)
+            .filter(|_| able::declared(&self.capabilities.supports, call, spec))
             .ok_or_else(|| unsupported(format!("the plugin keeps no key like {spec:?}")))?;
+        // The token made the key: it never was anywhere else.
+        let made = call != Call::ImportKey;
         // Before the token is asked for anything.
         keys::usage_template(kind.class(), usage)?;
         self.token.with(ctx, |session| {
@@ -542,7 +545,7 @@ impl Backend for Pkcs11Backend {
             let made = session.generate_key(&mechanism, &template.0);
             Ok(vec![made.map_err(change)?])
         };
-        self.create(ctx, &req.id, &req.spec, req.usage, true, make)
+        self.create(ctx, &req.id, &req.spec, req.usage, Call::CreateKey, make)
     }
 
     fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
@@ -561,7 +564,14 @@ impl Backend for Pkcs11Backend {
             let (public, private) = made.map_err(change)?;
             Ok(vec![private, public])
         };
-        self.create(ctx, &req.id, &req.spec, req.usage, true, make)
+        self.create(
+            ctx,
+            &req.id,
+            &req.spec,
+            req.usage,
+            Call::CreateKeyPair,
+            make,
+        )
     }
 
     /// A key that comes from outside is held as any other from here on, and
@@ -615,7 +625,7 @@ impl Backend for Pkcs11Backend {
                 Err(failed) => Err(undo(session, &[key], change(failed))),
             }
         };
-        self.create(ctx, &req.id, spec, req.usage, false, make)
+        self.create(ctx, &req.id, spec, req.usage, Call::ImportKey, make)
     }
 
     fn set_attributes(

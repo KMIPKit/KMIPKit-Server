@@ -55,6 +55,11 @@ token says and nothing more. This is what it can ask for:
 | Verifies signatures | With OpenSSL, as [the software plugin](plugin-software.md#what-it-signs-with) | None |
 | Gives random bytes | Of the token, if it has a generator, and of OpenSSL if not | `C_GenerateRandom` |
 
+A key that is not in this table, or that the token said it does not make or
+cannot use, is refused (`UnsupportedParameters`), and the token is not asked: a pair of
+RSA of 2560 bits, or a pair on a curve the token makes and does not sign
+with.
+
 **What it does not do**, and why:
 
 | What | Why |

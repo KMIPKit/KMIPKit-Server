@@ -556,6 +556,14 @@ fn a_token_with_less() {
     let on_a_curve = |support: &&kmipkit_plugin::Support| support.algorithm == Some(A::Ec.into());
     let capabilities = backend.capabilities();
     assert_eq!(capabilities.supports.iter().filter(on_a_curve).count(), 0);
+    // The token would make the pair, and could not sign with it. Nor is a
+    // size made that was not declared.
+    for spec in [curve(RecommendedCurve::P256, 256), rsa(2560)] {
+        let refused = backend.create_key_pair(&ctx(), &pair(&name, spec));
+        println!("pkcs11: a pair that was not declared: {}", said(&refused));
+        assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
+    }
+    drop_and_look(&*backend, &name);
     drop(backend);
 
     orders.are("sessions 10");
