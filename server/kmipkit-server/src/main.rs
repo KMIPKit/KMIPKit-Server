@@ -54,7 +54,10 @@ fn main() -> ExitCode {
             lab(Path::new(file), Path::new(folder))
         }
         ["health", address] => health(address),
-        ["check-plugin", file] => check_plugin(Path::new(file)),
+        ["check-plugin", file] => check_plugin(Path::new(file), None),
+        ["check-plugin", file, "--json", report] => {
+            check_plugin(Path::new(file), Some(Path::new(report)))
+        }
         ["validate", file] => config::load(Path::new(file)).map(|_| println!("{file}: valid")),
         ["create-master-key", file] => create_master_key(file),
         _ => {
@@ -64,6 +67,7 @@ fn main() -> ExitCode {
             eprintln!("       kmipkit-server lab <lab file> <folder>");
             eprintln!("       kmipkit-server health <address and port>");
             eprintln!("       kmipkit-server check-plugin <file with the block plugin>");
+            eprintln!("           [--json <file for the report>]");
             return ExitCode::from(2);
         }
     };
@@ -103,8 +107,10 @@ fn health(address: &str) -> Result<(), String> {
 
 /// Plays the checker of the contract against the plugin of a file, as the
 /// server would reach it. It needs no catalogue, no certificate and no
-/// client. The checker makes keys in the backend, and destroys them.
-fn check_plugin(file: &Path) -> Result<(), String> {
+/// client. The checker makes keys in the backend, and destroys them. The
+/// report goes to the standard output, and as JSON to a file if one is
+/// named.
+fn check_plugin(file: &Path, json: Option<&Path>) -> Result<(), String> {
     let config = config::load_plugin(file)?;
     log_from(log::LevelFilter::Info)?;
     no_core_dumps();
@@ -121,6 +127,10 @@ fn check_plugin(file: &Path) -> Result<(), String> {
     let settings = kmipkit_plugin::Config::new(config.settings.as_str());
     let report = kmipkit_plugin_check::check(&*plugin, &settings);
     println!("{report}");
+    if let Some(json) = json {
+        std::fs::write(json, report.to_json() + "\n")
+            .map_err(|error| format!("{}: {error}", json.display()))?;
+    }
     match report.passed() {
         true => Ok(()),
         false => Err(format!("the plugin {name} does not keep the contract")),

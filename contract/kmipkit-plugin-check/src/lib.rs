@@ -2,10 +2,22 @@
 //!
 //! [`check`] takes a plugin and its configuration, calls its backend as the
 //! server would, and returns a [`Report`]: fourteen checks, each passed,
-//! failed or skipped. A check is skipped when the backend does not declare
-//! what it is about, and the report says so.
+//! failed, not declared or not tried. A check is not declared when the
+//! backend does not say it does what the check is about, and not tried when
+//! it says so and the checker does not know how to try it. The report says
+//! which, and why.
 //!
-//! It checks contract 0.2 of `kmipkit-plugin`.
+//! It checks contract 0.2 of `kmipkit-plugin`. It speaks no KMIP.
+//!
+//! # The report
+//!
+//! Its first line says what was tried, with what and when, and that the
+//! core of the server has had no external audit. `Display` writes it for a
+//! person, and [`Report::to_json`] for a machine. It is not signed, and a
+//! report with no failure does not say that the plugin is safe to use:
+//! [`docs/plugin-report.md`] says how to read one.
+//!
+//! [`docs/plugin-report.md`]: https://github.com/garaguv/KMIPKit-Server/blob/main/docs/plugin-report.md
 //!
 //! The author of a plugin runs it in a test, against a backend for tests:
 //!
@@ -90,27 +102,37 @@
 //! behaves when it is down.
 
 mod checks;
+mod report;
 mod watch;
 
-use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 
 use kmipkit_plugin::kmipkit::Secret;
 use kmipkit_plugin::{CONTRACT, Config, ContractVersion, Plugin, PluginInfo};
 
-use checks::{CHECKS, Run, Stop};
+use checks::{CHECKS, Closed, Run, Stop};
+pub use report::{FileHash, Library};
+use watch::Watched;
 
 /// What [`check`] found.
 ///
 /// `Display` writes it for a person to read: a line that says what was
-/// checked, a line for each check with its reason and notes, and the
-/// totals.
+/// tried, with what and when, and what it is not; a line for each check
+/// with its reason and notes; and the totals. [`Report::to_json`] writes
+/// the same for a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
-    /// The plugin that was checked.
+    /// The version of this checker.
+    pub checker: &'static str,
+    /// The plugin that was checked, as it says of itself.
     pub plugin: PluginInfo,
     /// The version of the contract it was checked against.
     pub contract: ContractVersion,
+    /// The day it was checked, in UTC, as `2026-12-25`: what the clock of
+    /// the machine said.
+    pub date: String,
+    /// The libraries of others the backend said it loaded.
+    pub libraries: Vec<Library>,
     /// The fourteen checks, in order.
     pub checks: Vec<Check>,
 }
@@ -147,61 +169,13 @@ pub enum Outcome {
     Passed,
     /// The backend breaks the rule; the text says how.
     Failed(String),
-    /// The check does not apply to this backend; the text says what the
-    /// backend does not declare.
+    /// Not declared: the backend does not say it does what the check is
+    /// about, so the server will not ask it to. The text says what is not
+    /// declared.
     Skipped(String),
-}
-
-impl Report {
-    /// Whether no check failed. A skipped check does not fail a plugin: it
-    /// says what the backend does not do.
-    pub fn passed(&self) -> bool {
-        !self
-            .checks
-            .iter()
-            .any(|check| matches!(check.outcome, Outcome::Failed(_)))
-    }
-}
-
-impl fmt::Display for Report {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let PluginInfo {
-            name,
-            version,
-            vendor,
-            ..
-        } = &self.plugin;
-        writeln!(
-            f,
-            "kmipkit-plugin-check, contract {}: the plugin {name} {version}, by {vendor}",
-            self.contract
-        )?;
-        let (mut passed, mut failed, mut skipped) = (0, 0, 0);
-        for check in &self.checks {
-            let (word, why) = match &check.outcome {
-                Outcome::Passed => {
-                    passed += 1;
-                    ("passed", None)
-                }
-                Outcome::Failed(why) => {
-                    failed += 1;
-                    ("FAILED", Some(why))
-                }
-                Outcome::Skipped(why) => {
-                    skipped += 1;
-                    ("skipped", Some(why))
-                }
-            };
-            writeln!(f, "{:>2}  {word:<8} {}", check.number, check.name)?;
-            if let Some(why) = why {
-                writeln!(f, "             {why}")?;
-            }
-            for note in &check.notes {
-                writeln!(f, "             note: {note}")?;
-            }
-        }
-        write!(f, "{passed} passed, {failed} failed, {skipped} skipped")
-    }
+    /// The backend says it does it, and the checker did not try: it does
+    /// not know the cipher or the kind of key. The text says why.
+    NotTried(String),
 }
 
 /// What a panic said.
@@ -251,6 +225,14 @@ pub fn check_with(plugin: &dyn Plugin, config: &Config, options: &Options) -> Re
         ))
     };
 
+    let libraries = run.as_ref().map_or_else(|_| Vec::new(), Run::libraries);
+    // Without a backend, what the author named is still not said.
+    let named = Watched::new(Box::new(Closed));
+    options.secrets.iter().for_each(|secret| named.name(secret));
+    if let Err(why) = &mut run {
+        *why = named.without(why);
+    }
+
     let mut checks = Vec::new();
     for (number, (name, body)) in (1..).zip(CHECKS) {
         let (outcome, notes) = match &mut run {
@@ -261,15 +243,29 @@ pub fn check_with(plugin: &dyn Plugin, config: &Config, options: &Options) -> Re
                     Ok(Ok(())) => Outcome::Passed,
                     Ok(Err(Stop::Failed(why))) => Outcome::Failed(why),
                     Ok(Err(Stop::Skipped(why))) => Outcome::Skipped(why),
+                    Ok(Err(Stop::NotTried(why))) => Outcome::NotTried(why),
                     Err(panic) => Outcome::Failed(message(panic)),
                 };
                 // Whatever happened, the keys of the check are destroyed.
                 let _ = panic::catch_unwind(AssertUnwindSafe(|| run.clean()));
-                (outcome, std::mem::take(&mut run.notes))
+                let notes = std::mem::take(&mut run.notes);
+                // What the backend said goes in the report without what it
+                // must not show: check 14 says that it showed it.
+                let clean = |text: String| run.said(&text);
+                let outcome = match outcome {
+                    Outcome::Passed => Outcome::Passed,
+                    Outcome::Failed(why) => Outcome::Failed(clean(why)),
+                    Outcome::Skipped(why) => Outcome::Skipped(clean(why)),
+                    Outcome::NotTried(why) => Outcome::NotTried(clean(why)),
+                };
+                (outcome, notes.into_iter().map(clean).collect())
             }
         };
         // A backend that did not open again cannot be checked further.
-        if let Some(why) = run.as_mut().ok().and_then(|run| run.closed.take()) {
+        if let Ok(open) = &mut run
+            && let Some(why) = open.closed.take()
+        {
+            let why = open.said(&why);
             run = Err(why);
         }
         checks.push(Check {
@@ -280,8 +276,16 @@ pub fn check_with(plugin: &dyn Plugin, config: &Config, options: &Options) -> Re
         });
     }
     Report {
+        checker: env!("CARGO_PKG_VERSION"),
         plugin: info,
         contract: CONTRACT,
+        date: report::today(),
+        libraries,
         checks,
     }
 }
+
+/// The code of the page of the report is compiled and run.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/plugin-report.md")]
+struct ThePage;

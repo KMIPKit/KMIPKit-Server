@@ -26,8 +26,8 @@ use openssl::pkey::{Id, PKey, Private, Public};
 use openssl::rsa::{Padding, Rsa};
 use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
 
-use crate::Options;
 use crate::watch::Watched;
+use crate::{Library, Options};
 
 /// How long the checker gives a call.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -45,7 +45,10 @@ const MOST_PAGES: u32 = 100_000;
 /// Why a check stopped before its end.
 pub(crate) enum Stop {
     Failed(String),
+    /// The backend does not declare it.
     Skipped(String),
+    /// The backend declares it, and the checker does not know how to try.
+    NotTried(String),
 }
 
 type Checked = Result<(), Stop>;
@@ -56,6 +59,10 @@ fn fail<T>(why: impl Into<String>) -> Result<T, Stop> {
 
 fn skip<T>(why: impl Into<String>) -> Result<T, Stop> {
     Err(Stop::Skipped(why.into()))
+}
+
+fn not_tried<T>(why: impl Into<String>) -> Result<T, Stop> {
+    Err(Stop::NotTried(why.into()))
 }
 
 /// Fails the check unless the condition holds.
@@ -280,10 +287,14 @@ impl<'a> Run<'a> {
     fn make(&mut self, extractable: bool) -> Result<Made, Stop> {
         let id = self.id();
         let Some((asked, created)) = self.request(&self.ctx(), &id, extractable) else {
-            return skip(
-                "the backend declares neither create_key nor import_key for a key the checker \
-                 can make: a symmetric key, secret data or an opaque object",
-            );
+            let makes = [Call::CreateKey, Call::ImportKey, Call::CreateKeyPair];
+            if makes.into_iter().any(|call| self.declares(call)) {
+                return not_tried(
+                    "the backend makes keys, and none that the checker can make for this check: \
+                     a symmetric key, secret data or an opaque object",
+                );
+            }
+            return skip("the backend declares no call that makes a key");
         };
         let created = ok("making a key", created)?;
         self.made.push((id.clone(), created.key.clone()));
@@ -314,6 +325,22 @@ impl<'a> Run<'a> {
             .extend(found.into_iter().map(|found| (id.clone(), found.key)));
         ensure!(!left, "{what} left a key in the backend");
         Ok(())
+    }
+
+    /// A text of the backend, as the report may say it.
+    pub(crate) fn said(&self, text: &str) -> String {
+        self.backend.without(text)
+    }
+
+    /// The libraries the backend said it loaded, each with what its file
+    /// has.
+    pub(crate) fn libraries(&self) -> Vec<Library> {
+        let loaded = self.capabilities.loaded.iter().map(Library::read);
+        let clean = |library: Library| Library {
+            path: self.said(&library.path),
+            ..library
+        };
+        loaded.map(clean).collect()
     }
 
     /// Closes the backend: the old one is dropped here, before another is
@@ -1088,7 +1115,7 @@ fn crypt_round_trip(run: &mut Run<'_>) -> Checked {
     }
     let made = run.make(false)?;
     if made.asked.class != KeyClass::Symmetric || made.asked.algorithm != Some(aes()) {
-        return skip("the checker encrypts with AES keys only, and the backend makes none");
+        return not_tried("the checker encrypts with AES keys only, and the backend makes none");
     }
     // As the server does: a backend with states of its own, a KMIP server
     // for one, uses a key only while it is Active.
@@ -1256,7 +1283,7 @@ fn crypt_round_trip(run: &mut Run<'_>) -> Checked {
     let impossible = crypt(&impossible);
     run.notes.extend(notes);
     if worked == 0 {
-        return skip(
+        return not_tried(
             "crypt is declared, but for none of the parameters the checker knows: AES-GCM with \
              a tag of 16 bytes, and AES-CBC with PKCS5 padding",
         );
@@ -1865,10 +1892,14 @@ fn signatures(run: &mut Run<'_>) -> Checked {
             tried += usize::from(verify_with(run, kind)?);
         }
     }
+    let declared = [Call::CreateKeyPair, Call::Sign, Call::Verify];
+    if tried == 0 && !declared.into_iter().any(|call| run.declares(call)) {
+        return skip("neither create_key_pair, sign nor verify is declared");
+    }
     if tried == 0 {
-        return skip(
-            "no private key is made or imported, and no signature verified, of the kinds the \
-             checker knows: RSA of 2048 bits, EC on P-256 and Ed25519",
+        return not_tried(
+            "no private key is made or imported, and the backend is given no signature, of the \
+             kinds the checker knows: RSA of 2048 bits, EC on P-256 and Ed25519",
         );
     }
     Ok(())
@@ -2131,7 +2162,7 @@ fn macs(run: &mut Run<'_>) -> Checked {
         }
     }
     let Some((id, key)) = key else {
-        return skip(
+        return not_tried(
             "the backend imports no key of 32 bytes, of HMAC-SHA256 nor of AES: the checker cannot \
              tell what its MAC must be",
         );
@@ -2149,7 +2180,7 @@ fn macs(run: &mut Run<'_>) -> Checked {
         };
         let whole = match mac(Step::Whole, &data) {
             Err(error) if error.kind == ErrorKind::UnsupportedParameters => {
-                return skip(
+                return not_tried(
                     "the backend does not make the one MAC the checker knows, HMAC-SHA256",
                 );
             }
@@ -2187,7 +2218,7 @@ fn macs(run: &mut Run<'_>) -> Checked {
             Err(error) if error.kind == ErrorKind::UnsupportedParameters => {
                 let why = "the backend does not verify the one MAC the checker knows, HMAC-SHA256";
                 if !makes {
-                    return skip(why);
+                    return not_tried(why);
                 }
                 run.notes.push(why.to_owned());
                 return Ok(());

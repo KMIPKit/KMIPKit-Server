@@ -505,6 +505,7 @@ dependencies = [
  "kmipkit-plugin",
  "kmipkit-plugin-fake",
  "openssl",
+ "serde_json",
 ]
 
 [[package]]

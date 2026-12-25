@@ -189,7 +189,7 @@ it, written with `Display` and with `Debug`. It looks for the material of
 each key that was imported or exported, the data, the tag and the MAC of
 each call, and the secrets of the settings the author names
 (`Options::secrets`): as they are, in hexadecimal, in base64 and as a list
-of numbers. Of long data it looks for the first 64 bytes.
+of numbers. Of long data it looks for the first 63 bytes.
 
 Nothing looks at **the log of the plugin**: the checker cannot read it.
 
