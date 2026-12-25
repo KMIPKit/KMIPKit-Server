@@ -489,7 +489,7 @@ reasons.
 
 `kmipkit-plugin-check` is the checker a plugin must pass. It takes a
 plugin and its configuration, calls the backend as the server would, and
-writes a report of fourteen checks: each passed, failed, was not declared by
+writes a report of nineteen checks: each passed, failed, was not declared by
 the backend, or was not tried ([`plugin-report.md`](plugin-report.md)).
 [`contract-checks.md`](contract-checks.md) takes this page promise by
 promise: the check that looks at each, the broken backend that proves the
@@ -541,14 +541,25 @@ create.
     settings that the author names: as it is, in hexadecimal, in base64 or
     as a list of numbers.
 
+The last five are tried when the author says how long they may take
+([`plugin-report.md`](plugin-report.md#the-endurance-part)).
+
+15. Many uses of one key at the same time are right. Over `max_concurrent`
+    a call may be refused, and afterwards all are taken again.
+16. A call answers by its deadline, a short one and a far one.
+17. Long data of a key is not gone on with by another, nor lost for it. Long
+    data that nobody ends do not take the place of other calls for good.
+18. While the backend is away calls answer `Unavailable` or
+    `OutcomeUnknown`, and when it is back its keys are used again.
+19. Memory, open files and threads do not grow with the calls.
+
 The checker cannot see everything. It signs with RSA of 2048 bits, on P-256
 and with Ed25519, always with SHA-256, and its MAC is HMAC-SHA256. It cannot
 see whether a reference survives a restart of the machine, whether a key that
 must not leave is really kept in, whether a MAC is compared in constant time,
-what a plugin writes in its own log, or how a backend behaves when it is
-down or when the connection is cut.
+or what a plugin writes in its own log.
 
-`kmipkit-plugin-fake` is a backend in memory that passes the fourteen
+`kmipkit-plugin-fake` is a backend in memory that passes all the
 checks, and that can be told to break each promise they look at
 (`Fault`). It is also the example of every call. `kmipkit-plugin-example` is the
 one of a whole plugin, in a process of its own.

@@ -1,4 +1,5 @@
-//! The fourteen checks, and what they share.
+//! The checks, and what they share. Those of the endurance part are in
+//! [`endurance`].
 
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,6 +74,9 @@ macro_rules! ensure {
         }
     };
 }
+
+// After the macro it uses.
+mod endurance;
 
 /// A call that must work.
 fn ok<T>(call: &str, result: Result<T, BackendError>) -> Result<T, Stop> {
@@ -158,6 +162,7 @@ struct Made {
 pub(crate) struct Run<'a> {
     plugin: &'a dyn Plugin,
     config: &'a Config,
+    options: Options,
     /// The open backend, with each of its answers read for what it must
     /// not show.
     backend: Watched,
@@ -196,6 +201,7 @@ impl<'a> Run<'a> {
         Ok(Run {
             plugin,
             config,
+            options: options.clone(),
             capabilities: backend.capabilities(),
             backend,
             made: Vec::new(),
@@ -418,7 +424,7 @@ fn compromised() -> StateChange {
 type Check = fn(&mut Run<'_>) -> Checked;
 
 /// The checks, in order, each with what it checks.
-pub(crate) const CHECKS: [(&str, Check); 14] = [
+pub(crate) const CHECKS: [(&str, Check); 19] = [
     (
         "What is declared works, and what is not declared answers NotSupported",
         declared_works,
@@ -468,6 +474,26 @@ pub(crate) const CHECKS: [(&str, Check); 14] = [
     (
         "No error and no answer shows a key, the data of a call or a secret of the settings",
         nothing_shown,
+    ),
+    (
+        "Many uses of one key at the same time are right, and too many leave it as it was",
+        endurance::many_calls,
+    ),
+    (
+        "A call answers by its deadline, a short one and a far one",
+        endurance::deadlines,
+    ),
+    (
+        "Long data half way are not crossed, and take no place for good",
+        endurance::long_data,
+    ),
+    (
+        "A backend that goes away says so, and comes back with its keys",
+        endurance::away,
+    ),
+    (
+        "Memory, files and threads do not grow with the calls",
+        endurance::growth,
     ),
 ];
 
