@@ -373,3 +373,24 @@ released yet.
 - The fake backend no longer loses the long data of a key to a call about
   another key that uses its reference, and takes as an EC key on P-256 only
   a key on that curve.
+- **A batch that asks for *Undo* is undone also when its answer is too
+  large.** A failure that did not fit in the *Maximum Response Size* ended
+  the batch with what the items before it had done still done, and answered
+  as a success.
+- *Obliterate* asks first whether its answer fits in the *Maximum Response
+  Size*: it removed the object and its key, and answered that it had failed.
+  It is not offered with a backend that destroys its keys some days later, as
+  *Destroy* is not.
+- A *Get* that waits for another operation on the same object looks at the
+  object again before it gives the key: it gave one that had been destroyed,
+  or made sensitive, in the meantime.
+- In KMIP 2.0 and 2.1 only an item that makes or finds an object leaves the
+  *ID Placeholder*, as their section 6.1 says. An *Activate* or a *Get* of
+  another object replaced it, and the items that followed went to that one.
+- An unknown *Revocation Reason Code*, *Batch Error Continuation Option* or
+  *Asynchronous Indicator* is answered *Invalid Field*. Such a *Revoke*
+  deactivated the key as if it had not been compromised, and the other two
+  were ignored.
+- The audit trail has a line for each item of a request that is refused
+  whole, and for a change that waited for another until its time ended. An
+  answer that did not fit is no longer written as a success.

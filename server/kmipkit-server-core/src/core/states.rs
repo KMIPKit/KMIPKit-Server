@@ -113,6 +113,12 @@ pub(super) fn revocation(
         message: None,
     };
     let reason = asked.reason.clone().unwrap_or_else(unspecified);
+    // A reason this server does not know may be a compromise: it is not
+    // taken for one that is not.
+    if reason.code.known().is_none() {
+        let why = "unknown Revocation Reason Code";
+        return Err(refusal(ResultReason::InvalidField, why));
+    }
     let compromise = matches!(
         reason.code.known(),
         Some(RevocationReasonCode::KeyCompromise | RevocationReasonCode::CaCompromise)
@@ -243,7 +249,7 @@ impl Core {
             Err(refused) => return self.refuse(call, refused),
         };
         self.change_state(call, &id, |state, _, now| activation(state, now))?;
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 
@@ -267,7 +273,7 @@ impl Core {
         self.change_state(call, &id, |state, kept, now| {
             revocation(state, &asked, kept, now)
         })?;
-        *call.placeholder = Some(id.0);
+        call.answered(id.0);
         Ok(payload)
     }
 }

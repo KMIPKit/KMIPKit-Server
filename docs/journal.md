@@ -420,7 +420,8 @@ follows the backend.** The tests are in
   only then.
 - A backend that erases a key some days after it is asked
   (`DestroyKind::Scheduled`): the contract leaves it to a setting that
-  does not exist yet, so *Destroy* is not offered with such a backend.
+  does not exist yet, so neither *Destroy* nor *Obliterate* is offered
+  with such a backend.
 - No report: the rows that ended "failed" are in the table `journal`,
   with their notes, and nothing lists them. Nor does anything compare the
   list of keys of a backend with the catalogue, which is what would find

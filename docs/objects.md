@@ -37,7 +37,15 @@ attributes; where they differ, this page says so.
 | *Obliterate* | The object is gone, with its key and its attributes. Its audit trail stays | 3.0 |
 
 - In KMIP 2.x a request that names no object means the *ID Placeholder*:
-  the object an earlier item of the same batch left (section 6.1).
+  the object an earlier item of the same batch left (section 6.1). In
+  KMIP 2.0 and 2.1 that is the last object the batch made or found
+  (*Create*, *Create Key Pair*, *Register*, *Locate*), as their section
+  6.1 lists, and reading or changing another object in between does not
+  replace it. In KMIP 3.0 it is the object of the last item that answered
+  a *Unique Identifier* (section 6.1: "any operations that successfully
+  completes and returns a Unique Identifier"), except the operations that
+  use a key, which leave it as it was. A *Check* that fails empties it in
+  every version.
 - *Get Attributes* answers the attributes that have a value. One the
   object does not have is not in the answer, and if none of those named
   exists the answer is the *Unique Identifier* alone (section 6.1.20).
@@ -194,6 +202,11 @@ it, whatever names that identifier is answered *Object Not Found*.
 - KMIP 2.0 and 2.1 do not have the operation: a message of theirs that
   names it is answered *Invalid Message*, and *Query* does not offer it
   to them.
+- With a backend that erases its keys some days after it is asked, it is
+  not offered, as *Destroy* is not ([`journal.md`](journal.md)).
+- Like every operation that changes something, it asks first whether its
+  answer fits in the *Maximum Response Size* of the request, and removes
+  nothing if it does not.
 
 ## The attributes
 

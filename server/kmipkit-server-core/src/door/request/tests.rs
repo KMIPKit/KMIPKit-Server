@@ -582,6 +582,15 @@ fn what_a_header_asks_for_and_the_server_does_not_do_is_refused() {
         asynchronous.batch_items[0].operation = Operation::Query.into();
         assert_eq!(reasons(&send(&door, &asynchronous)), [None]);
 
+        // A value this server does not know is not taken for another.
+        let invalid = [Some(ResultReason::InvalidField)];
+        let mut unknown = request(version, vec![item(Operation::Create)]);
+        unknown.header.asynchronous_indicator = Some(Enumerated::Unknown(0x8000_0001));
+        assert_eq!(reasons(&send(&door, &unknown)), invalid);
+        let mut unknown = request(version, vec![item(Operation::Create)]);
+        unknown.header.batch_error_continuation_option = Some(Enumerated::Unknown(0x8000_0001));
+        assert_eq!(reasons(&send(&door, &unknown)), invalid);
+
         let extension = |critical| MessageExtension {
             vendor_identification: "someone".to_owned(),
             criticality_indicator: critical,

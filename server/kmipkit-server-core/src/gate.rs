@@ -26,7 +26,7 @@ use kmipkit_plugin::{Backend, BackendError, Capabilities, ErrorKind, Health, che
 #[cfg(feature = "testing")]
 mod failing;
 #[cfg(feature = "testing")]
-pub use failing::{Cut, Cuts, FailingBackend};
+pub use failing::{Cut, Cuts, FailingBackend, Stop};
 
 /// The backend of the server, and the count of the calls inside it.
 pub struct Gate {
