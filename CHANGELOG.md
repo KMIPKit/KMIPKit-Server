@@ -421,3 +421,20 @@ released yet.
   and does not encrypt.
 - A response that had a key or the data of a client left copies in memory that
   were not erased.
+- With two servers on one catalogue, a *Destroy* the backend refused to one of
+  them, while the task of the other destroyed the key, left an object with no
+  key that no operation could use or destroy.
+- A *Destroy* or a change is answered *General Failure* when the backend
+  refused it and the catalogue did not save so: the client was told that nothing
+  was done, and the task did it a moment later.
+- An operation that waits for another on the same object lets the task of the
+  journal settle it: both waited until the time ended. A wait that ends in
+  nothing has its line in the audit trail.
+- An object whose name another one had before names were of one object alone
+  could not be changed in anything, nor revoked.
+- What a backend says of a failure is no longer in the audit trail. It is in the
+  row of the journal.
+- A key that was given no *Cryptographic Usage Mask* no longer gets one of no
+  bits from a backend that keeps masks, and *Locate* no longer finds it by a mask of
+  no bits.
+- An identifier with a zero byte is *Object Not Found*, not *General Failure*.

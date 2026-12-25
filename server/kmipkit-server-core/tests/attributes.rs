@@ -832,3 +832,29 @@ fn an_object_has_so_many_attributes_and_so_many_bytes_of_them() {
     change(Change::Add(group(refused))).unwrap();
     lab.settled();
 }
+
+/// A key with no mask has a mask without a bit in the backend: that is not
+/// the change that was asked, nor one at all.
+#[test]
+fn a_mask_nobody_gave_is_not_taken_from_the_backend() {
+    use kmipkit::protocol::objects::{KeyBlock, SecretData};
+    use kmipkit::spec::SecretDataType;
+    let lab = Lab::keeping();
+    let block = KeyBlock::new(KeyFormatType::Raw, b"password".to_vec());
+    let datum = ManagedObject::SecretData(SecretData::new(SecretDataType::Password, block));
+    let id = lab.register(Version::V2_1, &datum, vec![]).unwrap();
+    lab.cuts.next("set_attributes", Cut::RequestLost);
+    lab.change(&id, Change::Add(described("late"))).unwrap_err();
+    lab.pass();
+    assert_eq!(lab.phases().last().unwrap(), "open");
+    let mask = || values(&lab, Version::V2_1, &id, Tag::CryptographicUsageMask);
+    assert_eq!(mask(), []);
+    // It arrives, and is seen.
+    let descriptions = lab.descriptions.as_ref().unwrap();
+    let late = (id.clone(), "late".to_owned());
+    descriptions.lock().unwrap().extend([late]);
+    lab.pass();
+    assert_eq!(here(&lab, &id), Some("late".into()));
+    assert_eq!(mask(), []);
+    lab.settled();
+}

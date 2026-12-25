@@ -154,7 +154,9 @@ The test cases SKFF-M-9 to SKFF-M-12, SKLC-M-3, BL-M-3, 5, 6, 8, 10 and
     object.
 18. **A catalogue that already had two objects with one name** keeps the
     name for the older one (the third schema change, `0003_names.sql`).
-    The newer keeps its attribute and does not hold the name.
+    The newer keeps its attribute and does not hold the name. It is changed
+    in everything else as any other, and holds the name from its next change
+    after the older one is destroyed.
 
 ## Consequences
 

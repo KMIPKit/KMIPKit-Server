@@ -149,7 +149,8 @@ A reference is still not shown: no error and no log holds one.
   counted. A search that names no owner finds nothing.
 - **What.** Any of: this very object; a type; the states the last
   operation may have left; the state of now (`StateAt`); the bits its
-  usage mask must have; and a condition for each attribute, on its text,
+  usage mask must have, and an object with no mask is not found by it, not
+  even by a mask of no bits; and a condition for each attribute, on its text,
   on its number (equal, or between two) or on its whole value.
 - **How many.** A limit, always, and how many of the first to leave out.
   The order is that of creation, the most recent first, and no two

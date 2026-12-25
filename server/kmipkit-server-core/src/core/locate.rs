@@ -206,6 +206,9 @@ fn asked(
     let mut dates: Vec<(String, Vec<i64>)> = Vec::new();
     for attribute in given {
         match attribute {
+            // No identifier has a zero byte, nor can the catalogue be asked
+            // for one.
+            Given::UniqueIdentifier(Identifier::Id(id)) if id.contains('\0') => possible = false,
             Given::UniqueIdentifier(Identifier::Id(id)) => {
                 let id = ObjectId(id.clone());
                 possible &= search.id.as_ref().is_none_or(|other| *other == id);

@@ -250,9 +250,10 @@ fn rule(tag: Tag) -> Option<&'static Rule> {
 }
 
 /// Whether the attribute has one value at most, by its rule, and then
-/// whether a client may delete it.
+/// whether a client may delete it. Not those that are no rows.
 pub(super) fn single(tag: Tag) -> Option<bool> {
-    let rule = rule(tag).filter(|rule| tag != Tag::State && !rule.many)?;
+    let no_row = matches!(tag, Tag::State | Tag::UniqueIdentifier | Tag::ObjectType);
+    let rule = rule(tag).filter(|rule| !no_row && !rule.many)?;
     Some(rule.delete)
 }
 
@@ -557,6 +558,14 @@ pub(super) fn kept(attribute: &Given) -> Result<Attribute, Refusal> {
         return Err(cannot("cannot be kept as it is given"));
     }
     Ok(row)
+}
+
+/// Whether an object has this very attribute.
+pub(super) fn has(rows: &[Attribute], attribute: &Given) -> bool {
+    kept(attribute).is_ok_and(|asked| {
+        let mut same = rows.iter().filter(|row| row.name == asked.name);
+        same.any(|row| row.value == asked.value)
+    })
 }
 
 /// A row of the catalogue, read: as KMIP 2.1 reads it and, what 2.1

@@ -251,6 +251,11 @@ pub(super) fn name_taken() -> Refusal {
 /// 6.1: the object an earlier item of the batch left).
 pub(super) fn named(call: &Call<'_>, id: Option<Identifier>) -> Result<ObjectId, Refusal> {
     match id {
+        // The catalogue cannot be asked for it, nor has it one.
+        Some(Identifier::Id(id)) if id.contains('\0') => {
+            let why = "no identifier has a zero byte";
+            return Err(refusal(ResultReason::ObjectNotFound, why));
+        }
         Some(Identifier::Id(id)) => Ok(id),
         // Without one, in KMIP 2.x; said so, in KMIP 3.0.
         None => call.placeholder.clone().ok_or(None),

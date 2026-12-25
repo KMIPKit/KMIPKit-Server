@@ -925,6 +925,124 @@ fn destroy_that_the_backend_refuses_for_good_is_ended_by_the_task() {
     lab.settled();
 }
 
+/// What the task writes of it is its own words: those of the backend are in
+/// the journal, and not in the audit trail.
+#[test]
+fn what_a_backend_says_is_not_in_the_audit_trail() {
+    let lab = Lab::new();
+    let id = lab.create().unwrap();
+    lab.cuts.next("destroy_key", Cut::RequestLost);
+    lab.destroy(&id).unwrap_err();
+    let refused = Cut::Refused(ErrorKind::Denied);
+    lab.cuts.next("destroy_key", refused);
+    lab.pass();
+    let note = lab.rows().pop().unwrap().2;
+    assert!(note.contains("refused on purpose"), "{note}");
+    let line = lab.audit().pop().unwrap();
+    assert_eq!(line.1, "journal: Destroy");
+    assert_eq!(line.3, "failed: the backend refuses it");
+    lab.settled();
+}
+
+#[test]
+fn a_refusal_the_catalogue_does_not_save_is_not_what_the_client_is_told() {
+    let lab = Lab::new();
+    // The end of the row, its line, and their commit.
+    for write in 5..=7 {
+        let id = lab.create().unwrap();
+        let refused = Cut::Refused(ErrorKind::Denied);
+        lab.cuts.next("destroy_key", refused);
+        lab.store.fail_at(write);
+        // The row is open, and the task destroys the key: "nothing was
+        // done" would not be true for long.
+        let told = lab.destroy(&id).unwrap_err();
+        assert_eq!(told, ResultReason::GeneralFailure, "write {write}");
+        lab.store.fail_at(0);
+        assert_eq!(lab.phases().last().unwrap(), "open");
+        lab.pass();
+        let object = lab.objects().pop().unwrap();
+        assert_eq!(object, (id, State::Destroyed, false));
+    }
+    lab.settled();
+}
+
+/// The request of one node is slow, and the task of another repeats its
+/// destruction, which the backend does. The request is told no, and does not
+/// end the row as something that was not done.
+#[test]
+fn a_request_that_is_refused_does_not_end_what_the_task_of_another_node_does() {
+    let lab = Lab::new();
+    let (_store, cuts, other, _desk) = started(&lab.catalogue, lab.truth.clone(), &lab.settings);
+    let id = lab.create().unwrap();
+    let (request, task) = (Stop::default(), Stop::default());
+    lab.cuts.next("destroy_key", Cut::Stopped(request.clone()));
+    let refused = Cut::Refused(ErrorKind::Unavailable);
+    lab.cuts.next("destroy_key", refused);
+    cuts.next("destroy_key", Cut::Stopped(task.clone()));
+    let told = std::thread::scope(|scope| {
+        let destroy = scope.spawn(|| lab.destroy(&id));
+        request.wait();
+        lab.later(120);
+        scope.spawn(|| other.pass());
+        // The key is gone, and the catalogue does not know it yet.
+        task.wait();
+        request.go();
+        let told = destroy.join().unwrap();
+        task.go();
+        told
+    });
+    assert_eq!(told, Err(ResultReason::GeneralFailure));
+    assert_eq!(lab.objects(), [(id, State::Destroyed, false)]);
+    assert_eq!(lab.phases(), ["done", "done"]);
+    lab.settled();
+}
+
+/// The tasks of two nodes at one row: one destroys the key, and the other
+/// is refused and ends the row first.
+#[test]
+fn a_key_that_was_destroyed_is_said_to_be_although_another_node_ended_the_row() {
+    let lab = Lab::new();
+    let (_store, cuts, other, _desk) = started(&lab.catalogue, lab.truth.clone(), &lab.settings);
+    let id = lab.create().unwrap();
+    lab.cuts.next("destroy_key", Cut::RequestLost);
+    lab.destroy(&id).unwrap_err();
+    let task = Stop::default();
+    lab.cuts.next("destroy_key", Cut::Stopped(task.clone()));
+    let refused = Cut::Refused(ErrorKind::Denied);
+    cuts.next("destroy_key", refused);
+    lab.later(120);
+    std::thread::scope(|scope| {
+        scope.spawn(|| lab.core.pass());
+        task.wait();
+        other.pass();
+        assert_eq!(lab.phases(), ["done", "failed"]);
+        task.go();
+    });
+    assert_eq!(lab.objects(), [(id, State::Destroyed, false)]);
+    lab.settled();
+}
+
+/// The task settles what a request waits for: the request does not keep
+/// the object for itself while it waits.
+#[test]
+fn a_request_that_waits_lets_the_task_settle_what_it_waits_for() {
+    let lab = Lab::new();
+    let id = lab.create().unwrap();
+    lab.cuts.next("destroy_key", Cut::AnswerLost);
+    lab.destroy(&id).unwrap_err();
+    let told = std::thread::scope(|scope| {
+        let again = scope.spawn(|| lab.destroy(&id));
+        while !again.is_finished() {
+            lab.pass();
+        }
+        again.join().unwrap()
+    });
+    // Whatever the pass found first: the object is destroyed, and nobody
+    // waited until the end of the time.
+    assert_eq!(told, Err(ResultReason::ObjectDestroyed));
+    lab.settled();
+}
+
 // --- Destroy: what the client may do ---------------------------------------------
 
 #[test]
@@ -1002,6 +1120,9 @@ fn an_object_with_an_operation_open_makes_the_others_wait_and_then_fail() {
     let asked = Instant::now();
     assert_eq!(lab.destroy(&id).unwrap_err(), ResultReason::GeneralFailure);
     assert!(asked.elapsed() >= Duration::from_millis(400));
+    let line = lab.audit().pop().unwrap();
+    assert_eq!((line.1.as_str(), line.2), ("Destroy", true));
+    assert_eq!(line.3, "failed: GeneralFailure");
     assert_eq!(lab.keys(), [Some(id.clone())]);
 
     // It ends while the request waits: the request goes on.
