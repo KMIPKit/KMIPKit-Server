@@ -486,3 +486,7 @@ released yet.
     each of its requests was *General Failure*.
   - `kmipkit-server run server.yaml`, with the file named from its own folder
     and a master key named from there too, starts. It was refused.
+  - A server that is told to stop no longer settles the whole journal first:
+    it ends the row it is at, and the next start takes the rest. With many
+    rows, or a request that hung, the system killed it.
+    `deploy/compose.yaml` gives it 45 seconds.

@@ -229,7 +229,7 @@ impl Core {
     pub fn run(&self, stop: &AtomicBool) {
         let mut before = Health::Ok;
         while !stop.load(Ordering::SeqCst) {
-            let health = self.pass();
+            let health = self.pass_until(stop);
             if health != before {
                 match &health {
                     Health::Ok => log::info!("the backend is well again"),
@@ -254,12 +254,18 @@ impl Core {
     /// again. If the pass did not get to the end of them, the next one goes
     /// on, and requests wait for it.
     pub fn pass(&self) -> Health {
+        self.pass_until(&AtomicBool::new(false))
+    }
+
+    /// A pass that ends early, with what is left for the next run of the
+    /// server, once `stop` is set.
+    fn pass_until(&self, stop: &AtomicBool) -> Health {
         // Looking at the table forgets what is old in it.
         drop(self.streams());
         let health = self.gate.ask_health(self.settings.call_timeout);
         if !matches!(health, Health::Down(_))
-            && (self.gate.is_open() || self.requests_are_over())
-            && self.settle()
+            && (self.gate.is_open() || self.requests_are_over(stop))
+            && self.settle_until(stop)
         {
             self.gate.reopen();
         }
@@ -269,12 +275,12 @@ impl Core {
     /// Waits for the requests that were changing something when the backend
     /// fell, no longer than a call may take: until one is over, its row is
     /// its own, and the task does not see it.
-    fn requests_are_over(&self) -> bool {
+    fn requests_are_over(&self, stop: &AtomicBool) -> bool {
         let working = || self.working.lock().unwrap_or_else(PoisonError::into_inner);
         let before = working().clone();
         let until = Instant::now() + self.settings.call_timeout;
         while !working().is_disjoint(&before) {
-            if Instant::now() >= until {
+            if Instant::now() >= until || stop.load(Ordering::SeqCst) {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(20));

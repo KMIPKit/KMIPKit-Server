@@ -524,6 +524,12 @@ new request, answers the requests under way, for
 `shutdown_timeout_seconds` at most, and ends. The other connections end
 with it.
 
+The task of the journal ends too. If it is in the middle of a call to the
+plugin it waits for that one, `plugin.timeout_seconds` at most, and leaves
+the rest for the next start. So what stops the server must give it the longer
+of the two times before it kills it: the unit of systemd gives 90 seconds, and
+`deploy/compose.yaml` 45.
+
 ## What it does not do yet
 
 - **No setting for how long a whole message may take.** The limit is that
