@@ -231,8 +231,18 @@ pub fn check(plugin: &dyn Plugin, config: &Config) -> Report {
 
 /// [`check`], with what the author has to tell ([`Options`]).
 pub fn check_with(plugin: &dyn Plugin, config: &Config, options: &Options) -> Report {
-    let info = plugin.info();
-    let mut run = if info.contract.contains(&CONTRACT) {
+    let (info, panicked) = match panic::catch_unwind(AssertUnwindSafe(|| plugin.info())) {
+        Ok(info) => (info, None),
+        Err(panic) => {
+            // Nobody knows what it is, nor what it speaks.
+            let mut nobody = PluginInfo::new("unknown", "unknown", "unknown");
+            nobody.contract.clear();
+            (nobody, Some(message(panic)))
+        }
+    };
+    let mut run = if let Some(panicked) = panicked {
+        Err(panicked)
+    } else if info.contract.contains(&CONTRACT) {
         panic::catch_unwind(AssertUnwindSafe(|| Run::open(plugin, config, options)))
             .unwrap_or_else(|panic| Err(message(panic)))
     } else {

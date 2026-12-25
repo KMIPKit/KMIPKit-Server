@@ -316,22 +316,46 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
+    /// Closes the backend: the old one is dropped here, before another is
+    /// opened. Until one opens nothing can be checked, and a plugin that
+    /// panics in `open` leaves it so.
+    fn close(&mut self) {
+        self.closed = Some(
+            "the plugin panicked when it was asked to open the backend, and none is open"
+                .to_owned(),
+        );
+        self.backend.inner = Box::new(Closed);
+    }
+
     /// Closes the backend and opens it again.
     fn reopen(&mut self) -> Checked {
-        // The old one is dropped here, before the new one is opened.
-        self.backend.inner = Box::new(Closed);
+        self.close();
         match self.plugin.open(self.config) {
             Ok(backend) => {
                 self.backend.inner = backend;
-                Ok(())
+                self.closed = None;
             }
             Err(error) => {
                 self.backend.read_error("open", &error);
                 let why = format!("the backend did not open a second time: {error}");
                 self.closed = Some(why.clone());
-                fail(why)
+                return fail(why);
             }
         }
+        let again = self.backend.capabilities();
+        ensure!(
+            but_loaded(&again) == but_loaded(&self.capabilities),
+            "the backend declared {:?}; closed and opened again with the same settings, it \
+             declares {again:?}",
+            self.capabilities
+        );
+        Ok(())
+    }
+
+    /// Whether the backend makes a key the checker can ask for with
+    /// [`make`](Run::make).
+    fn makes(&self) -> bool {
+        self.spec_for(Call::CreateKey).is_some() || self.spec_for(Call::ImportKey).is_some()
     }
 
     /// Destroys what the check that just ended created.
@@ -445,7 +469,7 @@ fn not_declared<T>(
 fn declared_works(run: &mut Run<'_>) -> Checked {
     // Settings that are not the settings of any plugin. The backend is
     // closed first: two are never open at once.
-    run.backend.inner = Box::new(Closed);
+    run.close();
     // A secret in them, to see that the error does not repeat it.
     let secret = format!("kmipkit-plugin-check-secret-{:x}", run.stamp);
     run.backend.name(&secret);
@@ -457,13 +481,6 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
         run.backend.read_error("open", error);
     }
     run.reopen()?;
-    let again = run.backend.capabilities();
-    ensure!(
-        but_loaded(&again) == but_loaded(&run.capabilities),
-        "the backend declared {:?}; closed and opened again with the same settings, it \
-         declares {again:?}",
-        run.capabilities
-    );
     match answer {
         Err(error) if error.kind == ErrorKind::BadSettings => {}
         Err(error) => {
@@ -632,7 +649,9 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
         } else {
             let hmac = CryptographicParameters::new()
                 .cryptographic_algorithm(CryptographicAlgorithm::HmacSha256);
-            run.backend.mac(&ctx, &id, &key, &Mac::new(&hmac, &data)).map(drop)
+            run.backend
+                .mac(&ctx, &id, &key, &Mac::new(&hmac, &data))
+                .map(drop)
         };
         refused(
             &format!("a request with {too_large} bytes of data, one more than max_message_bytes,"),
@@ -696,7 +715,7 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
                 "import_key was given {spec:?}, and its facts say {:?}",
                 created.facts.spec
             );
-            Some((id, created.key, bytes))
+            Some((id, created.key, bytes, spec.class))
         }
         None => {
             if run.declares(Call::ImportKey) {
@@ -708,17 +727,36 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
         }
     };
 
-    if run.declares(Call::ExportKey) {
-        if let Some((id, key, bytes)) = &imported {
+    // A backend of key pairs only: check 12 exports a private key.
+    let makes = run.makes();
+    if !makes && (run.declares(Call::ExportKey) || run.keeps(Tag::CryptographicUsageMask)) {
+        run.note(
+            "the backend makes no symmetric key, secret data nor opaque object: export_key and \
+             set_attributes were not tried with one",
+        );
+    }
+    if makes && run.declares(Call::ExportKey) {
+        if let Some((id, key, bytes, class)) = &imported {
             let material = ok("export_key", run.backend.export_key(&run.ctx(), id, key))?;
             ensure!(
                 *material.bytes == *bytes,
                 "export_key did not give back the bytes import_key was given"
             );
+            ensure!(
+                material.class == *class,
+                "export_key gave a key of the class {:?}, and it was imported as {class:?}",
+                material.class
+            );
         } else {
             let made = run.make(true)?;
             let export = run.backend.export_key(&run.ctx(), &made.id, &made.key);
             let material = ok("export_key", export)?;
+            ensure!(
+                material.class == made.asked.class,
+                "export_key gave a key of the class {:?}, and it was made as {:?}",
+                material.class,
+                made.asked.class
+            );
             ensure!(
                 material.bytes.len() * 8 == made.facts.spec.length_bits as usize,
                 "export_key gave {} bytes for a key of {} bits",
@@ -737,7 +775,7 @@ fn declared_works(run: &mut Run<'_>) -> Checked {
         )?;
     }
 
-    if run.keeps(Tag::CryptographicUsageMask) {
+    if makes && run.keeps(Tag::CryptographicUsageMask) {
         let made = run.make(false)?;
         let narrower = Attribute::CryptographicUsageMask(CryptographicUsageMask::ENCRYPT);
         let change = AttributeChange::new(vec![narrower.clone()], Vec::new());
@@ -1110,6 +1148,18 @@ fn crypt_round_trip(run: &mut Run<'_>) -> Checked {
             )?;
         }
 
+        // Nor do additional data that are not the ones that were encrypted.
+        if mode.aad.is_some() {
+            let mut decrypt = mode.request(Direction::Decrypt, &encrypted.data, iv);
+            decrypt.tag = encrypted.tag.as_deref();
+            decrypt.aad = Some(b"other additional data");
+            refused(
+                &format!("crypt, decrypting with {name} and other additional data,"),
+                crypt(&decrypt),
+                &[ErrorKind::CryptoFailure],
+            )?;
+        }
+
         // With no IV, the backend chooses one and gives it, and not the
         // same one twice.
         let mut alone = Crypt::new(Direction::Encrypt, &mode.parameters, &plaintext);
@@ -1158,24 +1208,20 @@ fn crypt_round_trip(run: &mut Run<'_>) -> Checked {
                 other,
             )?,
         };
-        let no_stream = || {
-            fail::<()>(format!(
-                "with {name}, the answer to a piece of long data that is not the last has no \
-                 stream reference"
-            ))
-        };
-        let Some(stream) = first.stream.clone() else {
-            return no_stream();
-        };
+        let stream = to_go_on(
+            &format!("crypt, the first piece of long data with {name},"),
+            first.stream.clone(),
+        )?;
         let mut piece = Crypt::new(Direction::Encrypt, &mode.parameters, &plaintext[16..48]);
         piece.step = Step::Continue(stream);
         let second = ok(
             &format!("crypt, a middle piece of long data with {name},"),
             crypt(&piece),
         )?;
-        let Some(stream) = second.stream.clone() else {
-            return no_stream();
-        };
+        let stream = to_go_on(
+            &format!("crypt, a middle piece of long data with {name},"),
+            second.stream.clone(),
+        )?;
         let mut piece = Crypt::new(Direction::Encrypt, &mode.parameters, &plaintext[48..]);
         piece.step = Step::Finish(stream);
         let third = ok(
@@ -1348,9 +1394,7 @@ fn states(run: &mut Run<'_>) -> Checked {
         let [gcm, _] = modes();
         let plaintext = pattern(64);
         let request = gcm.request(Direction::Encrypt, &plaintext, gcm.iv);
-        let early = run
-            .backend
-            .crypt(&run.ctx(), &made.id, &made.key, &request);
+        let early = run.backend.crypt(&run.ctx(), &made.id, &made.key, &request);
         refused(
             "crypt with a key that is Pre-Active",
             early,
@@ -1399,8 +1443,14 @@ fn states(run: &mut Run<'_>) -> Checked {
             run.backend
                 .set_state(&run.ctx(), &made.id, &made.key, change)
         };
-        ok("set_state, activating a new key,", set(&StateChange::Activate))?;
-        ok(&format!("set_state, of an active key that is {name},"), set(&change))?;
+        ok(
+            "set_state, activating a new key,",
+            set(&StateChange::Activate),
+        )?;
+        ok(
+            &format!("set_state, of an active key that is {name},"),
+            set(&change),
+        )?;
         let facts = ok("describe_key", run.describe(&made))?;
         ensure!(
             is(&facts, State::Deactivated),
@@ -1686,15 +1736,21 @@ fn begun<T>(
         {
             Ok(None)
         }
-        other => match stream(ok(call, other)?) {
-            Some(stream) if stream.0.len() <= StreamRef::MAX_BYTES => Ok(Some(stream)),
-            Some(stream) => fail(format!(
-                "{call} gave a stream reference of {} bytes, and it may have {}",
-                stream.0.len(),
-                StreamRef::MAX_BYTES
-            )),
-            None => fail(format!("{call} gave no stream reference to go on with")),
-        },
+        other => to_go_on(call, stream(ok(call, other)?)).map(Some),
+    }
+}
+
+/// The reference to go on with, which the answer to a piece that is not the
+/// last must have.
+fn to_go_on(call: &str, stream: Option<StreamRef>) -> Result<StreamRef, Stop> {
+    match stream {
+        Some(stream) if stream.0.len() <= StreamRef::MAX_BYTES => Ok(stream),
+        Some(stream) => fail(format!(
+            "{call} gave a stream reference of {} bytes, and it may have {}",
+            stream.0.len(),
+            StreamRef::MAX_BYTES
+        )),
+        None => fail(format!("{call} gave no stream reference to go on with")),
     }
 }
 
@@ -1737,33 +1793,41 @@ fn signatures(run: &mut Run<'_>) -> Checked {
                 CryptographicUsageMask::SIGN,
                 false,
             );
-            let created = run.backend.create_key_pair(&run.ctx(), &request);
-            let created = ok(&format!("create_key_pair, {},", kind.name()), created)?;
-            run.made.push((id.clone(), created.key.clone()));
-            let public = public_half(kind, "create_key_pair", &created)?;
-            ensure!(
-                !created.facts.extractable,
-                "the checker asked for a private key that never leaves the backend, and its \
-                 facts say it is extractable"
-            );
-            let described = run.backend.describe_key(&run.ctx(), &id, &created.key);
-            ensure!(
-                ok("describe_key", described)? == created.facts,
-                "describe_key does not give the facts create_key_pair gave"
-            );
-            if run.declares(Call::FindKey) {
-                let found = ok("find_key", run.backend.find_key(&run.ctx(), &id))?;
+            // `supports` is a coarse filter, and this error has the last word.
+            let created = match run.backend.create_key_pair(&run.ctx(), &request) {
+                Err(error) if error.kind == ErrorKind::UnsupportedParameters => {
+                    run.note(format!("the backend makes no pair of {}", kind.name()));
+                    None
+                }
+                other => Some(ok(&format!("create_key_pair, {},", kind.name()), other)?),
+            };
+            if let Some(created) = created {
+                run.made.push((id.clone(), created.key.clone()));
+                let public = public_half(kind, "create_key_pair", &created)?;
                 ensure!(
-                    found.len() == 1 && found[0].key == created.key,
-                    "find_key finds {} keys by the identifier of a pair: a pair is one key, the \
-                     private one",
-                    found.len()
+                    !created.facts.extractable,
+                    "the checker asked for a private key that never leaves the backend, and its \
+                 facts say it is extractable"
                 );
+                let described = run.backend.describe_key(&run.ctx(), &id, &created.key);
+                ensure!(
+                    ok("describe_key", described)? == created.facts,
+                    "describe_key does not give the facts create_key_pair gave"
+                );
+                if run.declares(Call::FindKey) {
+                    let found = ok("find_key", run.backend.find_key(&run.ctx(), &id))?;
+                    ensure!(
+                        found.len() == 1 && found[0].key == created.key,
+                        "find_key finds {} keys by the identifier of a pair: a pair is one key, the \
+                     private one",
+                        found.len()
+                    );
+                }
+                run.made.pop();
+                run.made_to_use(&id, &created)?;
+                sign_with(run, kind, &id, &created.key, &public)?;
+                tried += 1;
             }
-            run.made.pop();
-            run.made_to_use(&id, &created)?;
-            sign_with(run, kind, &id, &created.key, &public)?;
-            tried += 1;
         }
         if run.declares_for(Call::ImportKey, &spec) {
             let key = own(kind.generate())?;
@@ -1785,7 +1849,7 @@ fn signatures(run: &mut Run<'_>) -> Checked {
                     public.public_eq(&key),
                     "the public key in the facts of an imported private key is not its own"
                 );
-                if run.declares(Call::ExportKey) {
+                if run.declares_for(Call::ExportKey, &spec) {
                     let material = run.backend.export_key(&run.ctx(), &id, &created.key);
                     let material = ok("export_key of a private key", material)?;
                     ensure!(
@@ -1798,8 +1862,7 @@ fn signatures(run: &mut Run<'_>) -> Checked {
             }
         }
         if run.declares_for(Call::Verify, &spec) {
-            verify_with(run, kind)?;
-            tried += 1;
+            tried += usize::from(verify_with(run, kind)?);
         }
     }
     if tried == 0 {
@@ -1840,7 +1903,6 @@ fn sign_with(
         return Ok(());
     }
     let data = pattern(100);
-    let mut worked = 0;
     let mut notes = Vec::new();
     for scheme in kind.schemes() {
         let name = scheme.name;
@@ -1856,7 +1918,6 @@ fn sign_with(
             }
             other => ok(&format!("sign, with {name},"), other)?,
         };
-        worked += 1;
         let right = |what: &str, signature: Option<Vec<u8>>| {
             let Some(signature) = signature else {
                 return fail(format!("sign, with {name}, gave no signature of {what}"));
@@ -1904,18 +1965,15 @@ fn sign_with(
         )?;
         right("data in pieces", last.signature)?;
     }
+    // In none of them, perhaps: the notes say so, and the key was made.
     run.notes.extend(notes);
-    ensure!(
-        worked > 0,
-        "sign is declared for {}, and the backend signs in none of the ways the checker knows",
-        kind.name()
-    );
     Ok(())
 }
 
 /// Gives the backend signatures it did not make: right ones, and wrong
-/// ones.
-fn verify_with(run: &mut Run<'_>, kind: KeyKind) -> Checked {
+/// ones. `false`: it verifies in none of the ways the checker knows, and the
+/// notes say so.
+fn verify_with(run: &mut Run<'_>, kind: KeyKind) -> Result<bool, Stop> {
     let (key, other) = (own(kind.generate())?, own(kind.generate())?);
     let (public, other) = (
         own(key.public_key_to_der())?,
@@ -2037,12 +2095,7 @@ fn verify_with(run: &mut Run<'_>, kind: KeyKind) -> Checked {
         }
     }
     run.notes.extend(notes);
-    ensure!(
-        worked > 0,
-        "verify is declared for {}, and the backend verifies in none of the ways the checker knows",
-        kind.name()
-    );
-    Ok(())
+    Ok(worked > 0)
 }
 
 // --- 13 -----------------------------------------------------------------------
@@ -2130,7 +2183,17 @@ fn macs(run: &mut Run<'_>) -> Checked {
             request.mac = mac;
             run.backend.verify_mac(&run.ctx(), &id, &key, &request)
         };
-        let right = ok("verify_mac", verify(Step::Whole, &data, Some(&expected)))?;
+        let right = match verify(Step::Whole, &data, Some(&expected)) {
+            Err(error) if error.kind == ErrorKind::UnsupportedParameters => {
+                let why = "the backend does not verify the one MAC the checker knows, HMAC-SHA256";
+                if !makes {
+                    return skip(why);
+                }
+                run.notes.push(why.to_owned());
+                return Ok(());
+            }
+            other => ok("verify_mac", other)?,
+        };
         ensure!(
             right.valid == Some(true),
             "verify_mac does not say that a right MAC is valid"

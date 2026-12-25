@@ -80,6 +80,7 @@ Nothing looks at these:
 | A key made with `extractable: false` says so, a private one too | 2, 12 | `SaysExtractable` |
 | `export_key` answers `NotExtractable` for it | 1 | `ExportsWhatStays` |
 | A key that is imported and exported comes back the same: a symmetric one its bytes, a private one its PKCS#8 | 1, 12 | `ExportsOtherBytes` |
+| What `export_key` gives is of the class the key has | 1, 12 | `ExportsOtherClass` |
 | A private key has its public key in its facts, as a DER *SubjectPublicKeyInfo* | 12 | `PairWithoutPublic` |
 | A digest among the facts is that of the material. Seen for the SHA-256 of a symmetric key that leaves | 2 | `WrongDigest` |
 | `kept` has the usage mask, when the backend keeps it | 1, 2 | `HidesKept` |
@@ -134,9 +135,11 @@ and check 5 stops after the second `destroy_key`.
 | It does not choose the same one twice | 6 | `SameIvTwice` |
 | The tag travels apart from the ciphertext | 6 | `TagAtTheEnd` |
 | A tag that does not verify is `CryptoFailure` | 6 | `IgnoresTag` |
+| Additional data that are not the ones that were encrypted are `CryptoFailure` too | 6 | `IgnoresAad` |
 | Parameters that cannot be are refused: AES in CBC with an IV of 3 bytes | 6 | none |
 | Long data in three pieces decrypts to the same | 6 | `BreaksPieces` |
-| The answer to a piece that is not the last has a reference to go on, of 4 KiB at most | 6, 12, 13 | none |
+| The answer to a piece that is not the last has a reference to go on | 6, 12, 13 | `NoStreamReference`, in check 6. `checked` turns that answer into `Internal` before the checker sees it, and the check fails for that |
+| That reference has 4 KiB at most | 6, 12, 13 | `HugeStreamReference` |
 | Long data that ended is known no more: `BadParameters` | 6 | `AnyStreamReference` |
 
 Nothing looks at these:
@@ -222,7 +225,7 @@ Nothing looks at these:
 | A call that is not declared answers `NotSupported` | 1 | `Unwrapped`, with a fake that declares less |
 | A call with a feature the backend does not understand answers `MustUnderstand` | 7 | `Unwrapped` |
 | A request larger than `max_message_bytes` answers `NoSpace` | 1 | `Unwrapped` |
-| The capabilities are the same when the backend is opened again, but for `loaded` | 1 | `CapabilitiesChange` |
+| The capabilities are the same when the backend is opened again, but for `loaded` | 1, 3 | `CapabilitiesChange` |
 | They do not contradict themselves | 1 | Fakes that do: `capabilities_that_contradict_themselves_fail_the_first_check` |
 | What `supports` declares works: every size of a symmetric key `create_key` is declared for | 1 | `DeclaresWhatItLacks` |
 | `random` gives exactly the bytes that were asked | 1 | `ShortRandom` |
@@ -258,6 +261,4 @@ nobody has seen it fail:
 
 - the reference `refresh_ref` gives is of the same key (3);
 - only a backend that declares it answers `Destroyed::Scheduled` (5);
-- AES in CBC with an IV of 3 bytes is refused (6): the fake has no CBC;
-- each piece of long data that is not the last has a reference to go on, of
-  4 KiB at most (6, 12, 13).
+- AES in CBC with an IV of 3 bytes is refused (6): the fake has no CBC.

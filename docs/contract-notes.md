@@ -991,6 +991,11 @@ a check, or where the check had to choose.
   as secret the material of a key, the data of a call, a tag, a MAC, random
   bytes and what the author names of the settings. An IV, a signature, a
   public key, an identifier and a reference are not.
+- **What a declaration in `supports` promises.** "A coarse filter", whose
+  last word is `UnsupportedParameters`. So the checker cannot fail a backend
+  that declares `sign` and signs in none of the ways it knows: the report has
+  a note, and the reader must look for it. Only a size that `create_key`
+  names for a symmetric key is held to: a list of sizes is not coarse.
 - **That a backend with no IV in the request never chooses the same one
   twice.** It follows from "chooses it", and the contract does not write it.
   The checker asks for two different ones.

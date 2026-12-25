@@ -351,7 +351,9 @@ mod tests {
 
     #[test]
     fn bytes_are_found_however_they_are_written() {
-        let secret: Vec<u8> = (0..24_u8).map(|index| index.wrapping_mul(11) ^ 0xA5).collect();
+        let secret: Vec<u8> = (0..24_u8)
+            .map(|index| index.wrapping_mul(11) ^ 0xA5)
+            .collect();
         let hidden = Hidden::new("a key", &secret);
         let hex: String = secret.iter().map(|byte| format!("{byte:02X}")).collect();
         let padded = openssl::base64::encode_block(&secret[..23]);

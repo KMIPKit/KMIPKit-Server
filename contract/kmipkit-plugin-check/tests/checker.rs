@@ -1,13 +1,16 @@
 //! The whole checker over the fake backend: right, and wrong in each way a
 //! check is there to catch.
 
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use kmipkit_plugin::kmipkit::spec::{CryptographicAlgorithm, ProtectionStorageMask};
 use kmipkit_plugin::{
-    Backend, BackendError, CONTRACT, Call, Capabilities, Config, Context, ContractVersion,
-    Destroyed, ErrorKind, Health, KeyClass, KeyFacts, KeyRef, LoadedLibrary, ObjectId, Plugin,
-    PluginInfo, Storage, Support,
+    AttributeChange, Backend, BackendError, CONTRACT, Call, Capabilities, Config, Context,
+    ContractVersion, CreateKey, Created, Destroyed, ErrorKind, Health, ImportKey, KeyClass,
+    KeyFacts, KeyRef, KeySpec, Listing, LoadedLibrary, Material, ObjectId, Plugin, PluginInfo,
+    Sign, Signed, StateChange, Storage, Support, Verified, Verify, VerifyMac,
 };
 use kmipkit_plugin_check::{Options, Outcome, Report, check, check_with};
 use kmipkit_plugin_fake::{FakePlugin, Fault};
@@ -140,6 +143,7 @@ const FAULTS: &[(Fault, u8, &str)] = &[
     (Fault::ShortRandom, 1, "32 bytes"),
     (Fault::ExportsWhatStays, 1, "extractable: false"),
     (Fault::ExportsOtherBytes, 1, "did not give back the bytes"),
+    (Fault::ExportsOtherClass, 1, "a key of the class Opaque"),
     (Fault::HidesKept, 1, "do not show the new usage"),
     (Fault::SettingsAsInternal, 1, "BadSettings"),
     (Fault::CapabilitiesChange, 1, "closed and opened again"),
@@ -151,6 +155,8 @@ const FAULTS: &[(Fault, u8, &str)] = &[
     (Fault::SaysExtractable, 2, "its facts say it is extractable"),
     (Fault::WrongDigest, 2, "SHA-256"),
     (Fault::ForgetsOnClose, 3, "closed and opened again"),
+    // Every time it is opened.
+    (Fault::CapabilitiesChange, 3, "closed and opened again"),
     (Fault::HugeReference, 3, "this one has 65537"),
     (Fault::RefreshKillsOld, 3, "with the old reference"),
     (Fault::FindsNothing, 4, "finds 0 keys"),
@@ -168,6 +174,18 @@ const FAULTS: &[(Fault, u8, &str)] = &[
     (Fault::TagAtTheEnd, 6, "apart from the ciphertext"),
     (Fault::IgnoresTag, 6, "a tag with a bit changed"),
     (Fault::AnyStreamReference, 6, "that had ended"),
+    (Fault::IgnoresAad, 6, "other additional data"),
+    (
+        Fault::HugeStreamReference,
+        6,
+        "a stream reference of 4097 bytes",
+    ),
+    // `checked` sees it first.
+    (
+        Fault::NoStreamReference,
+        6,
+        "has not what the step of its request asks for",
+    ),
     (Fault::BreaksPieces, 6, "what was encrypted in pieces"),
     (Fault::Unwrapped, 7, "MustUnderstand"),
     (Fault::IgnoresDeadline, 8, "after its deadline"),
@@ -178,7 +196,11 @@ const FAULTS: &[(Fault, u8, &str)] = &[
     (Fault::HidesKept, 9, "a new key is Pre-Active"),
     (Fault::AnyStateChange, 9, "WrongState"),
     (Fault::DeactivateDoesNothing, 9, "was deactivated"),
-    (Fault::RevokeAlwaysCompromises, 9, "was revoked as superseded"),
+    (
+        Fault::RevokeAlwaysCompromises,
+        9,
+        "was revoked as superseded",
+    ),
     (Fault::UsesAnyState, 9, "Pre-Active"),
     (Fault::ListStopsEarly, 10, "0 times"),
     (Fault::OneCallAtATime, 11, "at the same time"),
@@ -190,9 +212,24 @@ const FAULTS: &[(Fault, u8, &str)] = &[
     (Fault::SignsAnyDigest, 12, "a digest of 20 bytes"),
     (Fault::AnySignatureIsValid, 12, "a bit changed is not valid"),
     (Fault::PairWithoutPublic, 12, "have no public key"),
-    (Fault::SaysExtractable, 12, "its facts say it is extractable"),
+    (
+        Fault::SaysExtractable,
+        12,
+        "its facts say it is extractable",
+    ),
     (Fault::FindsNothing, 12, "finds 0 keys"),
     (Fault::ExportsOtherBytes, 12, "did not give back the PKCS#8"),
+    (Fault::ExportsOtherClass, 12, "did not give back the PKCS#8"),
+    (
+        Fault::HugeStreamReference,
+        12,
+        "a stream reference of 4097 bytes",
+    ),
+    (
+        Fault::HugeStreamReference,
+        13,
+        "a stream reference of 4097 bytes",
+    ),
     (Fault::AnyMacIsValid, 13, "a bit changed is not valid"),
     (Fault::WrongMac, 13, "is not the one OpenSSL makes"),
     (
@@ -220,19 +257,22 @@ const FAULTS: &[(Fault, u8, &str)] = &[
 /// Each way of being wrong is caught by its check, and by no other.
 #[test]
 fn each_fault_fails_its_check() {
+    // All of them, and then what was wrong with any: one run says it all.
+    let mut wrong = Vec::new();
     for fault in Fault::ALL {
         let caught: Vec<_> = FAULTS.iter().filter(|(one, ..)| *one == fault).collect();
         assert!(!caught.is_empty(), "no check is tried with {fault:?}");
         let report = run(&FakePlugin::new().with_fault(fault));
         let numbers: Vec<u8> = caught.iter().map(|(_, number, _)| *number).collect();
-        assert_eq!(failed(&report), numbers, "{fault:?}: {report}");
-        for (_, number, why) in caught {
-            let Outcome::Failed(reason) = &report.checks[usize::from(*number) - 1].outcome else {
-                unreachable!()
-            };
-            assert!(reason.contains(why), "{fault:?}: {reason}");
+        let says = |(_, number, why): &&(Fault, u8, &str)| {
+            let outcome = &report.checks[usize::from(*number) - 1].outcome;
+            matches!(outcome, Outcome::Failed(reason) if reason.contains(why))
+        };
+        if failed(&report) != numbers || !caught.iter().all(says) {
+            wrong.push(format!("{fault:?}, expected in {numbers:?}:\n{report}"));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
 /// The page of the promises names every fault, and no fault that is not.
@@ -256,7 +296,10 @@ fn the_page_of_the_promises_names_every_fault() {
 /// The numbers of a cell of the page: "1, 12" is 1 and 12.
 fn numbers_of(cell: &str) -> Vec<String> {
     let numbers = cell.split(|letter: char| !letter.is_ascii_digit());
-    numbers.filter(|number| !number.is_empty()).map(str::to_owned).collect()
+    numbers
+        .filter(|number| !number.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]
@@ -284,7 +327,164 @@ fn a_library_is_declared_with_the_hash_of_its_file() {
     // One the checker cannot read is said, and fails nothing.
     let report = declares(right, "/nowhere/libvendor.so");
     assert!(report.passed(), "{report}");
-    assert!(report.checks[0].notes[0].contains("was not read"), "{report}");
+    assert!(
+        report.checks[0].notes[0].contains("was not read"),
+        "{report}"
+    );
+}
+
+/// A backend of key pairs whose declarations are coarse, as the contract
+/// lets them be: it names calls and no algorithm. What it does not have it
+/// refuses with `UnsupportedParameters`: Ed25519, and every MAC to verify.
+struct Coarse {
+    fake: Box<dyn Backend>,
+    imports: bool,
+}
+
+/// One fake for every time it is opened: its keys are there the next time.
+static KEPT: LazyLock<FakePlugin> = LazyLock::new(FakePlugin::new);
+
+impl Coarse {
+    fn open(imports: bool) -> Result<Box<dyn Backend>, BackendError> {
+        let fake = KEPT.open(&Config::new("{}"))?;
+        Ok(kmipkit_plugin::checked(Box::new(Coarse { fake, imports })))
+    }
+
+    fn has(spec: &KeySpec) -> Result<(), BackendError> {
+        match spec.algorithm == Some(CryptographicAlgorithm::Ed25519.into()) {
+            true => Err(BackendError::new(
+                ErrorKind::UnsupportedParameters,
+                "no Ed25519",
+            )),
+            false => Ok(()),
+        }
+    }
+}
+
+impl Backend for Coarse {
+    fn capabilities(&self) -> Capabilities {
+        let mut capabilities = FakePlugin::full_capabilities();
+        let mut calls = vec![
+            Call::CreateKeyPair,
+            Call::Sign,
+            Call::Verify,
+            Call::ExportKey,
+        ];
+        if self.imports {
+            calls.extend([Call::ImportKey, Call::VerifyMac]);
+        }
+        capabilities.supports = calls.into_iter().map(Support::new).collect();
+        capabilities.labels = false;
+        capabilities.listing = Listing::No;
+        capabilities
+    }
+    fn health(&self, deadline: Instant) -> Health {
+        self.fake.health(deadline)
+    }
+    fn create_key_pair(&self, ctx: &Context<'_>, req: &CreateKey) -> Result<Created, BackendError> {
+        Coarse::has(&req.spec)?;
+        self.fake.create_key_pair(ctx, req)
+    }
+    fn import_key(&self, ctx: &Context<'_>, req: &ImportKey) -> Result<Created, BackendError> {
+        Coarse::has(&req.spec)?;
+        self.fake.import_key(ctx, req)
+    }
+    fn describe_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<KeyFacts, BackendError> {
+        self.fake.describe_key(ctx, id, key)
+    }
+    fn destroy_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Destroyed, BackendError> {
+        self.fake.destroy_key(ctx, id, key)
+    }
+    fn export_key(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+    ) -> Result<Material, BackendError> {
+        self.fake.export_key(ctx, id, key)
+    }
+    fn set_state(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        change: &StateChange,
+    ) -> Result<(), BackendError> {
+        self.fake.set_state(ctx, id, key, change)
+    }
+    fn set_attributes(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        change: &AttributeChange,
+    ) -> Result<(), BackendError> {
+        self.fake.set_attributes(ctx, id, key, change)
+    }
+    fn sign(
+        &self,
+        ctx: &Context<'_>,
+        id: &ObjectId,
+        key: &KeyRef,
+        req: &Sign<'_>,
+    ) -> Result<Signed, BackendError> {
+        self.fake.sign(ctx, id, key, req)
+    }
+    fn verify(&self, ctx: &Context<'_>, req: &Verify<'_>) -> Result<Verified, BackendError> {
+        self.fake.verify(ctx, req)
+    }
+    fn verify_mac(
+        &self,
+        _: &Context<'_>,
+        _: &ObjectId,
+        _: &KeyRef,
+        _: &VerifyMac<'_>,
+    ) -> Result<Verified, BackendError> {
+        Err(BackendError::new(
+            ErrorKind::UnsupportedParameters,
+            "no HMAC-SHA256",
+        ))
+    }
+}
+
+/// `supports` is a coarse filter, and `UnsupportedParameters` has the last
+/// word: a backend that answers it breaks no promise.
+#[test]
+fn a_backend_of_coarse_declarations_fails_nothing_for_what_it_does_not_have() {
+    let report = run(&Broken {
+        contract: CONTRACT,
+        open: || Coarse::open(false),
+    });
+    assert_eq!(failed(&report), [0_u8; 0], "{report}");
+    // The first check is not lost because no symmetric key is made.
+    assert_eq!(report.checks[0].outcome, Outcome::Passed, "{report}");
+    let notes = report.checks[0].notes.join("\n");
+    assert!(notes.contains("makes no symmetric key"), "{report}");
+    assert_eq!(report.checks[11].outcome, Outcome::Passed, "{report}");
+    let notes = report.checks[11].notes.join("\n");
+    assert!(
+        notes.contains("the backend makes no pair of Ed25519"),
+        "{report}"
+    );
+
+    let report = run(&Broken {
+        contract: CONTRACT,
+        open: || Coarse::open(true),
+    });
+    assert_eq!(failed(&report), [0_u8; 0], "{report}");
+    assert_eq!(report.checks[11].outcome, Outcome::Passed, "{report}");
+    let why = "the backend does not verify the one MAC the checker knows";
+    assert!(matches!(&report.checks[12].outcome, Outcome::Skipped(said) if said.contains(why)));
 }
 
 /// A backend with no key, which says its PIN when it is asked how it is.
@@ -468,6 +668,58 @@ fn a_plugin_that_cannot_be_checked_fails_every_check() {
         },
         "the plugin panicked: open is broken",
     );
+}
+
+/// A plugin that panics the second time it is asked to open: the first
+/// check says so, and the others do not go on with a backend that is not
+/// there.
+#[test]
+fn a_plugin_that_panics_when_it_opens_again_is_checked_no_more() {
+    static OPENED: AtomicU32 = AtomicU32::new(0);
+    let report = run(&Broken {
+        contract: CONTRACT,
+        open: || match OPENED.fetch_add(1, Ordering::Relaxed) {
+            0 => FakePlugin::new().open(&Config::new("{}")),
+            _ => panic!("no settings"),
+        },
+    });
+    assert_eq!(failed(&report).len(), 14, "{report}");
+    let Outcome::Failed(first) = &report.checks[0].outcome else {
+        panic!("{report}")
+    };
+    assert_eq!(first, "the plugin panicked: no settings");
+    for check in &report.checks[1..] {
+        let Outcome::Failed(why) = &check.outcome else {
+            panic!("{report}")
+        };
+        assert!(
+            why.contains("panicked when it was asked to open"),
+            "{report}"
+        );
+    }
+}
+
+/// A plugin that cannot even say who it is.
+struct Nameless;
+
+impl Plugin for Nameless {
+    fn info(&self) -> PluginInfo {
+        panic!("no name")
+    }
+    fn open(&self, config: &Config) -> Result<Box<dyn Backend>, BackendError> {
+        FakePlugin::new().open(config)
+    }
+}
+
+#[test]
+fn a_plugin_that_panics_when_asked_who_it_is_fails_every_check() {
+    let report = run(&Nameless);
+    assert_eq!(failed(&report).len(), 14, "{report}");
+    assert!(
+        report.to_string().contains("the plugin panicked: no name"),
+        "{report}"
+    );
+    assert!(report.plugin.contract.is_empty());
 }
 
 #[test]

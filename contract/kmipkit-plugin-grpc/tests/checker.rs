@@ -202,11 +202,13 @@ impl Backend for FarBackend {
 #[test]
 fn the_fake_passes_the_checker_through_the_messages() {
     let report = check(&Far(FakePlugin::new()), &Config::new("{}"));
-    assert_eq!(report.checks.len(), 13);
+    assert_eq!(report.checks.len(), 14);
     for check in &report.checks {
         assert_eq!(check.outcome, Outcome::Passed, "{report}");
-        assert_eq!(check.notes, Vec::<String>::new(), "{report}");
     }
+    // The last check says how much it read, and no other has a thing to say.
+    let notes = report.checks.iter().flat_map(|check| &check.notes);
+    assert_eq!(notes.count(), 1, "{report}");
 }
 
 /// The messages hide no defect of a plugin either.
@@ -217,24 +219,10 @@ fn a_faulty_plugin_fails_the_same_checks_through_the_messages() {
         let failed = |outcome: &Outcome| matches!(outcome, Outcome::Failed(_));
         report.checks.iter().map(|c| failed(&c.outcome)).collect()
     };
-    for fault in [
-        Fault::ShortRandom,
-        Fault::SettingsAsInternal,
-        Fault::FactsDiffer,
-        Fault::ForgetsOnClose,
-        Fault::DuplicatesOnRepeat,
-        Fault::SecondDestroyFails,
-        Fault::DecryptsWrong,
-        Fault::Unwrapped,
-        Fault::IgnoresDeadline,
-        Fault::AnyStateChange,
-        Fault::ListStopsEarly,
-        Fault::OneCallAtATime,
-        Fault::SignsWithoutDer,
-        Fault::SignsAnyDigest,
-        Fault::AnySignatureIsValid,
-        Fault::AnyMacIsValid,
-    ] {
+    // All but one: a reference of more than 64 KiB is not written in a
+    // message at all.
+    let faults = Fault::ALL.into_iter();
+    for fault in faults.filter(|fault| *fault != Fault::HugeReference) {
         let near = outcomes(&FakePlugin::new().with_fault(fault));
         assert!(near.contains(&true), "{fault:?}");
         let far = outcomes(&Far(FakePlugin::new().with_fault(fault)));

@@ -153,6 +153,16 @@ pub enum Fault {
     IgnoresTag,
     /// A reference of long data that nobody gave begins long data (6).
     AnyStreamReference,
+    /// Additional data that are not the ones that were encrypted decrypt
+    /// all the same (6).
+    IgnoresAad,
+    /// A reference of long data has more than 4 KiB (6, 12, 13).
+    HugeStreamReference,
+    /// A piece of long data to encrypt that is not the last is answered
+    /// with no reference to go on (6).
+    NoStreamReference,
+    /// `export_key` says that every key is an opaque object (1, 12).
+    ExportsOtherClass,
     /// `destroy_key` destroys after its deadline (8).
     DestroysLate,
     /// `describe_key` answers after its deadline (8).
@@ -203,7 +213,7 @@ pub enum Fault {
 impl Fault {
     /// Every fault there is: a test of the checker goes through them, so
     /// that none is left without a check that notices it.
-    pub const ALL: [Fault; 47] = [
+    pub const ALL: [Fault; 51] = [
         Fault::ShortRandom,
         Fault::SettingsAsInternal,
         Fault::FactsDiffer,
@@ -231,6 +241,10 @@ impl Fault {
         Fault::TagAtTheEnd,
         Fault::IgnoresTag,
         Fault::AnyStreamReference,
+        Fault::IgnoresAad,
+        Fault::HugeStreamReference,
+        Fault::NoStreamReference,
+        Fault::ExportsOtherClass,
         Fault::DestroysLate,
         Fault::AnswersLate,
         Fault::DeactivateDoesNothing,
@@ -487,7 +501,8 @@ fn hex(bytes: &[u8]) -> String {
 fn number_of(key: &KeyRef) -> Result<u64, BackendError> {
     let (format, number) = key.0.split_first().ok_or_else(not_found)?;
     let number = match format {
-        3 => number.get(..8).unwrap_or_default(),
+        3 if key.0.len() > KeyRef::MAX_BYTES => &number[..8],
+        3 => return Err(not_found()),
         _ => number,
     };
     let number = <[u8; 8]>::try_from(number).map_err(|_| not_found())?;
@@ -802,7 +817,15 @@ impl FakeBackend {
 
     fn found(&self, number: u64, key: &Key) -> Found {
         let label = self.capabilities.labels.then(|| key.id.clone());
-        Found::new(reference(1, number), label, self.facts(number, key))
+        Found::new(self.reference(number), label, self.facts(number, key))
+    }
+
+    /// The reference of a key that is made or found.
+    fn reference(&self, number: u64) -> KeyRef {
+        match self.has(Fault::HugeReference) {
+            true => reference(3, number),
+            false => reference(1, number),
+        }
     }
 
     /// The key behind a reference, if it may be used for this.
@@ -845,10 +868,12 @@ impl FakeBackend {
                 data: Secret::default(),
                 started: Instant::now(),
             },
+            // Looked at before it is taken: the long data of another key stay.
             Step::Continue(stream) | Step::Finish(stream) => <[u8; 8]>::try_from(&stream.0[..])
                 .ok()
-                .and_then(|stream| store.held.remove(&u64::from_be_bytes(stream)))
-                .filter(|held| held.of == of)
+                .map(u64::from_be_bytes)
+                .filter(|stream| store.held.get(stream).is_some_and(|held| held.of == of))
+                .and_then(|stream| store.held.remove(&stream))
                 .ok_or_else(|| {
                     error(
                         ErrorKind::BadParameters,
@@ -863,9 +888,18 @@ impl FakeBackend {
                 store.last_stream += 1;
                 let stream = store.last_stream;
                 store.held.insert(stream, held);
-                Piece::More(StreamRef(stream.to_be_bytes().to_vec()))
+                Piece::More(self.stream(stream))
             }
         })
+    }
+
+    /// The reference of long data to go on with.
+    fn stream(&self, number: u64) -> StreamRef {
+        let mut bytes = number.to_be_bytes().to_vec();
+        if self.has(Fault::HugeStreamReference) {
+            bytes.resize(StreamRef::MAX_BYTES + 1, 0);
+        }
+        StreamRef(bytes)
     }
 
     /// What `create_key` and `import_key` share.
@@ -897,11 +931,7 @@ impl FakeBackend {
             material,
             public,
         };
-        let format = match self.has(Fault::HugeReference) {
-            true => 3,
-            false => 1,
-        };
-        let created = Created::new(reference(format, number), self.facts(number, &key));
+        let created = Created::new(self.reference(number), self.facts(number, &key));
         store.keys.insert(number, key);
         Ok(created)
     }
@@ -1054,11 +1084,19 @@ impl Backend for FakeBackend {
         let mut bits = req.material.bytes.len() * 8;
         let mut public = None;
         if req.spec.class == KeyClass::Private {
+            // RSA, or the one curve the fake has: see `supported`.
+            let is_asked = |key: &PKey<Private>| match req.spec.curve {
+                None => key.id() == Id::RSA,
+                Some(_) => key
+                    .ec_key()
+                    .is_ok_and(|key| key.group().curve_name() == Some(Nid::X9_62_PRIME256V1)),
+            };
             let key = PKey::private_key_from_pkcs8(&req.material.bytes);
-            let read = key.and_then(|key| Ok((key.bits(), key.id(), key.public_key_to_der()?)));
-            let (length, id, der) =
+            let read =
+                key.and_then(|key| Ok((key.bits(), is_asked(&key), key.public_key_to_der()?)));
+            let (length, is_asked, der) =
                 read.map_err(|_| error(ErrorKind::BadParameters, "the material is not PKCS#8"))?;
-            bits = match (id == Id::RSA) == req.spec.curve.is_none() {
+            bits = match is_asked {
                 true => length as usize,
                 false => 0,
             };
@@ -1098,7 +1136,11 @@ impl Backend for FakeBackend {
         if self.has(Fault::ExportsOtherBytes) {
             material[0] ^= 1;
         }
-        Ok(Material::clear(found.spec.class, material))
+        let class = match self.has(Fault::ExportsOtherClass) {
+            true => KeyClass::Opaque,
+            false => found.spec.class,
+        };
+        Ok(Material::clear(class, material))
     }
 
     fn set_state(
@@ -1230,13 +1272,18 @@ impl Backend for FakeBackend {
                         ));
                     }
                 };
-                Pad::new(&found.material, iv, req.aad.unwrap_or_default())
+                let aad = req.aad.filter(|_| !self.has(Fault::IgnoresAad));
+                Pad::new(&found.material, iv, aad.unwrap_or_default())
             }
             Step::Continue(stream) | Step::Finish(stream) => {
+                // Looked at before it is taken: the long data of another key stay.
+                let own =
+                    |stream: &Stream| stream.key == number && stream.direction == req.direction;
                 let stream = <[u8; 8]>::try_from(stream.0.as_slice())
                     .ok()
-                    .and_then(|stream| store.streams.remove(&u64::from_be_bytes(stream)))
-                    .filter(|stream| stream.key == number && stream.direction == req.direction)
+                    .map(u64::from_be_bytes)
+                    .filter(|stream| store.streams.get(stream).is_some_and(own))
+                    .and_then(|stream| store.streams.remove(&stream))
                     .filter(|stream| stream.started.elapsed() < STREAM_LIFE);
                 match stream {
                     Some(stream) => stream.pad,
@@ -1280,7 +1327,7 @@ impl Backend for FakeBackend {
                         started: Instant::now(),
                     },
                 );
-                crypted.stream = Some(StreamRef(stream.to_be_bytes().to_vec()));
+                crypted.stream = (!self.has(Fault::NoStreamReference)).then(|| self.stream(stream));
             }
             Step::Whole | Step::Finish(_) => match req.direction {
                 Direction::Encrypt if self.has(Fault::TagAtTheEnd) => {
@@ -1664,6 +1711,48 @@ mod tests {
             fake.crypt(&key, &piece).unwrap_err().kind,
             ErrorKind::BadParameters
         );
+    }
+
+    #[test]
+    fn long_data_of_one_key_is_not_lost_to_a_call_about_another() {
+        let mut fake = Fixture::new();
+        let (one, other) = (fake.active_key(), fake.active_key());
+        let parameters = gcm();
+        let mut piece = Crypt::new(Direction::Encrypt, &parameters, b"some");
+        piece.step = Step::Begin;
+        let first = fake.crypt(&one, &piece).unwrap();
+        let mut piece = Crypt::new(Direction::Encrypt, &parameters, b" data");
+        piece.step = Step::Finish(first.stream.unwrap());
+        assert_eq!(
+            fake.crypt(&other, &piece).unwrap_err().kind,
+            ErrorKind::BadParameters
+        );
+        assert!(fake.crypt(&one, &piece).unwrap().tag.is_some());
+    }
+
+    #[test]
+    fn a_private_key_of_another_curve_is_not_the_one_asked_for() {
+        let fake = Fixture::new();
+        let group = EcGroup::from_curve_name(Nid::SECP256K1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let pkcs8 = key.private_key_to_pkcs8().unwrap();
+        let mut spec = KeySpec::new(
+            KeyClass::Private,
+            Some(CryptographicAlgorithm::Ec.into()),
+            256,
+        );
+        spec.curve = Some(RecommendedCurve::P256.into());
+        let material = Material::clear(KeyClass::Private, pkcs8);
+        let usage = CryptographicUsageMask::SIGN;
+        let request = ImportKey::new(
+            ObjectId("other curve".to_owned()),
+            spec,
+            usage,
+            false,
+            material,
+        );
+        let error = fake.backend.import_key(&ctx(), &request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::BadParameters);
     }
 
     #[test]
