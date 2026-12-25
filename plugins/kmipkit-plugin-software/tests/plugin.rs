@@ -482,6 +482,26 @@ fn create_master_key_file_makes_a_private_file_and_never_writes_over_one() {
     assert_ne!(std::fs::read_to_string(other).unwrap(), text);
 }
 
+/// A key that may not be there after a power cut is not a key to seal with.
+#[test]
+fn a_master_key_whose_folder_cannot_be_synced_is_not_left() {
+    let folder = common::folder("unsynced");
+    // Files are made in it, and it cannot be opened.
+    let mode = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o300);
+    // Nothing is closed to root.
+    let closed = std::fs::File::open(&folder).is_err();
+    let made = create_master_key_file(&folder.join("master.key"));
+    mode(0o700);
+    if closed {
+        assert_eq!(
+            made.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+}
+
 #[test]
 fn one_key_under_two_numbers_is_refused() {
     let folder = common::folder("copied");
@@ -1370,6 +1390,16 @@ fn what_a_request_cannot_ask() {
         Ask::encrypt(&said, &data).iv(&[0; 16]),
         Bad,
         "another length of IV",
+    );
+    // One the plugin does not make is refused, and the text says whose the
+    // IV is.
+    let longer = gcm.clone().iv_length(128);
+    let own = Ask::encrypt(&longer, &data).of(&*backend, object, aes_key);
+    let own = own.unwrap_err();
+    assert_eq!(own.kind, Bad);
+    assert!(
+        own.detail.contains("the plugin makes an IV of 96 bits"),
+        "{own}"
     );
     refused(
         "AES-ECB",

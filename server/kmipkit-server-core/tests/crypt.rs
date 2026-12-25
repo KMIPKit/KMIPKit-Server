@@ -9,7 +9,7 @@ use kmipkit::protocol::objects::ManagedObject;
 use kmipkit::protocol::operations::{
     DecryptRequest, DecryptResponse, EncryptRequest, EncryptResponse,
 };
-use kmipkit::spec::{BlockCipherMode, UsageLimitsUnit};
+use kmipkit::spec::{BatchErrorContinuationOption, BlockCipherMode, UsageLimitsUnit};
 
 mod lab;
 use lab::*;
@@ -636,6 +636,14 @@ fn long_data_comes_in_several_requests() {
         };
         let refused = lab.decrypt(&no_tag).unwrap_err();
         assert_eq!(refused, ResultReason::InvalidMessage);
+        // Nor with a tag of a length nothing makes: it is said now, and
+        // not when all the data has been taken.
+        let short_tag = DecryptRequest {
+            authenticated_encryption_tag: Some(vec![0; 8]),
+            ..first.clone()
+        };
+        let refused = lab.decrypt(&short_tag).unwrap_err();
+        assert_eq!(refused, ResultReason::BadCryptographicParameters);
 
         let begun = lab.decrypt(&first).unwrap();
         let value = begun.correlation_value;
@@ -740,6 +748,50 @@ fn long_data_has_a_size_a_number_and_a_time() {
     lab.begin("lab", &id).unwrap();
 }
 
+/// Long data keeps its place among those of its client while one of its
+/// pieces is with the backend: when it begins, when it goes on and when it
+/// ends.
+#[test]
+fn long_data_has_its_place_while_a_piece_is_under_way() {
+    let settings = Settings {
+        streams_per_client: 1,
+        ..Settings::default()
+    };
+    let lab = lab_with(settings);
+    let id = lab.key(vec![]);
+    let too_much = ResultReason::ServerLimitExceeded;
+    let mut value = None;
+    for part in ["begins", "goes on", "ends"] {
+        let stop = Stop::default();
+        lab.cuts.next("crypt", Cut::Stopped(stop.clone()));
+        let (piece, another) = std::thread::scope(|scope| {
+            let piece = scope.spawn(|| match part {
+                "begins" => lab.begin("lab", &id),
+                _ => {
+                    let more = more_to_encrypt(&id, &value, b"more", part == "ends");
+                    let answer = lab.encrypt(&more)?;
+                    Ok(answer.correlation_value)
+                }
+            });
+            stop.wait();
+            let another = lab.begin("lab", &id);
+            stop.go();
+            (piece.join().unwrap(), another)
+        });
+        assert_eq!(another.unwrap_err(), too_much, "{part}");
+        value = piece.unwrap();
+    }
+    // It ended, and left its place. So does one that fails.
+    let refused = Cut::Refused(ErrorKind::Unavailable);
+    lab.cuts.next("crypt", refused.clone());
+    lab.begin("lab", &id).unwrap_err();
+    let value = lab.begin("lab", &id).unwrap();
+    lab.cuts.next("crypt", refused);
+    lab.encrypt(&more_to_encrypt(&id, &value, b"more", false))
+        .unwrap_err();
+    lab.begin("lab", &id).unwrap();
+}
+
 #[test]
 fn usage_limits_are_taken_before_and_only_by_what_protects() {
     let lab = lab();
@@ -777,6 +829,50 @@ fn usage_limits_are_taken_before_and_only_by_what_protects() {
         done.sum()
     });
     assert_eq!((done, lab.count_left(&id)), (1, Some(0)));
+}
+
+/// What a use that failed took is given back by a batch that is undone: the
+/// client has no output (decision 0026, point 6).
+#[test]
+fn usage_limits_a_failed_use_took_are_given_back_by_an_undo() {
+    let lab = lab();
+    let other = lab.create_with(V, vec![]).unwrap();
+    let id = lab.key(vec![limits(10, UsageLimitsUnit::Byte)]);
+    // The backend refuses it, after the allocation: nothing names a mode.
+    let silent = EncryptRequest {
+        cryptographic_parameters: None,
+        ..encrypt(&id, b"123456")
+    };
+    let last = RequestBatchItem::new(Operation::Encrypt, silent.encode(V).unwrap());
+    let mut request = batch(V, vec![activate_item(V, Some(&other)), last]);
+    request.header.batch_error_continuation_option =
+        Some(BatchErrorContinuationOption::Undo.into());
+    let response = lab.ask_as("lab", &request);
+    let statuses = response.batch_items.iter();
+    let statuses: Vec<_> = statuses
+        .map(|item| item.result_status.known().unwrap())
+        .collect();
+    let expected = [ResultStatus::OperationUndone, ResultStatus::OperationFailed];
+    assert_eq!(statuses, expected);
+    assert_eq!(lab.state(&other), State::PreActive);
+    assert_eq!(lab.count_left(&id), Some(10));
+}
+
+/// A piece that asks for more than is left is refused for its key, and its
+/// data goes on. A key with nothing left begins nothing, of no bytes either.
+#[test]
+fn usage_limits_refuse_a_piece_and_not_its_data_and_no_bytes_when_spent() {
+    let lab = lab();
+    let id = lab.key(vec![limits(10, UsageLimitsUnit::Byte)]);
+    let value = lab.begin("lab", &id).unwrap();
+    assert_eq!(lab.count_left(&id), Some(4));
+    let too_much = lab.encrypt(&more_to_encrypt(&id, &value, b"12345", false));
+    assert_eq!(too_much.unwrap_err(), ResultReason::PermissionDenied);
+    lab.encrypt(&more_to_encrypt(&id, &value, b"1234", true))
+        .unwrap();
+    assert_eq!(lab.count_left(&id), Some(0));
+    let nothing = lab.encrypt(&encrypt(&id, b""));
+    assert_eq!(nothing.unwrap_err(), ResultReason::PermissionDenied);
 }
 
 /// KMIP 2.1, section 4.59: the total "SHALL NOT be changed once the object

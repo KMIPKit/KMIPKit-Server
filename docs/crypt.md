@@ -41,7 +41,7 @@ permission](#a-key-that-is-no-longer-active).
 | *Encrypt* from its *Protect Stop Date* on | *Permission Denied* | *Wrong Key Lifecycle State* |
 | *Decrypt* before its *Process Start Date* | *Permission Denied* | *Wrong Key Lifecycle State* |
 | The mask does not allow it | *Incompatible Cryptographic Usage Mask* | the same |
-| Its *Usage Limits* do not allow that much (*Encrypt* only) | *Permission Denied* | the same |
+| Its *Usage Limits* do not allow that much, or are spent, even for no data (*Encrypt* only) | *Permission Denied* | the same |
 | The backend does not have it | *Key Value Not Present* | the same |
 
 ## A key that is no longer Active
@@ -106,7 +106,7 @@ key. They are not mixed.
 | What is wrong | The answer, in every version |
 |---|---|
 | A cipher, a mode or a padding the backend lacks | *Unsupported Cryptographic Parameters* |
-| Parameters that cannot be: no mode for a block cipher, an IV of another size, a tag in a mode that has none | *Bad Cryptographic Parameters* |
+| Parameters that cannot be: no mode for a block cipher, an IV of another size, a tag in a mode that has none, a tag to verify that has not the *Tag Length*, or 12 to 16 bytes if none is said | *Bad Cryptographic Parameters* |
 | A *Tag Length* that is not 12 to 16 | *General Failure* |
 | *Decrypt* with no IV, or no tag, in a mode that needs it | *Invalid Message* |
 | *Encrypt* with no IV and *Random IV* false | *Missing Initialization Vector* |
@@ -138,7 +138,10 @@ nothing of the data.
 The key is looked at again in each request: one that is revoked half way is
 used for no more of the data, unless the client has the permission to decrypt
 with it. A request that fails ends the data, unless it is refused for its key
-or its *Correlation Value*. A restart of the server ends all of it. The
+or its *Correlation Value*. A piece that asks for more than the *Usage Limits*
+of the key have left is refused for its key: a smaller one may follow. Data
+counts among those of its client from its first request to its last, also
+while the backend has a piece of it. A restart of the server ends all of it. The
 limits are settings ([`configuration.md`](configuration.md), `streams`).
 
 ## What is left of it

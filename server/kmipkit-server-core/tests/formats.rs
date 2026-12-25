@@ -254,15 +254,17 @@ fn what_a_request_says_of_a_key_is_what_the_key_is() {
 #[test]
 fn a_key_compression_type_is_given_to_the_key_that_came_in_it() {
     let lab = Lab::new();
-    let get = |id: &str, compression: KeyCompressionType| {
+    let get_as = |id: &str, format: Option<KeyFormatType>, compression: KeyCompressionType| {
         let request = GetRequest {
             unique_identifier: Some(Identifier::Id(id.to_owned())),
+            key_format_type: format.map(Into::into),
             key_compression_type: Some(compression.into()),
             ..GetRequest::default()
         };
         let item = RequestBatchItem::new(Operation::Get, request.encode(V21).unwrap());
         lab.one("lab", V21, item).map(drop)
     };
+    let get = |id: &str, compression| get_as(id, None, compression);
     let uncompressed = KeyCompressionType::EcPublicKeyTypeUncompressed;
     let compressed = KeyCompressionType::EcPublicKeyTypeX9_62CompressedPrime;
 
@@ -272,13 +274,20 @@ fn a_key_compression_type_is_given_to_the_key_that_came_in_it() {
     let (group, mut ctx) = (group.unwrap(), openssl::bn::BigNumContext::new().unwrap());
     let point = openssl::ec::EcKey::generate(&group).unwrap();
     let form = openssl::ec::PointConversionForm::UNCOMPRESSED;
-    let q_string = point.public_key().to_bytes(&group, form, &mut ctx).unwrap();
-    let material = KeyMaterial::TransparentEcPublicKey {
-        recommended_curve: RecommendedCurve::P256.into(),
-        q_string,
-    };
+    let whole = point.public_key().to_bytes(&group, form, &mut ctx).unwrap();
+    let form = openssl::ec::PointConversionForm::COMPRESSED;
+    let short = point.public_key().to_bytes(&group, form, &mut ctx).unwrap();
     let on_a_curve = |says: Option<KeyCompressionType>| {
-        let mut block = block(KeyFormatType::TransparentEcPublicKey, material.clone());
+        let q_string = if says == Some(compressed) {
+            &short
+        } else {
+            &whole
+        };
+        let material = KeyMaterial::TransparentEcPublicKey {
+            recommended_curve: RecommendedCurve::P256.into(),
+            q_string: q_string.clone(),
+        };
+        let mut block = block(KeyFormatType::TransparentEcPublicKey, material);
         block.key_compression_type = says.map(Into::into);
         let object = ManagedObject::PublicKey(block);
         let attributes = of(CryptographicAlgorithm::Ec, 256);
@@ -291,6 +300,14 @@ fn a_key_compression_type_is_given_to_the_key_that_came_in_it() {
     assert_eq!(get(&said, compressed), not_given);
     let (unsaid, _) = on_a_curve(None);
     assert_eq!(get(&unsaid, uncompressed), not_given);
+    // Converted, its point is written whole, whatever it came in.
+    let (shorter, _) = on_a_curve(Some(compressed));
+    assert_eq!(get(&shorter, compressed), Ok(()));
+    let x509 = Some(KeyFormatType::X509);
+    for id in [&said, &shorter] {
+        assert_eq!(get_as(id, x509, uncompressed), Ok(()));
+        assert_eq!(get_as(id, x509, compressed), not_given);
+    }
 
     // Of no other object is there a compression.
     let rsa = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();

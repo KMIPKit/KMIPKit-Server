@@ -109,7 +109,7 @@ An object is kept in two parts
 | A *Key Format Type* this server does not give that object in | *Key Format Type Not Supported*, before the backend is asked for the key |
 | A *Key Wrapping Specification* | *Feature Not Supported* |
 | A *Key Wrap Type* other than *Not Wrapped* | *Key Wrap Type Not Supported* |
-| A *Key Compression Type* | *Key Compression Type Not Supported*, unless the object is a public key whose *Key Block* says that same one: it is given as it came |
+| A *Key Compression Type* | *Key Compression Type Not Supported*, unless the object is a public key whose *Key Block* says that same one: it is given as it came. In another format its point is written whole, which is *EC Public Key Type Uncompressed* |
 
 - *Sensitive* and *Extractable* are obeyed for every object, a public key
   and a certificate too: the test cases BL-M-12 expect it.

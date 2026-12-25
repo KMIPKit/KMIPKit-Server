@@ -464,3 +464,27 @@ released yet.
   refusal the bridge looks at the key. A client that encrypts with a key
   the other server destroyed is answered *Key Value Not Present*, and no
   longer *Wrong Key Lifecycle State*. The new check 5 found it.
+- **What an outside review found in the encryption, the signatures and the
+  MACs.**
+  - The page of the software plugin said that the server seals the old keys
+    again after a new master key. It does not yet: **keep the old master key**
+    in `master_keys` while one key sealed with it is alive.
+  - A key whose *Usage Limits* are spent protects nothing, not even data of
+    no bytes. A piece of long data that asks for more than is left is refused
+    and the data goes on; it ended there.
+  - A client has no more long data than `streams.max_per_client`, also when
+    it sends their requests at the same time.
+  - A *Decrypt* in several requests is refused at the first one if its tag
+    has a wrong length, with *Bad Cryptographic Parameters*. It was refused at
+    the last, with *Invalid Correlation Value*.
+  - A new master key file is on the disk, with its folder, when
+    `create_master_key_file` answers. If it cannot be, no file is left.
+  - A key of HMAC-SHA1, HMAC-MD5 or Poly1305 no longer makes or verifies
+    another MAC that the parameters name.
+  - A *Signature Verify* with a negative *Salt Length* is *Bad Cryptographic
+    Parameters* whatever the plugin.
+  - A *Get* of a public key on a curve in another format is answered as what
+    it is, not compressed: asked for a compressed point, it is *Key
+    Compression Type Not Supported*.
+  - With no IV and an *IV Length* the software plugin does not make, the
+    error says that the IV is the plugin's.

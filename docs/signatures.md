@@ -102,6 +102,11 @@ agree.
   SHA-1 and a salt of 64 bytes (KMIP 2.1, section 4.16, table 59). Here
   SHA-1 signs nothing. If the other side needs other values, say them.
 - **A signature of EC is the DER of its two numbers**, as X.509 has it.
+- **A parameter the signature does not use is passed over, and not refused**: a
+  *Padding Method* with a key of EC, or a *Salt Length* with PKCS1 v1.5. The
+  signature is the one the key and the other parameters ask for. The OASIS
+  case TC-ECDSA-SIGN-DIGESTEDDATA-1 sends such a request, and expects an
+  answer.
 
 | What is wrong | The answer, in every version |
 |---|---|
@@ -111,6 +116,7 @@ agree.
 | To verify with MD5; or with SHA-1, if `signatures.verify_sha1` is `false` | *Unsupported Cryptographic Parameters* |
 | The parameters contradict each other, or are of another algorithm than the key | *Bad Cryptographic Parameters* |
 | **To sign** with PSS and a *Salt Length* that does not fit in the key: more than its bytes, less those of the hash, less 2 | *Bad Cryptographic Parameters* |
+| To verify with PSS and a negative *Salt Length* | *Bad Cryptographic Parameters* |
 | *Digested Data* whose length is not that of its hash | *Bad Cryptographic Parameters* |
 | *Digested Data* with *Data*, or in several requests | *Invalid Field* |
 | No *Data* and no *Digested Data*; no *Signature Data* to verify | *Invalid Message* |
@@ -152,7 +158,7 @@ same key.
 | What is wrong | The answer, in every version |
 |---|---|
 | No MAC is named, or the server or the backend does not make it: HMAC with SHA-1 or MD5, a CMAC | *Bad Cryptographic Parameters* |
-| The key is of another MAC than the parameters name | *Bad Cryptographic Parameters* |
+| The key is of another MAC than the parameters name, also one the server does not make | *Bad Cryptographic Parameters* |
 | The parameters say another *Hashing Algorithm* than that of the MAC, or a *Block Cipher Mode*, a *Tag Length* or a *Context String* | *Bad Cryptographic Parameters* |
 | ***MAC*, with a key of less than 112 bits** | *Bad Cryptographic Parameters* |
 | No *Data*; no *MAC Data* to verify | *Invalid Message* |
