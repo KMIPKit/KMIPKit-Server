@@ -22,6 +22,11 @@ use kmipkit_plugin_check::check;
 use kmipkit_plugin_pkcs11::Pkcs11Plugin;
 
 const DEVICE_ERROR: &str = "0x30";
+/// The session was closed "during the execution of the function" (PKCS#11
+/// 2.40, section 5.1.2): what it did, it did.
+const SESSION_CLOSED: &str = "0xb0";
+/// It was not valid "at the time that the function was invoked".
+const SESSION_HANDLE_INVALID: &str = "0xb3";
 
 /// What the shim is told, until this is dropped.
 struct Orders(String);
@@ -212,36 +217,58 @@ fn a_change_whose_answer_is_lost_is_an_outcome_nobody_knows() {
             true => backend.create_key_pair(&ctx(), &pair(&name, p256())),
             false => backend.create_key(&ctx(), &aes(&name)),
         };
-        for (when, left) in [("before", 0), ("after", 1)] {
-            orders.are(&format!("{when} {function} {DEVICE_ERROR}"));
-            assert_eq!(kind(make()), Some(ErrorKind::OutcomeUnknown), "{when}");
+        for (when, code, left) in [
+            ("before", DEVICE_ERROR, 0),
+            ("after", DEVICE_ERROR, 1),
+            ("before", SESSION_CLOSED, 0),
+            ("after", SESSION_CLOSED, 1),
+        ] {
+            let order = format!("{when} {function} {code}");
+            orders.are(&order);
+            assert_eq!(kind(make()), Some(ErrorKind::OutcomeUnknown), "{order}");
             orders.are("");
             let found = backend.find_key(&ctx(), &name).unwrap();
-            assert_eq!(found.len(), left, "{function}, {when}");
+            assert_eq!(found.len(), left, "{order}");
             for key in found {
                 backend.destroy_key(&ctx(), &name, &key.key).unwrap();
             }
         }
         // And one that did not begin is one the server can repeat.
-        orders.are(&format!("before {function} 0xb3"));
+        orders.are(&format!("before {function} {SESSION_HANDLE_INVALID}"));
         assert_eq!(kind(make()), Some(ErrorKind::Unavailable));
         orders.are("");
-        let created = make().unwrap();
 
-        orders.are(&format!("after C_DestroyObject {DEVICE_ERROR}"));
-        let destroyed = backend.destroy_key(&ctx(), &name, &created.key);
-        assert_eq!(kind(destroyed), Some(ErrorKind::OutcomeUnknown));
-        orders.are("");
-        // The repeat finishes, with the public object of a pair too.
-        backend.destroy_key(&ctx(), &name, &created.key).unwrap();
-        drop_and_look(&*backend, &name);
+        for code in [DEVICE_ERROR, SESSION_CLOSED] {
+            let created = make().unwrap();
+            orders.are(&format!("after C_DestroyObject {code}"));
+            let destroyed = backend.destroy_key(&ctx(), &name, &created.key);
+            assert_eq!(kind(destroyed), Some(ErrorKind::OutcomeUnknown), "{code}");
+            orders.are("");
+            // The repeat finishes, with the public object of a pair too.
+            backend.destroy_key(&ctx(), &name, &created.key).unwrap();
+            drop_and_look(&*backend, &name);
+        }
     }
+
+    // A key that is imported, which is another function.
+    let name = id("lost-import");
+    orders.are(&format!("after C_CreateObject {SESSION_CLOSED}"));
+    let lost = import(&*backend, &name, symmetric(A::Aes, 128), both(), &[1; 16]);
+    assert_eq!(kind(lost), Some(ErrorKind::OutcomeUnknown));
+    orders.are("");
+    let [left] = &backend.find_key(&ctx(), &name).unwrap()[..] else {
+        panic!("the key that was imported is not found once");
+    };
+    backend.destroy_key(&ctx(), &name, &left.key).unwrap();
+    drop_and_look(&*backend, &name);
 
     let name = id("lost-uses");
     let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
-    orders.are(&format!("after C_SetAttributeValue {DEVICE_ERROR}"));
-    let changed = set_uses(&*backend, &name, &key, Mask::ENCRYPT);
-    assert_eq!(kind(changed), Some(ErrorKind::OutcomeUnknown));
+    for code in [DEVICE_ERROR, SESSION_CLOSED] {
+        orders.are(&format!("after C_SetAttributeValue {code}"));
+        let changed = set_uses(&*backend, &name, &key, Mask::ENCRYPT);
+        assert_eq!(kind(changed), Some(ErrorKind::OutcomeUnknown), "{code}");
+    }
     orders.are("");
     set_uses(&*backend, &name, &key, Mask::ENCRYPT).unwrap();
     backend.destroy_key(&ctx(), &name, &key).unwrap();

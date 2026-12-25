@@ -73,10 +73,10 @@ fn unknown() -> BackendError {
 
 impl FailingBackend {
     /// Around `inner`, cutting nothing yet.
-    pub fn new(inner: Box<dyn Backend>) -> (FailingBackend, Cuts) {
+    pub fn new(inner: impl Into<Arc<dyn Backend>>) -> (FailingBackend, Cuts) {
         let cuts = Cuts::default();
         let backend = FailingBackend {
-            inner: Arc::from(inner),
+            inner: inner.into(),
             cuts: cuts.clone(),
         };
         (backend, cuts)

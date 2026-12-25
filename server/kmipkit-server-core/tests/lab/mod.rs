@@ -30,8 +30,8 @@ pub use kmipkit::spec::{
 };
 pub use kmipkit::ttlv;
 pub use kmipkit_plugin::{
-    Call, Capabilities, Client, Config, Context, ErrorKind, KeyClass, KeyRef, ObjectId, Plugin,
-    RequestId, StateChange, Storage,
+    Backend, Call, Capabilities, Client, Config, Context, ErrorKind, KeyClass, KeyRef, ObjectId,
+    Plugin, RequestId, StateChange, Storage,
 };
 pub use kmipkit_plugin_fake::FakePlugin;
 
@@ -50,7 +50,11 @@ pub use kmipkit_server_postgres::testing::TestCatalogue;
 /// when told.
 pub struct Lab {
     pub catalogue: TestCatalogue,
-    pub plugin: Arc<FakePlugin>,
+    pub plugin: Arc<dyn Plugin>,
+    /// What the backend holds, with nothing that fails in between.
+    pub truth: Arc<dyn Backend>,
+    /// The labels of the keys that were in a real backend before the lab.
+    pub others: Vec<Option<String>>,
     /// What a backend that keeps *Description* has, if this one does.
     pub descriptions: Option<Descriptions>,
     pub settings: Settings,
@@ -99,12 +103,36 @@ impl Lab {
         settings: Settings,
         descriptions: Option<Descriptions>,
     ) -> Lab {
+        let truth = Arc::from(plugin.open(&Config::new("{}")).unwrap());
+        let backend = opened(through, descriptions.as_ref());
+        Lab::on(plugin, truth, backend, settings, descriptions)
+    }
+
+    /// A real backend, open: it is asked what it holds through the same
+    /// connection the core has, because it may have no other. It does not
+    /// [`restart`](Lab::restart).
+    pub fn real(plugin: Arc<dyn Plugin>, backend: Box<dyn Backend>, settings: Settings) -> Lab {
+        let truth: Arc<dyn Backend> = Arc::from(backend);
+        let others = labels(&*truth);
+        let mut lab = Lab::on(plugin, Arc::clone(&truth), truth, settings, None);
+        lab.others = others;
+        lab
+    }
+
+    fn on(
+        plugin: Arc<dyn Plugin>,
+        truth: Arc<dyn Backend>,
+        backend: Arc<dyn Backend>,
+        settings: Settings,
+        descriptions: Option<Descriptions>,
+    ) -> Lab {
         let catalogue = TestCatalogue::new();
-        let (store, cuts, core, desk) =
-            started(&catalogue, through, &settings, descriptions.as_ref());
+        let (store, cuts, core, desk) = started(&catalogue, backend, &settings);
         Lab {
             catalogue,
             plugin,
+            truth,
+            others: Vec::new(),
             descriptions,
             settings,
             store,
@@ -118,9 +146,8 @@ impl Lab {
     /// and the same backend. Nothing of the first is left but what they
     /// hold.
     pub fn restart(&mut self) {
-        let kept = self.descriptions.as_ref();
-        let (store, cuts, core, desk) =
-            started(&self.catalogue, &*self.plugin, &self.settings, kept);
+        let backend = opened(&*self.plugin, self.descriptions.as_ref());
+        let (store, cuts, core, desk) = started(&self.catalogue, backend, &self.settings);
         (self.store, self.cuts, self.core, self.desk) = (store, cuts, core, desk);
     }
 
@@ -386,8 +413,8 @@ impl Lab {
 
     /// The key of an object in the backend, and the backend, with nothing
     /// of the server in between.
-    fn in_the_backend(&self, id: &str) -> (Box<dyn kmipkit_plugin::Backend>, KeyRef) {
-        let backend = self.plugin.open(&Config::new("{}")).unwrap();
+    fn in_the_backend(&self, id: &str) -> (&dyn Backend, KeyRef) {
+        let backend = &*self.truth;
         let deadline = Instant::now() + Duration::from_secs(10);
         let context = Context::new(RequestId([0; 16]), deadline);
         let page = backend.list_keys(&context, None, 1000).unwrap();
@@ -423,19 +450,10 @@ impl Lab {
 
     // --- What is left ----------------------------------------------------------
 
-    /// The labels of the keys the backend holds.
+    /// The labels of the keys the backend holds since the lab began.
     pub fn keys(&self) -> Vec<Option<String>> {
-        let backend = self.plugin.open(&Config::new("{}")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let context = Context::new(RequestId([0; 16]), deadline);
-        let page = backend.list_keys(&context, None, 1000).unwrap();
-        assert!(page.next.is_none());
-        let mut labels: Vec<_> = page
-            .keys
-            .into_iter()
-            .map(|key| key.id.map(|id| id.0))
-            .collect();
-        labels.sort();
+        let mut labels = labels(&*self.truth);
+        labels.retain(|label| !self.others.contains(label));
         labels
     }
 
@@ -549,21 +567,39 @@ impl Lab {
     }
 }
 
+/// The labels of every key of a backend.
+fn labels(backend: &dyn Backend) -> Vec<Option<String>> {
+    let (mut labels, mut after) = (Vec::new(), None);
+    loop {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let context = Context::new(RequestId([0; 16]), deadline);
+        let page = backend.list_keys(&context, after.as_ref(), 1000).unwrap();
+        labels.extend(page.keys.into_iter().map(|key| key.id.map(|id| id.0)));
+        after = page.next;
+        if after.is_none() {
+            labels.sort();
+            return labels;
+        }
+    }
+}
+
+fn opened(plugin: &dyn Plugin, descriptions: Option<&Descriptions>) -> Arc<dyn Backend> {
+    let inner = plugin.open(&Config::new("{}")).unwrap();
+    match descriptions.map(Arc::clone) {
+        Some(descriptions) => Arc::new(Keeper {
+            inner,
+            descriptions,
+        }),
+        None => inner.into(),
+    }
+}
+
 pub fn started(
     catalogue: &TestCatalogue,
-    plugin: &dyn Plugin,
+    backend: Arc<dyn Backend>,
     settings: &Settings,
-    descriptions: Option<&Descriptions>,
 ) -> (Arc<FailingStore>, Cuts, Arc<Core>, Desk) {
     let store = Arc::new(FailingStore::new(Box::new(catalogue.open("fake").unwrap())));
-    let mut backend = plugin.open(&Config::new("{}")).unwrap();
-    if let Some(descriptions) = descriptions {
-        let descriptions = Arc::clone(descriptions);
-        backend = Box::new(Keeper {
-            inner: backend,
-            descriptions,
-        });
-    }
     let (backend, cuts) = FailingBackend::new(backend);
     let shared: Box<dyn Store> = Box::new(Arc::clone(&store));
     let core = Arc::new(Core::new(

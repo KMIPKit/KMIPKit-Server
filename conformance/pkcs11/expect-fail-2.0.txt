@@ -1,0 +1,51 @@
+# The mandatory cases of KMIP 2.0 that do not pass with the PKCS#11 plugin
+# and SoftHSM (docs/conformance-pkcs11.md), each with its reason: what
+# `--expect-fail` of kmipkit-oasis-player reads. One that passes fails the
+# run until its line is taken out. A new line cites the specification and
+# has a decision record (docs/decisions/0035-the-pkcs11-plugin.md).
+
+# The key does not leave the token.
+BL-M-1-20 It asks *Get* of a key, and no key leaves the token. The attribute *Extractable* says so, and "If False then the server SHALL prevent the object value being retrieved" (KMIP 2.0, section 4.23). The answer is Not Extractable (decision 0035)
+BL-M-3-20 As BL-M-1-20
+SKFF-M-5-20 As BL-M-1-20
+SKFF-M-6-20 As BL-M-1-20
+SKFF-M-7-20 As BL-M-1-20
+SKFF-M-8-20 As BL-M-1-20
+SKFF-M-9-20 As BL-M-1-20
+SKFF-M-10-20 As BL-M-1-20
+SKFF-M-11-20 As BL-M-1-20
+SKFF-M-12-20 As BL-M-1-20
+
+# A key made in the token has no digest.
+SKLC-M-1-20 It asks the *Digest* of a key the token made and does not show. The server sets it "provided that the server has access to the Key Material or the Digest Value" (KMIP 2.0, section 4.21), and here it has neither. In a pair it is the private key that has none (decision 0035)
+SKLC-M-2-20 As SKLC-M-1-20
+SKLC-M-3-20 As SKLC-M-1-20
+AKLC-M-1-20 As SKLC-M-1-20
+AKLC-M-2-20 As SKLC-M-1-20
+AKLC-M-3-20 As SKLC-M-1-20
+
+# What the plugin does not keep in a token.
+BL-M-4-20 It registers a password. The plugin keeps keys, and a token has nothing to do with a password but to give it back, which it does not (decision 0035)
+BL-M-5-20 It registers an opaque object: as BL-M-4-20
+BL-M-7-20 It registers a private key to wrap with, of RSA of 1024 bits. PKCS#11 has no attribute for that use of a private key (`CKA_WRAP` is of the public one), so the token could not hold the key to its *Cryptographic Usage Mask* (KMIP 2.0, section 12.1); and the plugin takes RSA from 2048 bits (decision 0035)
+BL-M-9-20 It registers a private key of RSA of 1024 bits, and the plugin takes them from 2048 (decision 0035)
+BL-M-11-20 It registers a private key to encrypt with, of RSA of 1024 bits: as BL-M-7-20, with `CKA_ENCRYPT`
+BL-M-13-20 It registers a DSA key of 512 bits, which the plugin does not keep (decision 0035)
+
+# What a token does not do.
+CS-AC-M-4-20 It makes an HMAC with a key it registered as AES. KMIP lets it, and PKCS#11 does not: a key of the type `CKK_AES` is no key for `CKM_SHA256_HMAC`, and the type of a key is fixed when it is made (decision 0035)
+CS-AC-M-5-20 As CS-AC-M-4-20
+CS-AC-M-6-20 As CS-AC-M-4-20
+
+# The ECB that nobody pads.
+CS-BC-M-8-20 It encrypts with ECB and the padding of PKCS#5, and PKCS#11 has no mechanism that pads ECB. ECB with no padding does work: CS-BC-M-1 to 7 (decision 0035)
+CS-BC-M-9-20 As CS-BC-M-8-20
+
+# ChaCha20.
+CS-BC-M-CHACHA20-1-20 ChaCha20 came with PKCS#11 3.0. The plugin speaks 2.40, as SoftHSM does, and does not ask for it (decision 0035)
+CS-BC-M-CHACHA20-2-20 As CS-BC-M-CHACHA20-1-20
+CS-BC-M-CHACHA20-3-20 As CS-BC-M-CHACHA20-1-20
+CS-BC-M-CHACHA20POLY1305-1-20 As CS-BC-M-CHACHA20-1-20
+
+# What fails with any plugin (conformance/expect-fail-2.0.txt).
+CS-BC-M-13-20 The player, not the server. The case asks for a random IV and has as the answer the IV and the data of one run. The profiles let both vary, where "the operation inherently contains variable output" (KMIP Profiles 2.0, section 4.1.1), and the player lets them vary only for a key the server made. The same case of 2.1 and 3.0 has symbols in their place, and passes (decision 0026)

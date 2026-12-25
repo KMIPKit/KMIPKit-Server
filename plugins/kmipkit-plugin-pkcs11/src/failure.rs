@@ -31,8 +31,9 @@ const AEAD_DECRYPT_FAILED: u64 = 0x35;
 /// The table.
 ///
 /// `changes`: the function that failed changes the token. PKCS#11 does not
-/// say whether a function that failed half way did something, so a failure
-/// of the device in one of those is an outcome nobody knows.
+/// say whether a function that failed half way did something, so in one of
+/// those a failure of the device, or a session that was closed meanwhile, is
+/// an outcome nobody knows.
 fn failure(failed: &Error, changes: bool) -> BackendError {
     use RvError as R;
     let Error::Pkcs11(reason, function) = failed else {
@@ -72,10 +73,15 @@ fn failure(failed: &Error, changes: bool) -> BackendError {
         | R::ArgumentsBad => ErrorKind::BadParameters,
         R::EncryptedDataInvalid | R::EncryptedDataLenRange => ErrorKind::CryptoFailure,
         R::ObjectHandleInvalid | R::KeyHandleInvalid => ErrorKind::KeyNotFound,
-        // The function did not start.
+        // The function did nothing. PKCS#11 2.40 gives the handle that is
+        // not valid (5.1.2) and the token that is not present (5.1.3) for
+        // "the time that the function was invoked", and the others (5.1.6)
+        // for what it could not begin.
+        //
+        // CKR_SESSION_CLOSED and CKR_DEVICE_REMOVED are not here: they are
+        // for what happened "during the execution of the function" (5.1.2).
         R::UserNotLoggedIn
         | R::SessionHandleInvalid
-        | R::SessionClosed
         | R::SessionCount
         | R::TokenNotPresent
         | R::TokenNotRecognized
@@ -84,7 +90,9 @@ fn failure(failed: &Error, changes: bool) -> BackendError {
         R::OperationActive | R::RandomNoRng => ErrorKind::Internal,
         // Any other, one of a vendor among them.
         _ if changes => ErrorKind::OutcomeUnknown,
-        R::DeviceError | R::DeviceRemoved | R::HostMemory => ErrorKind::Unavailable,
+        R::DeviceError | R::DeviceRemoved | R::SessionClosed | R::HostMemory => {
+            ErrorKind::Unavailable
+        }
         _ => ErrorKind::Internal,
     };
     // The names of PKCS#11, not the paragraph the crate has for each.
@@ -158,7 +166,11 @@ mod tests {
             (R::ObjectHandleInvalid, K::KeyNotFound),
             (R::UserNotLoggedIn, K::Unavailable),
             (R::SessionHandleInvalid, K::Unavailable),
+            (R::SessionCount, K::Unavailable),
             (R::TokenNotPresent, K::Unavailable),
+            (R::TokenNotRecognized, K::Unavailable),
+            (R::SlotIdInvalid, K::Unavailable),
+            (R::CryptokiNotInitialized, K::Unavailable),
         ] {
             assert_eq!(read(refused(reason)).kind, kind, "{reason:?}");
             assert_eq!(change(refused(reason)).kind, kind, "{reason:?}");
@@ -166,11 +178,12 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_of_the_device_in_a_change_is_an_outcome_nobody_knows() {
+    fn a_failure_during_a_change_is_an_outcome_nobody_knows() {
         use RvError as R;
         for reason in [
             R::DeviceError,
             R::DeviceRemoved,
+            R::SessionClosed,
             R::GeneralError,
             R::FunctionFailed,
             R::FunctionCanceled,
@@ -183,12 +196,9 @@ mod tests {
             assert_ne!(reading.kind, ErrorKind::OutcomeUnknown, "{reason:?}");
         }
         assert_eq!(change(Error::InvalidValue).kind, ErrorKind::OutcomeUnknown);
-        // The session was not there: the function did not start.
-        let not_started = change(refused(R::SessionClosed));
-        assert_eq!(
-            not_started.detail,
-            "C_GenerateKey answered CKR SessionClosed"
-        );
+        let closed = read(refused(R::SessionClosed));
+        assert_eq!(closed.kind, ErrorKind::Unavailable);
+        assert_eq!(closed.detail, "C_GenerateKey answered CKR SessionClosed");
     }
 
     #[test]

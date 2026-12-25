@@ -33,6 +33,8 @@ kmipkit-server-postgres = { path = "../kmipkit-server-postgres", features = ["te
 kmipkit-plugin-fake = { path = "../../contract/kmipkit-plugin-fake" }
 # The fake backend at the other end of a socket, which can be cut.
 kmipkit-server-grpc = { path = "../kmipkit-server-grpc", features = ["testing"] }
+# The user of this process, for a plugin that is one (`tests/real.rs`).
+rustix = { version = "1", features = ["process"] }
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 //! `cargo xtask conformance`: plays the OASIS test cases and the battery
 //! of KMIPKit against a lab that is running, and writes what they say in
-//! `docs/conformance.md`.
+//! `docs/conformance.md`, or in the page of another plugin.
 //!
 //! The player, the cases and the battery are those of a checkout of
 //! KMIPKit. Nothing of theirs is copied here but what they say.
@@ -46,8 +46,55 @@ const PROFILES: [(&[&str], &str); 6] = [
     ),
 ];
 
-/// The page, from the root of the repository.
-const PAGE: &str = "docs/conformance.md";
+/// A plugin with a page of its own.
+pub struct Plugin {
+    name: &'static str,
+    /// The page, from the root of the repository.
+    page: &'static str,
+    /// The folder of the lists of the cases expected to fail.
+    expected: &'static str,
+    /// The title of the page.
+    title: &'static str,
+    /// What the continuous integration plays, and what was played.
+    lab: &'static str,
+    played: &'static str,
+    /// What there is to know of a server that is not this plugin.
+    others: &'static str,
+}
+
+/// The plugins, the first the one that is meant when none is named.
+const PLUGINS: [Plugin; 2] = [
+    Plugin {
+        name: "software",
+        page: "docs/conformance.md",
+        expected: "conformance",
+        title: "Conformance",
+        lab: "the lab of `deploy/compose.yaml`",
+        played: "with the software plugin",
+        others: "Another plugin may do less: this page is of
+this one. That of the PKCS#11 plugin is
+[`conformance-pkcs11.md`](conformance-pkcs11.md).",
+    },
+    Plugin {
+        name: "pkcs11",
+        page: "docs/conformance-pkcs11.md",
+        expected: "conformance/pkcs11",
+        title: "Conformance of the PKCS#11 plugin",
+        lab: "a lab with SoftHSM 2.6.1",
+        played: "with the PKCS#11 plugin in
+its process, SoftHSM 2.6.1 behind it, `import: true`,",
+        others: "**It was played with
+no HSM**: what another token does depends on its mechanisms
+([`plugin-pkcs11.md`](plugin-pkcs11.md)). The page of the software plugin is
+[`conformance.md`](conformance.md).",
+    },
+];
+
+/// The plugin of this name.
+pub fn plugin(name: &str) -> Result<&'static Plugin, String> {
+    let found = PLUGINS.iter().find(|plugin| plugin.name == name);
+    found.ok_or_else(|| format!("{name}: no plugin with a page has this name"))
+}
 
 /// What the cases of one version did: each by its name, with the reason of
 /// one that was expected to fail and `None` for one that passed.
@@ -64,8 +111,9 @@ struct Battery {
 }
 
 /// Plays everything against the lab on `port` of this machine, with the
-/// clients whose certificates are in `clients`, and writes the page.
-pub fn run(kmipkit: &str, clients: &str, port: &str) -> Result<(), String> {
+/// clients whose certificates are in `clients`, and writes the page of the
+/// plugin the lab has.
+pub fn run(kmipkit: &str, clients: &str, port: &str, plugin: &Plugin) -> Result<(), String> {
     let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     let kmipkit = Path::new(kmipkit);
     let clients = Path::new(clients);
@@ -83,7 +131,7 @@ pub fn run(kmipkit: &str, clients: &str, port: &str) -> Result<(), String> {
         ]
     };
 
-    let mut versions = Vec::new();
+    let (mut versions, mut wrong) = (Vec::new(), Vec::new());
     for (version, profiles, client) in VERSIONS {
         let mut play = tool(kmipkit, "kmipkit-oasis-player");
         play.args(with(client)).args(["--port", port]);
@@ -93,12 +141,20 @@ pub fn run(kmipkit: &str, clients: &str, port: &str) -> Result<(), String> {
         for name in PROFILES.iter().flat_map(|(names, _)| *names) {
             play.args(["--only", &format!("{name}*")]);
         }
-        let expected = root.join(format!("conformance/expect-fail-{version}.txt"));
+        let expected = root.join(format!("{}/expect-fail-{version}.txt", plugin.expected));
         if expected.exists() {
             play.arg("--expect-fail").arg(expected);
         }
         println!("KMIP {version}: the OASIS cases");
-        versions.push((version, played(&said(play)?)?));
+        // The three are played, and then what is wrong in any is said.
+        let report = said(play).inspect(|report| print!("{report}"));
+        match report.and_then(|report| played(&report)) {
+            Ok(cases) => versions.push((version, cases)),
+            Err(error) => wrong.push(error),
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(wrong.join("\n"));
     }
 
     println!("the battery of KMIPKit");
@@ -113,9 +169,9 @@ pub fn run(kmipkit: &str, clients: &str, port: &str) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", report.display()))?;
     let battery = battery(&lines, &report)?;
 
-    std::fs::write(root.join(PAGE), page(&versions, &battery))
-        .map_err(|error| format!("{PAGE}: {error}"))?;
-    println!("{PAGE} is written");
+    std::fs::write(root.join(plugin.page), page(plugin, &versions, &battery))
+        .map_err(|error| format!("{}: {error}", plugin.page))?;
+    println!("{} is written", plugin.page);
     Ok(())
 }
 
@@ -202,19 +258,26 @@ fn battery(lines: &str, report: &str) -> Result<Battery, String> {
 }
 
 /// The page, whole.
-fn page(versions: &[(&str, Played)], battery: &Battery) -> String {
-    let mut page = String::from(
-        "# Conformance
+fn page(plugin: &Plugin, versions: &[(&str, Played)], battery: &Battery) -> String {
+    let Plugin {
+        title,
+        lab,
+        played,
+        others,
+        expected,
+        ..
+    } = plugin;
+    let mut page = format!(
+        "# {title}
 
 > **Generated file.** `cargo xtask conformance` writes it, with what the
 > player of the OASIS cases and the battery of KMIPKit say. Do not edit it:
 > run them again ([how](#to-run-it-again)). The continuous integration
-> runs them on every change, against the lab of `deploy/compose.yaml`, and
+> runs them on every change, against {lab}, and
 > fails if this page is not what they say.
 
-What was played: `kmipkit-server lab`, with the software plugin and
-PostgreSQL, over TTLV on TLS. Another plugin may do less: this page is of
-this one.
+What was played: `kmipkit-server lab`, {played} and
+PostgreSQL, over TTLV on TLS. {others}
 
 **Passing the cases is not claiming the profiles.** The profiles ask for
 more than their mandatory cases try, and the server does not do all of it
@@ -254,7 +317,10 @@ these that passed.
             let _ = writeln!(page, "| {name} | {reason} |");
         }
     }
-    page.push_str("\nThe reasons are those of the files in [`conformance/`](../conformance).\n");
+    let _ = write!(
+        page,
+        "\nThe reasons are those of the files in [`{expected}/`](../{expected}).\n"
+    );
 
     page.push_str("\n### Case by case\n");
     for (starts, profile) in PROFILES {
@@ -322,7 +388,12 @@ says of each what it expected; run it to read it.
     for (check, versions) in &battery.wrong {
         let _ = writeln!(page, "| {check} | {} |", versions.join(", "));
     }
-    page.push_str(
+    let more = match plugin.name {
+        "software" => String::new(),
+        name => format!(" 5696 {name}"),
+    };
+    let _ = write!(
+        page,
         "
 ## To run it again
 
@@ -332,12 +403,12 @@ a folder, and a checkout of [KMIPKit](https://github.com/garaguv/KMIPKit)
 at the commit that `.github/workflows/ci.yml` names:
 
 ```bash
-cargo xtask conformance ../KMIPKit lab-clients
+cargo xtask conformance ../KMIPKit lab-clients{more}
 ```
 
-A port other than 5696 is a third argument. It writes this page. **The
-catalogue must be empty**: some cases leave an object with a name, and a
-second run finds the name taken.
+A port other than 5696 is a third argument, and the name of the plugin a
+fourth. It writes this page. **The catalogue must be empty**: some cases
+leave an object with a name, and a second run finds the name taken.
 ",
     );
     page

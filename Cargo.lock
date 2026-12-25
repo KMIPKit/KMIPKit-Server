@@ -632,6 +632,7 @@ dependencies = [
  "kmipkit-server-postgres",
  "log",
  "openssl",
+ "rustix",
 ]
 
 [[package]]

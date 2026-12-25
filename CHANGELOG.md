@@ -323,4 +323,7 @@ released yet.
   file or a credential of systemd; one that the token refused is not tried
   again. *Register* is off unless `import` is on. A token that is taken out and
   put in again is found by itself. **It was tried with SoftHSM 2.6.1 and with
-  no HSM.**
+  no HSM.** [`docs/conformance-pkcs11.md`](docs/conformance-pkcs11.md) has what
+  the OASIS cases and the battery say of it.
+- `cargo xtask conformance` takes the plugin as a fourth argument, and writes
+  the page of each.

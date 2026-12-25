@@ -130,7 +130,10 @@ why.
 
 21. **A failure of the device in a function that changes the token is
     `OutcomeUnknown`**, though PKCS#11 does not say whether it did it. The
-    journal looks for the key by its label.
+    journal looks for the key by its label. So is a session or a token that
+    went "during the execution of the function" (PKCS#11 2.40, section
+    5.1.2). A session or a token that was not there when the function was
+    called is `Unavailable`: it did nothing.
 
 ## Dependencies
 
@@ -155,6 +158,9 @@ it is a part of our plugins, and not of the contract.
   section 4.23). True would be a promise the token breaks. *Get* is refused,
   and the profiles that ask for it (*Symmetric Key Foundry*, and *Baseline* in
   part) do not pass. It is what an HSM is for.
+- [`conformance-pkcs11.md`](../conformance-pkcs11.md) has every OASIS case. Of
+  59, 59 and 68 of KMIP 2.0, 2.1 and 3.0, 27, 28 and 28 pass; with the software
+  plugin, 57, 58 and 60.
 - A token has no place for secret data nor for an opaque object that this
   plugin would hold to anything, so it takes neither.
 - **A call that is in the library cannot be cut.** The deadline is looked at
