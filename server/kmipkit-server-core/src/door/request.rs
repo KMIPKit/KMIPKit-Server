@@ -75,9 +75,16 @@ pub trait Operations: Send + Sync {
     }
 
     /// Undoes what the items of a request of `client` changed, which
-    /// they wrote in [`Call::undo`]: all of it or nothing.
-    fn undo(&self, client: &str, request: RequestId, steps: &[Step]) -> Result<(), Refusal> {
-        let _ = (client, request);
+    /// they wrote in [`Call::undo`]: all of it or nothing. `user` is
+    /// [`Call::user`].
+    fn undo(
+        &self,
+        client: &str,
+        user: Option<&str>,
+        request: RequestId,
+        steps: &[Step],
+    ) -> Result<(), Refusal> {
+        let _ = (client, user, request);
         match steps {
             [] => Ok(()),
             _ => Err(Refusal::new(
@@ -121,8 +128,14 @@ impl<T: Operations + ?Sized> Operations for std::sync::Arc<T> {
         (**self).undoes(operation)
     }
 
-    fn undo(&self, client: &str, request: RequestId, steps: &[Step]) -> Result<(), Refusal> {
-        (**self).undo(client, request, steps)
+    fn undo(
+        &self,
+        client: &str,
+        user: Option<&str>,
+        request: RequestId,
+        steps: &[Step],
+    ) -> Result<(), Refusal> {
+        (**self).undo(client, user, request, steps)
     }
 }
 
@@ -143,6 +156,9 @@ impl Operations for NoOperations {
 pub struct Call<'a> {
     /// The name of the client that asks.
     pub client: &'a str,
+    /// The user of KMIP the request is of, for the audit trail alone: what
+    /// may be done and what may be seen is the client's.
+    pub user: Option<&'a str>,
     /// The client as a plugin is told of it: its name and its certificate.
     pub identity: &'a Client,
     /// What each client may see ([`seen`](super::seen)).
@@ -332,6 +348,7 @@ impl Responder {
             for item in &request.batch_items {
                 let call = Call {
                     client,
+                    user: None,
                     identity,
                     permissions: &*self.permissions,
                     version,
@@ -394,6 +411,7 @@ impl Responder {
         for item in &request.batch_items {
             let mut call = Call {
                 client,
+                user: None,
                 identity,
                 permissions: &*self.permissions,
                 version,
@@ -436,7 +454,7 @@ impl Responder {
             }
             written += whole.saturating_sub(alone);
             if !answered.is_success() && undo {
-                let undone = self.operations.undo(client, number, &steps.borrow());
+                let undone = self.operations.undo(client, None, number, &steps.borrow());
                 let earlier = response.batch_items.len() - 1;
                 match undone {
                     // The items before it say so, each with the payload

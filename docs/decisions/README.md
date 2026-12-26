@@ -48,3 +48,4 @@ record supersedes the old one and both stay.
 | [0042](0042-the-endurance-part-of-the-checker.md) | The endurance part of the checker | Accepted |
 | [0050](0050-what-is-left-of-a-pair-in-a-token.md) | What is left of a pair in a token | Accepted |
 | [0060](0060-how-much-an-object-and-an-answer-may-take.md) | How much an object and an answer may take | Accepted |
+| [0062](0062-the-identity-of-the-clients.md) | The identity of the clients | Accepted |

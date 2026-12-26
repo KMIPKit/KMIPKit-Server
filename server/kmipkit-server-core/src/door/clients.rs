@@ -13,6 +13,11 @@ use openssl::hash::MessageDigest;
 use openssl::pkey::{PKey, Public};
 use openssl::x509::{X509, X509NameRef};
 
+/// What the audit trail says of a user the configuration does not have. The
+/// text the client sent is not written: people type passwords where their name
+/// goes.
+pub const UNKNOWN_USER: &str = "(unknown)";
+
 /// How a certificate was enrolled.
 pub enum Enrolment {
     /// This certificate and no other: the SHA-256 of its DER encoding.

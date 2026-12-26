@@ -162,11 +162,11 @@ pub(crate) const JOURNAL_DUE_ALL_TENANTS: &str =
     journal_entry!("due_at <= clock_timestamp() ORDER BY due_at, seq LIMIT $1::bigint");
 
 pub(crate) const INSERT_AUDIT: &str = "\
-    INSERT INTO audit (tenant, request, client, operation, object_id, outcome) \
-    VALUES ($1, $2, $3, $4, $5, $6)";
+    INSERT INTO audit (tenant, request, client, operation, object_id, outcome, user_name) \
+    VALUES ($1, $2, $3, $4, $5, $6, $7)";
 
 pub(crate) const SELECT_AUDIT: &str = "\
-    SELECT at, request, client, operation, object_id, outcome \
+    SELECT at, request, client, operation, object_id, outcome, user_name \
     FROM audit WHERE tenant = $1 AND object_id = $2 ORDER BY seq";
 
 #[cfg(test)]

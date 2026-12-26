@@ -173,7 +173,7 @@ fn an_undo_that_is_not_saved_leaves_the_items_done_and_says_so() {
         after: lab.stored(&id),
     }];
     lab.activate(&id).unwrap();
-    let refused = lab.core.undo("lab", RequestId([0; 16]), &steps);
+    let refused = lab.core.undo("lab", None, RequestId([0; 16]), &steps);
     assert!(refused.is_err());
     assert_eq!(lab.state(&id), State::Active);
     lab.settled();

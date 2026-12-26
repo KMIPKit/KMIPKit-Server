@@ -70,9 +70,11 @@ They are in one schema of a database, `kmipkit` unless told. The file
 [`0001_catalogue.sql`](../server/kmipkit-server-postgres/migrations/0001_catalogue.sql)
 has them with their comments,
 [`0002_search.sql`](../server/kmipkit-server-postgres/migrations/0002_search.sql)
-what a search needs, and
+what a search needs,
 [`0003_names.sql`](../server/kmipkit-server-postgres/migrations/0003_names.sql)
-the names.
+the names, and
+[`0004_audit_user.sql`](../server/kmipkit-server-postgres/migrations/0004_audit_user.sql)
+the user of an audit line.
 
 | Table | What it holds |
 |---|---|
@@ -81,7 +83,7 @@ the names.
 | `attributes` | One row per value of an attribute: its name, the whole value as the core encodes it, and what a search compares, a text or a number |
 | `names` | One row per name of an object that is not destroyed: the tenant, the SHA-256 of the text, and the object. The tenant and the hash are its primary key, which is what makes a name unique. The text itself is in `attributes` |
 | `journal` | One row per operation that changes something in the backend: the object, the kind, the phase (`open`, `done`, `failed`, `undone`), the attempts, the last error, when it was opened and when it is due |
-| `audit` | One row per line: when, the number of the request, the tenant, the client, the operation, the object and the outcome. Rows are added and never changed |
+| `audit` | One row per line: when, the number of the request, the tenant, the client, the user of KMIP if it gave one ([decision 0062](decisions/0062-the-identity-of-the-clients.md)), the operation, the object and the outcome. Rows are added and never changed |
 | `schema_migrations` | Which schema changes have been applied |
 
 - **The identifier of an object is unique in the whole catalogue**,

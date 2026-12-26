@@ -412,6 +412,9 @@ impl Transaction for PgTransaction<'_> {
                 if let Some(client_name) = &line.client {
                     name("the client of an audit line", client_name)?;
                 }
+                if let Some(user) = &line.user {
+                    name("the user of an audit line", user)?;
+                }
                 name("the operation of an audit line", &line.operation)?;
                 if let Some(object) = &line.object {
                     name("the identifier of the object", &object.0)?;
@@ -432,6 +435,7 @@ impl Transaction for PgTransaction<'_> {
                         &line.operation,
                         &object,
                         &line.outcome,
+                        &line.user,
                     ],
                 );
                 added.map_err(error)?;
@@ -458,6 +462,7 @@ impl Transaction for PgTransaction<'_> {
                         operation: get(row, 3)?,
                         object: get::<Option<String>>(row, 4)?.map(ObjectId),
                         outcome: get(row, 5)?,
+                        user: get(row, 6)?,
                     },
                 })
             };

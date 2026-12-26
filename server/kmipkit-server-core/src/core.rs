@@ -500,6 +500,7 @@ impl Operations for Core {
         self.audit_line(&AuditLine {
             request: call.request,
             client: Some(call.client.to_owned()),
+            user: call.user.map(str::to_owned),
             operation: call.item.operation.to_string(),
             object: None,
             outcome: Some(outcome(refused)),
@@ -510,8 +511,14 @@ impl Operations for Core {
         self.can_undo(operation)
     }
 
-    fn undo(&self, client: &str, request: RequestId, steps: &[Step]) -> Result<(), Refusal> {
-        self.undo_steps(client, request, steps)
+    fn undo(
+        &self,
+        client: &str,
+        user: Option<&str>,
+        request: RequestId,
+        steps: &[Step],
+    ) -> Result<(), Refusal> {
+        self.undo_steps(client, user, request, steps)
     }
 }
 

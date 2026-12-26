@@ -78,6 +78,7 @@ pub(super) struct Asked<'a> {
     /// The same number as the door logs it.
     correlation: &'a str,
     identity: &'a Client,
+    user: Option<&'a str>,
     /// The operation, as the audit trail names it.
     operation: String,
 }
@@ -88,6 +89,7 @@ impl<'a> Asked<'a> {
             request: call.request,
             correlation: call.correlation,
             identity: call.identity,
+            user: call.user,
             operation: call.item.operation.to_string(),
         }
     }
@@ -98,6 +100,7 @@ impl<'a> Asked<'a> {
         AuditLine {
             request: self.request,
             client: Some(self.identity.name.clone()),
+            user: self.user.map(str::to_owned),
             operation: self.operation.clone(),
             object: Some(object.clone()),
             outcome,
@@ -1014,6 +1017,7 @@ fn own_line(request: RequestId, entry: &JournalEntry, outcome: &str) -> AuditLin
     AuditLine {
         request,
         client: None,
+        user: None,
         operation: format!("journal: {:?}", entry.kind),
         object: Some(entry.object.clone()),
         outcome: Some(outcome.to_owned()),
