@@ -1,0 +1,155 @@
+# Checking the audit trail
+
+For whoever has to know whether the audit trail is what the server wrote. What
+goes in a line, and when, is in [`journal.md`](journal.md#the-audit-trail);
+why the chain is as it is, in
+[decision 0063](decisions/0063-the-chain-of-the-audit-trail.md).
+
+## What it shows, and what it does not
+
+Each line has a hash of all its fields, and its place in a chain: 1, 2, 3...
+with the hash of the line before in its own. A line that is changed, taken
+out, put in or moved does not fit.
+
+**Whoever can write the catalogue can make the whole chain again**, with
+SHA-256 and this page, and it will fit. Two things are against that:
+
+| | What it takes to deceive it |
+|---|---|
+| Nothing but the chain | Writing in the database, and some care |
+| **A key** (`audit.key_file`): the hashes are HMAC-SHA-256 | The key too, which is in a file of the server and never in the database. The administrator of the machine can read it |
+| **The lines sent out** (`audit.send_to`) | Writing where they were sent too. It protects as much as that place is out of reach of who administers the server: a file on the same machine is not, until something takes it elsewhere |
+
+What none of them shows:
+
+- **The last second.** A line is saved with what it tells of, and gets its
+  place about a second later, or when the server is started again if it
+  falls. Who takes a line out of the database before that leaves no trace.
+  Who changes one is found if there is a key.
+- **The end of the chain, without the lines sent out.** If somebody takes the
+  last lines and also corrects the row that says where the chain ends, what is
+  left fits.
+- **What the server was made to do.** Who controls the machine can ask the
+  server for things, and its lines will be true.
+- What came before the chain. The lines of a catalogue older than it entered
+  it as they were that day.
+
+## To check it
+
+```console
+$ kmipkit-server audit verify server.yaml /var/log/kmipkit/audit.jsonl
+the chain fits: 48213 lines, and its last hash is 9c1f…
+0 more lines wait for their place in it
+what was sent out fits: lines 1 to 48213, and the server sent up to 48213
+```
+
+- It reads the whole chain, a thousand lines at a time, and **stops at the
+  first line that does not fit**. The server may be running.
+- It changes nothing, and starts no server. Of the configuration file it reads
+  the blocks `catalogue` and `audit`: the auditor may have a file with those
+  two alone, and a role of PostgreSQL that only reads:
+
+  ```sql
+  GRANT USAGE ON SCHEMA kmipkit TO auditor;
+  GRANT SELECT ON kmipkit.audit, kmipkit.audit_chain, kmipkit.schema_migrations TO auditor;
+  ```
+
+  If the chain has a key, the auditor needs it, and who has it can also make
+  hashes with it.
+- After the configuration file go the files that were sent out, from the
+  oldest to the newest: some or all. Their lines must follow one another. With
+  no file, only the chain is checked.
+- **Write down how many lines there were and the last hash.** The next time,
+  the line at that place must have it. It is the smallest thing that can be
+  kept outside.
+
+| It ends with | It means |
+|---|---|
+| 0 | Everything fits |
+| 1 | The configuration file has a mistake |
+| 2 | The command is not written so |
+| 3 | **Broken**: the message names the first line that does not fit |
+| 4 | It could not be read: the database, a file, or the key is another. Nobody knows whether it is broken |
+
+| What a broken chain says | What happened |
+|---|---|
+| `was changed` | A field of the line, or its hash, is not the one it was written with. Or the server did not write the line |
+| `is missing` | It was taken out |
+| `is missing, and all after it` | The end was cut |
+| `is repeated` | A line was put in at a place that was taken |
+| `is out of order` | The line is whole and does not follow the one before: lines were moved, or taken out and the rest numbered again |
+| `is not the one the server ended the chain with` | The chain, or the row that says where it ends, was written again |
+| `was sent out and is not in the catalogue` | The end was cut, and the chain made to match |
+| `is not the one that was sent out` | The line was changed here or in the file |
+| `is not in the files, and … is` | A file is missing, or a line was taken out of one |
+
+A broken chain is not repaired: the server goes on after it, and the check
+goes on finding the same line. Keep a copy of the database and of the files
+before anything else.
+
+## Where the lines are sent
+
+`audit.send_to` is a file or `stdout` ([`configuration.md`](configuration.md)).
+Each line is a JSON object:
+
+| Key | What it is |
+|---|---|
+| `version` | 1: how this object and the hashes are made |
+| `place` | Its place in the chain. **To discard the repeated ones, look at this** |
+| `number` | Its number in the table. Some are left out: a transaction that was not saved had them |
+| `at_microseconds` | When, since 1970-01-01 UTC |
+| `tenant`, `client`, `operation`, `object`, `outcome` | As in the table: `null` is none |
+| `request` | The number of the request, in hexadecimal |
+| `line_hash`, `hash` | The hash of the line, and that of the chain |
+
+- **Each line is sent once or more.** The catalogue keeps up to where they were
+  sent; if the server falls before it writes that down, it sends them again.
+- **If the place takes nothing**, the lines wait in the catalogue and the log
+  has one `ERROR`, and one `INFO` when it is over. The server goes on, unless
+  `audit.refuse_after_seconds` says for how long.
+- **The file** is made for its owner only, written at its end, and saved to the
+  disk before the catalogue is told. It is opened each time, so to rotate it
+  is to move it, and nobody has to be told:
+
+  ```text
+  /var/log/kmipkit/audit.jsonl {
+      daily
+      rotate 400
+      dateext
+      compress
+      delaycompress
+      nocreate
+  }
+  ```
+
+  Never with `copytruncate`, which loses what is written in between. A
+  compressed file is decompressed to compare it.
+- **`stdout`** has these lines and nothing else: the log goes to the standard
+  error. A line counts as sent when the pipe took it, which is before whoever
+  reads it has saved it.
+- One server sends. Two servers on one catalogue send each line once between
+  them, so neither place has them all.
+
+There is no syslog over TLS (RFC 5425): the program that collects the logs of
+the machine can take the file or the standard output there.
+
+## How the hashes are made
+
+For whoever wants to check them with another program. Whole numbers go with
+their most significant byte first; a text is in UTF-8. `H` is SHA-256, or
+HMAC-SHA-256 with the 32 bytes of the key.
+
+```text
+line_hash = H( "KMIPKit-Server audit line 1" 00
+               number            8 bytes
+               at_microseconds   8 bytes
+               request           16 bytes
+               tenant, client, operation, object, outcome:
+                                 00 if there is none; if there is,
+                                 01, its length in 8 bytes, and its text )
+
+hash      = H( "KMIPKit-Server audit chain 1" 00
+               place             8 bytes
+               the hash of the place before, 32 bytes: zeros for the first
+               line_hash         32 bytes )
+```

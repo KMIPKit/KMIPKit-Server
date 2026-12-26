@@ -57,7 +57,9 @@ with.
 
 ## A complete example
 
-Every setting, with its default where it has one.
+Every setting, with its default where it has one. `audit.send_to` and
+`audit.refuse_after_seconds` have none: without them nothing is sent, and
+nothing is refused for it.
 
 ```yaml
 listen:
@@ -120,6 +122,12 @@ locate:
   count_up_to: 10000
   maximum_attributes: 64
 
+audit:
+  # Only for a chain with a key:
+  # key_file: audit.key
+  send_to: audit.jsonl
+  refuse_after_seconds: 300
+
 objects:
   lease_time_seconds: 3600
   max_attributes: 1000
@@ -150,7 +158,7 @@ log_level: info
   The `settings` of a plugin of another maker may have a secret: `run` and
   `validate` warn if any user of the machine can read the file, and go on.
 - **A file with a secret that others can open is refused.** `key_file`,
-  `password_file` and a master key must be files that only their owner can
+  `password_file`, `audit.key_file` and a master key must be files that only their owner can
   read or write (`chmod 600`).
 - **A secret is never written** to the log or to an error. An error about
   the file names the key that is wrong, and never quotes its value.
@@ -437,6 +445,18 @@ settles it ([`journal.md`](journal.md)). The block is optional.
 | `interval_seconds` | 5 | How often the task of the journal runs: it asks the backend how it is, and settles the operations no request answers for any more. From 1 to 86400 |
 | `look_for_seconds` | 300 | After a creation whose outcome nobody knows, how long the task keeps looking for the key in the backend before it decides that none was made. A real server was seen to create a key six seconds after it stopped answering. Shorter, and a key that arrives late stays in the backend with nobody knowing. From 1 to 86400 |
 
+## `audit`: the key of the audit trail, and where it is sent
+
+The lines of the audit trail are a chain, and `kmipkit-server audit verify`
+checks it: [`audit.md`](audit.md) says how, and what each of these protects
+from. The block is optional.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `key_file` | None | A file with the key of the chain, 64 hexadecimal digits, as `openssl rand -hex 32` makes them. Without it, whoever can write in the database can make a chain that fits. **A catalogue keeps for good the key it was first opened with, or none**: with another it does not open. Keep a copy, and not beside those of the catalogue: without it nobody can check the chain |
+| `send_to` | Nowhere | Where each line is sent too: a file, or `stdout`. Send it, or have it taken, to where who administers this server cannot write |
+| `refuse_after_seconds` | Never | For how long the lines may fail to be chained and sent before the server performs nothing more: every operation of a client is *General Failure*, but the ones the server answers of itself, such as *Query*, until the lines are sent again. It needs `send_to`. From 1 to 86400 |
+
 ## `locate`: how much a search answers
 
 A *Locate* never reads the whole catalogue
@@ -508,7 +528,7 @@ server stamps it.
 - `info`: the address, what was refused and why, what *Interop* and *Log*
   were told, and each operation the journal settles.
 - `error`: a backend that is down, a catalogue that fails in the middle
-  of an operation, and a key that may have been left in a backend with
+  of an operation, an audit trail that cannot be chained or sent out, and a key that may have been left in a backend with
   nobody knowing.
 - `debug`: each connection and each request, with its *Server Correlation
   Value* and the *Client Correlation Value* of the client. With a plugin in
@@ -544,7 +564,8 @@ with it.
 
 The task of the journal ends too. If it is in the middle of a call to the
 plugin it waits for that one, `plugin.timeout_seconds` at most, and leaves
-the rest for the next start. So what stops the server must give it the longer
+the rest for the next start. The lines of the audit trail the last requests
+wrote are chained and sent before the server ends. So what stops the server must give it the longer
 of the two times before it kills it: the unit of systemd gives 90 seconds, and
 `deploy/compose.yaml` 45.
 

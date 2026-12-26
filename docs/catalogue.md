@@ -64,6 +64,13 @@ The exact text of the interface is in the code:
 | `audit`, `audit_of_object` | The audit trail |
 | `commit` | Saving all of it |
 
+`Store` has four methods more, apart from any transaction, for the chain of the
+audit trail: `chain_audit` gives their places to the lines that have none,
+`audit_head` and `audit_chained` read it, and `audit_sent` notes up to where it
+was sent out ([`audit.md`](audit.md),
+[decision 0063](decisions/0063-the-chain-of-the-audit-trail.md)). Their
+transactions are not serializable, so no request loses to them.
+
 ## The tables
 
 They are in one schema of a database, `kmipkit` unless told. The file
@@ -72,7 +79,9 @@ has them with their comments,
 [`0002_search.sql`](../server/kmipkit-server-postgres/migrations/0002_search.sql)
 what a search needs, and
 [`0003_names.sql`](../server/kmipkit-server-postgres/migrations/0003_names.sql)
-the names.
+the names, and
+[`0005_audit_chain.sql`](../server/kmipkit-server-postgres/migrations/0005_audit_chain.sql)
+the chain of the audit trail.
 
 | Table | What it holds |
 |---|---|
@@ -81,7 +90,8 @@ the names.
 | `attributes` | One row per value of an attribute: its name, the whole value as the core encodes it, and what a search compares, a text or a number |
 | `names` | One row per name of an object that is not destroyed: the tenant, the SHA-256 of the text, and the object. The tenant and the hash are its primary key, which is what makes a name unique. The text itself is in `attributes` |
 | `journal` | One row per operation that changes something in the backend: the object, the kind, the phase (`open`, `done`, `failed`, `undone`), the attempts, the last error, when it was opened and when it is due |
-| `audit` | One row per line: when, the number of the request, the tenant, the client, the operation, the object and the outcome. Rows are added and never changed |
+| `audit` | One row per line: when, the number of the request, the tenant, the client, the operation, the object, the outcome, and its hash. Rows are added, and changed once: a moment later each gets its place in the chain and the hash of the chain there |
+| `audit_chain` | One row: where the chain ends, up to where it was sent out, and which key it was begun with, told by a hash that says nothing of the key |
 | `schema_migrations` | Which schema changes have been applied |
 
 - **The identifier of an object is unique in the whole catalogue**,
@@ -173,8 +183,8 @@ what and why (`Invalid`). Nothing is cut or changed.
 
 | Value | Stored | Refused |
 |---|---|---|
-| Identifier, tenant, owner, client, operation, name of an attribute | Any Unicode, from 1 to 1024 bytes | Empty, longer, or with the character U+0000 |
-| Text a search compares, error of the journal, outcome of an audit line | Any Unicode, up to 64 MiB | Longer, or with U+0000 |
+| Identifier, tenant, owner, client, operation, name of an attribute, outcome of an audit line | Any Unicode, from 1 to 1024 bytes | Empty, longer, or with the character U+0000 |
+| Text a search compares, error of the journal | Any Unicode, up to 64 MiB | Longer, or with U+0000 |
 | Value of an attribute, public part | Any bytes, up to 64 MiB | Longer |
 | Number a search compares, a date among them | Any 64-bit number | Nothing |
 | Reference of a key | From 1 byte to 64 KiB, as the contract says | Empty, or longer |
@@ -274,5 +284,7 @@ With the feature `testing`:
 - No limit to how long a request may keep the database: each statement has one
   (`catalogue.statement_timeout_seconds`), and a request may have 64 items.
 - No certificate of its own for the server to show PostgreSQL.
-- Nothing stops who administers the database from changing a row, the
-  audit trail included.
+- Nothing stops who administers the database from changing a row. In the audit
+  trail it can be found ([`audit.md`](audit.md)); in the other tables it
+  cannot.
+- The audit trail only grows: a line that is taken out breaks its chain.

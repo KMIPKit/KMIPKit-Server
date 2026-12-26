@@ -97,6 +97,9 @@ fn json(line: &Chained) -> Value {
 pub struct Trail<'a> {
     store: &'a dyn Store,
     outside: Option<Outside>,
+    /// The last line this server sent: its place and its hash. In memory,
+    /// where who writes in the catalogue does not reach.
+    last: Option<(u64, [u8; 32])>,
     /// Why the last pass failed: said once, and not every second.
     failure: Option<String>,
 }
@@ -106,6 +109,7 @@ impl<'a> Trail<'a> {
         Trail {
             store,
             outside,
+            last: None,
             failure: None,
         }
     }
@@ -141,21 +145,34 @@ impl<'a> Trail<'a> {
         }
     }
 
-    fn piece(&self) -> Result<bool, String> {
+    fn piece(&mut self) -> Result<bool, String> {
         let said = |error: StoreError| error.to_string();
         let chained = self.store.chain_audit(PIECE).map_err(said)?;
         let Some(outside) = &self.outside else {
             return Ok(chained == PIECE);
         };
-        let head = self.store.audit_head().map_err(said)?;
-        if head.sent > head.place {
-            return Err(format!(
-                "its chain ends at line {} and line {} was sent out: somebody cut it",
-                head.place, head.sent
-            ));
-        }
-        let lines = self.store.audit_chained((head.sent, i64::MAX), PIECE);
-        let lines = lines.map_err(said)?;
+        // From the last that was sent, which must be there still, and be the
+        // same: somebody may have cut the chain and let it grow again.
+        let sent = self.store.audit_head().map_err(said)?.sent;
+        let after = (sent.saturating_sub(1), i64::MAX);
+        let lines = self.store.audit_chained(after, PIECE).map_err(said)?;
+        let lines = match lines.split_first() {
+            _ if sent == 0 => &lines[..],
+            Some((first, new))
+                if first.place == sent
+                    && self
+                        .last
+                        .is_none_or(|last| last.0 != sent || last.1 == first.hash) =>
+            {
+                new
+            }
+            _ => {
+                return Err(format!(
+                    "line {sent} was sent out, and the one of the catalogue is not there or is \
+                     another: somebody wrote in the audit trail"
+                ));
+            }
+        };
         let Some(last) = lines.last() else {
             return Ok(chained == PIECE);
         };
@@ -168,8 +185,9 @@ impl<'a> Trail<'a> {
             .map_err(|error| format!("it cannot be sent out: {error}"))?;
         // Cut here, they are sent again: at least once, and the place of each
         // says which it is.
+        self.last = Some((last.place, last.hash));
         self.store.audit_sent(last.place).map_err(said)?;
-        Ok(chained == PIECE || lines.len() == PIECE as usize)
+        Ok(true)
     }
 }
 
@@ -483,7 +501,22 @@ mod tests {
         // The server finds it too, the next time it sends something.
         let mut trail = lab.trail();
         trail.pass(|| ());
-        assert!(trail.failure.unwrap().contains("somebody cut it"));
+        let failure = trail.failure.unwrap();
+        assert!(failure.starts_with("line 6 was sent out"), "{failure}");
+
+        // And one that is running, when the chain has grown again.
+        let lab = Lab::new();
+        let mut trail = lab.trail();
+        lab.write(6);
+        trail.pass(|| ());
+        lab.sql(
+            "DELETE FROM audit WHERE place > 4; UPDATE audit_chain \
+             SET place = 4, hash = (SELECT hash FROM audit WHERE audit.place = 4)",
+        );
+        lab.write(5);
+        trail.pass(|| ());
+        let failure = trail.failure.unwrap();
+        assert!(failure.starts_with("line 6 was sent out"), "{failure}");
 
         // The second line changed, and all the hashes made again.
         let lab = Lab::new();
@@ -517,6 +550,7 @@ mod tests {
         let mut trail = lab.trail();
         while trail.pass(|| ()) {}
         assert_eq!(trail.failure, None);
+        assert_eq!(lab.store.audit_head().unwrap().sent, 2250);
         assert_eq!(lab.chain(), Ok(2250));
         assert_eq!(lab.compare(&["audit"]), Ok((1, 2250, 0)));
     }

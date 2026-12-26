@@ -48,3 +48,4 @@ record supersedes the old one and both stay.
 | [0042](0042-the-endurance-part-of-the-checker.md) | The endurance part of the checker | Accepted |
 | [0050](0050-what-is-left-of-a-pair-in-a-token.md) | What is left of a pair in a token | Accepted |
 | [0060](0060-how-much-an-object-and-an-answer-may-take.md) | How much an object and an answer may take | Accepted |
+| [0063](0063-the-chain-of-the-audit-trail.md) | The chain of the audit trail | Accepted |
