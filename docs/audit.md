@@ -85,8 +85,10 @@ what was sent out fits: lines 1 to 48213, and the server sent up to 48213
 
 **A database restored from a copy is broken too**, against the files: the lines
 written after the copy are in the files alone. The check cannot tell that from
-somebody who cut the end. The server sees it too if the copy has forgotten less
-than what was sent, and what it sends after has places that were used.
+somebody who cut the end. **The server does not notice when it starts**: up to
+where it sent is in the same database, and went back with it. It goes on, and
+sends lines with places that the files already have. So compare with the files
+after a copy is restored, and begin a new file.
 
 A broken chain is not repaired: the server goes on after it, and the check
 goes on finding the same line. Keep a copy of the database and of the files
