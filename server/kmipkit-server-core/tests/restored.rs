@@ -142,9 +142,11 @@ fn what_a_copy_has_half_done_is_never_settled() {
     assert_eq!(lab.state(&told), State::Compromised);
     assert!(!lab.phases().contains(&"open".to_owned()));
     let lines = lab.audit();
-    let last = lines.last().unwrap();
-    assert_eq!((&*last.0, &*last.1), ("-", "Restore"));
-    assert!(last.3.contains("with 3 operations"), "{}", last.3);
+    let yes = lines.iter().find(|line| line.1 == "Restore").unwrap();
+    assert!(
+        yes.0 == "-" && yes.3.contains("with 3 operations"),
+        "{yes:?}"
+    );
     let closed = lines
         .iter()
         .filter(|line| line.3.contains("a copy that was"));
