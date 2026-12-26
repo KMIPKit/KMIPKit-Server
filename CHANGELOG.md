@@ -585,3 +585,6 @@ released yet.
     cryptography, as a GCM tag that does not verify is. It was an internal error.
   - A PIN its user has to change before it is good for anything stops the
     server when it starts, with the reason. Every call failed instead.
+  - It does not ask the token for a PSS signature with a salt of 0 bytes: the
+    answer is *Unsupported Cryptographic Parameters*. One that somebody else
+    made is verified as before.
