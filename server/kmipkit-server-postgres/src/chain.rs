@@ -1,0 +1,195 @@
+//! The chain of the audit trail on PostgreSQL. What is hashed is of the
+//! core (`kmipkit_server_core::store::chain`).
+
+use std::time::SystemTime;
+
+use kmipkit_server_core::store::chain::{AuditHead, AuditKey, Chained};
+use kmipkit_server_core::store::{AuditLine, Audited, ObjectId, RequestId, StoreError};
+use postgres::{Client, GenericClient, Row};
+
+use crate::config::unavailable;
+use crate::sql;
+use crate::store::{error, get, shape, unsigned};
+
+/// How many of the lines a catalogue already has are read at once.
+const PIECE: i64 = 1000;
+
+/// Adds lines, each with its hash: checked already.
+pub(crate) fn add(
+    client: &mut Client,
+    key: &AuditKey,
+    tenant: &str,
+    lines: &[AuditLine],
+) -> Result<(), StoreError> {
+    // The number and the time of each are in its hash, so they are asked for
+    // before it is written.
+    let count = i64::try_from(lines.len()).map_err(|_| shape())?;
+    let stamps = client.query(sql::AUDIT_STAMPS_ALL_TENANTS, &[&count]);
+    let (mut numbers, mut times, mut hashes) = (Vec::new(), Vec::new(), Vec::new());
+    for (row, line) in stamps.map_err(error)?.iter().zip(lines) {
+        let (number, at) = (get::<i64>(row, 0)?, get::<SystemTime>(row, 1)?);
+        let line = line.clone();
+        hashes.push(key.line(number, tenant, &Audited { at, line })?.to_vec());
+        numbers.push(number);
+        times.push(at);
+    }
+    let requests: Vec<&[u8]> = lines.iter().map(|line| &line.request.0[..]).collect();
+    let clients: Vec<_> = lines.iter().map(|line| line.client.as_deref()).collect();
+    let operations: Vec<_> = lines.iter().map(|line| &*line.operation).collect();
+    let objects = lines.iter().map(|line| line.object.as_ref());
+    let objects: Vec<_> = objects.map(|object| object.map(|id| &*id.0)).collect();
+    let outcomes: Vec<_> = lines.iter().map(|line| line.outcome.as_deref()).collect();
+    let added = client.execute(
+        sql::INSERT_AUDIT,
+        &[
+            &tenant,
+            &numbers,
+            &times,
+            &requests,
+            &clients,
+            &operations,
+            &objects,
+            &outcomes,
+            &hashes,
+        ],
+    );
+    match added.map_err(error)? {
+        added if added == lines.len() as u64 => Ok(()),
+        _ => Err(shape()),
+    }
+}
+
+/// The first columns of a line, as [`sql`] always asks for them.
+pub(crate) fn audited(row: &Row) -> Result<Audited, StoreError> {
+    let request: Vec<u8> = get(row, 1)?;
+    Ok(Audited {
+        at: get(row, 0)?,
+        line: AuditLine {
+            request: RequestId(request.try_into().map_err(|_| shape())?),
+            client: get(row, 2)?,
+            operation: get(row, 3)?,
+            object: get::<Option<String>>(row, 4)?.map(ObjectId),
+            outcome: get(row, 5)?,
+        },
+    })
+}
+
+fn hash(row: &Row, column: usize) -> Result<[u8; 32], StoreError> {
+    let hash: Vec<u8> = get(row, column)?;
+    hash.try_into().map_err(|_| shape())
+}
+
+/// Gives its place to the lines that wait for it. In a transaction that is
+/// not serializable: what it reads once it has the lock is what the one
+/// before it saved.
+pub(crate) fn place(client: &mut Client, key: &AuditKey, most: u32) -> Result<u32, StoreError> {
+    let head = client.query_one(sql::CHAIN_LOCK_ALL_TENANTS, &[]);
+    let head = head.map_err(error)?;
+    let (mut last, mut before) = (unsigned(get(&head, 0)?)?, hash(&head, 1)?);
+    let waiting = client.query(sql::CHAIN_WAITING_ALL_TENANTS, &[&i64::from(most)]);
+    let waiting = waiting.map_err(error)?;
+    if waiting.is_empty() {
+        return Ok(0);
+    }
+    let (mut numbers, mut places, mut hashes) = (Vec::new(), Vec::new(), Vec::new());
+    for row in &waiting {
+        last += 1;
+        before = key.link(last, &before, &hash(row, 1)?)?;
+        numbers.push(get::<i64>(row, 0)?);
+        places.push(last as i64);
+        hashes.push(before.to_vec());
+    }
+    let placed = client.execute(sql::CHAIN_PLACE_ALL_TENANTS, &[&numbers, &places, &hashes]);
+    if placed.map_err(error)? != waiting.len() as u64 {
+        return Err(shape());
+    }
+    let moved = client.execute(
+        sql::CHAIN_END_ALL_TENANTS,
+        &[&(last as i64), &before.as_slice()],
+    );
+    moved.map_err(error)?;
+    Ok(waiting.len() as u32)
+}
+
+pub(crate) fn head(client: &mut Client) -> Result<AuditHead, StoreError> {
+    let row = client.query_one(sql::CHAIN_HEAD_ALL_TENANTS, &[]);
+    let row = row.map_err(error)?;
+    Ok(AuditHead {
+        place: unsigned(get(&row, 0)?)?,
+        hash: hash(&row, 1)?,
+        sent: unsigned(get(&row, 2)?)?,
+        waiting: unsigned(get(&row, 3)?)?,
+    })
+}
+
+pub(crate) fn chained(
+    client: &mut Client,
+    (place, number): (u64, i64),
+    most: u32,
+) -> Result<Vec<Chained>, StoreError> {
+    let place = i64::try_from(place).unwrap_or(i64::MAX);
+    let rows = client.query(
+        sql::CHAIN_LINES_ALL_TENANTS,
+        &[&place, &number, &i64::from(most)],
+    );
+    let line = |row: &Row| {
+        Ok(Chained {
+            audited: audited(row)?,
+            number: get(row, 6)?,
+            tenant: get(row, 7)?,
+            place: unsigned(get(row, 8)?)?,
+            line_hash: hash(row, 9)?,
+            hash: hash(row, 10)?,
+        })
+    };
+    rows.map_err(error)?.iter().map(line).collect()
+}
+
+pub(crate) fn sent(client: &mut Client, place: u64) -> Result<(), StoreError> {
+    let place = i64::try_from(place).map_err(|_| shape())?;
+    let noted = client.execute(sql::CHAIN_SENT_ALL_TENANTS, &[&place]);
+    noted.map(drop).map_err(error)
+}
+
+/// The part of the schema change that needs the key: the hash of the lines
+/// that are there, and which key the chain is begun with.
+pub(crate) fn begin(client: &mut impl GenericClient, key: &AuditKey) -> Result<(), StoreError> {
+    let mut last = i64::MIN;
+    loop {
+        let rows = client.query(sql::CHAIN_UNHASHED_ALL_TENANTS, &[&last, &PIECE]);
+        let rows = rows.map_err(unavailable)?;
+        let (mut numbers, mut hashes) = (Vec::new(), Vec::new());
+        for row in &rows {
+            let (number, tenant): (i64, String) = (get(row, 6)?, get(row, 7)?);
+            hashes.push(key.line(number, &tenant, &audited(row)?)?.to_vec());
+            numbers.push(number);
+        }
+        let Some(number) = numbers.last() else {
+            break;
+        };
+        last = *number;
+        let hashed = client.execute(sql::CHAIN_HASHED_ALL_TENANTS, &[&numbers, &hashes]);
+        hashed.map_err(unavailable)?;
+    }
+    let check = key.check()?;
+    let begun = client.execute(sql::CHAIN_BEGUN_ALL_TENANTS, &[&check.as_slice()]);
+    begun.map_err(unavailable)?;
+    client
+        .batch_execute(sql::CHAIN_CLOSED_ALL_TENANTS)
+        .map_err(unavailable)
+}
+
+/// Refuses a key that is not the one the chain was begun with.
+pub(crate) fn check_key(client: &mut Client, key: &AuditKey) -> Result<(), StoreError> {
+    let row = client.query_one(sql::CHAIN_KEY_ALL_TENANTS, &[]);
+    if hash(&row.map_err(unavailable)?, 0)? == key.check()? {
+        return Ok(());
+    }
+    let given = match key.is_there() {
+        true => "begun with another key, or with none",
+        false => "begun with a key, and none is given",
+    };
+    Err(StoreError::Invalid(format!(
+        "the key of the audit trail: the chain of this catalogue was {given}"
+    )))
+}

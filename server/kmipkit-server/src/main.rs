@@ -32,6 +32,7 @@ use kmipkit_server_postgres::PgStore;
 use crate::config::Config;
 use crate::lab::Lab;
 
+mod audit;
 mod config;
 mod lab;
 mod plugin;
@@ -60,6 +61,7 @@ fn main() -> ExitCode {
         ["check-plugin", file, asked @ ..] => check_asked(asked)
             .and_then(|(json, endurance)| check_plugin(Path::new(file), json, endurance)),
         ["validate", file] => config::load(Path::new(file)).map(|_| println!("{file}: valid")),
+        ["audit", "verify", file, sent @ ..] => return audit::verify(Path::new(file), sent),
         ["create-master-key", file] => create_master_key(file),
         _ => {
             eprintln!("usage: kmipkit-server run <configuration file>");
@@ -69,6 +71,7 @@ fn main() -> ExitCode {
             eprintln!("       kmipkit-server health <address and port>");
             eprintln!("       kmipkit-server check-plugin <file with the block plugin>");
             eprintln!("           [--json <file for the report>] [--endurance <seconds>]");
+            eprintln!("       kmipkit-server audit verify <configuration file> [<sent file>...]");
             return ExitCode::from(2);
         }
     };
@@ -206,6 +209,7 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
     };
     let catalogue = PgStore::open(&config.catalogue, &owner)
         .map_err(|error| format!("the catalogue: {error}"))?;
+    let catalogue = Arc::new(catalogue);
     let backend = plugin::open(&*plugin, &config.plugin.settings)
         .map_err(|error| format!("the plugin {name}: {error}"))?;
     let gate = Gate::new(backend);
@@ -217,7 +221,11 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
              until it is back"
         ),
     }
-    let core = Arc::new(Core::new(Box::new(catalogue), gate, config.core));
+    let core = Arc::new(Core::new(
+        Box::new(Arc::clone(&catalogue)),
+        gate,
+        config.core,
+    ));
 
     let permissions = Box::new(config.permissions);
     let operations = Box::new(Arc::clone(&core));
@@ -227,12 +235,18 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
         log::warn!("the lab was asked to listen beyond this machine: {address}");
     }
     log::info!("listening on {address}");
+    let mut trail = audit::Trail::new(&*catalogue, config.audit);
     std::thread::scope(|scope| {
         // The task of the journal: what an earlier run left half done is
         // settled now, and what this one leaves, every few seconds.
         scope.spawn(|| core.run(&stop));
+        // That of the audit trail: the chain, and sending it out.
+        let trail = scope.spawn(|| trail.run(&stop, || core.audit_is_sent()));
         door.run(&stop);
+        trail.thread().unpark();
     });
+    // What the last requests wrote.
+    trail.pass(|| ());
     log::info!("stopped");
     Ok(())
 }

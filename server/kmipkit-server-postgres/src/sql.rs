@@ -161,13 +161,78 @@ pub(crate) const JOURNAL_OPEN_ON: &str = journal_entry!("tenant = $1 AND object_
 pub(crate) const JOURNAL_DUE_ALL_TENANTS: &str =
     journal_entry!("due_at <= clock_timestamp() ORDER BY due_at, seq LIMIT $1::bigint");
 
-pub(crate) const INSERT_AUDIT: &str = "\
-    INSERT INTO audit (tenant, request, client, operation, object_id, outcome) \
-    VALUES ($1, $2, $3, $4, $5, $6)";
+/// The numbers and the times of some new lines, in order.
+pub(crate) const AUDIT_STAMPS_ALL_TENANTS: &str = "\
+    SELECT nextval(pg_get_serial_sequence('audit', 'seq')::regclass), clock_timestamp() \
+    FROM generate_series(1, $1::bigint)";
 
-pub(crate) const SELECT_AUDIT: &str = "\
-    SELECT at, request, client, operation, object_id, outcome \
-    FROM audit WHERE tenant = $1 AND object_id = $2 ORDER BY seq";
+pub(crate) const INSERT_AUDIT: &str = "\
+    INSERT INTO audit \
+        (tenant, seq, at, request, client, operation, object_id, outcome, line_hash) \
+    OVERRIDING SYSTEM VALUE \
+    SELECT $1::text, line.* FROM unnest($2::bigint[], $3::timestamptz[], $4::bytea[], \
+        $5::text[], $6::text[], $7::text[], $8::text[], $9::bytea[]) AS line";
+
+/// The columns of a line, in the order `chain::audited` reads them.
+macro_rules! audit_line {
+    ($rest:literal) => {
+        concat!(
+            "SELECT at, request, client, operation, object_id, outcome, seq, tenant",
+            $rest
+        )
+    };
+}
+
+pub(crate) const SELECT_AUDIT: &str =
+    audit_line!(" FROM audit WHERE tenant = $1 AND object_id = $2 ORDER BY seq");
+
+// The chain of the audit trail. Its transactions are not serializable: they
+// take the lock of the one row of `audit_chain`, and a request that writes
+// lines meanwhile is not told it lost to them.
+
+pub(crate) const BEGIN_CHAIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
+pub(crate) const CHAIN_LOCK_ALL_TENANTS: &str = "SELECT place, hash FROM audit_chain FOR UPDATE";
+
+pub(crate) const CHAIN_WAITING_ALL_TENANTS: &str =
+    "SELECT seq, line_hash FROM audit WHERE place IS NULL ORDER BY seq LIMIT $1::bigint";
+
+pub(crate) const CHAIN_PLACE_ALL_TENANTS: &str = "\
+    UPDATE audit SET place = line.place, hash = line.hash \
+    FROM unnest($1::bigint[], $2::bigint[], $3::bytea[]) AS line (seq, place, hash) \
+    WHERE audit.seq = line.seq AND audit.place IS NULL";
+
+pub(crate) const CHAIN_END_ALL_TENANTS: &str = "UPDATE audit_chain SET place = $1, hash = $2";
+
+pub(crate) const CHAIN_HEAD_ALL_TENANTS: &str = "\
+    SELECT place, hash, sent, (SELECT count(*) FROM audit WHERE audit.place IS NULL) \
+    FROM audit_chain";
+
+pub(crate) const CHAIN_LINES_ALL_TENANTS: &str = audit_line!(
+    ", place, line_hash, hash FROM audit \
+     WHERE place IS NOT NULL AND place >= $1::bigint AND (place, seq) > ($1::bigint, $2::bigint) \
+     ORDER BY place, seq LIMIT $3::bigint"
+);
+
+pub(crate) const CHAIN_SENT_ALL_TENANTS: &str =
+    "UPDATE audit_chain SET sent = greatest(sent, $1::bigint)";
+
+pub(crate) const CHAIN_KEY_ALL_TENANTS: &str = "SELECT key_check FROM audit_chain";
+
+// Of the schema change that begins the chain.
+
+pub(crate) const CHAIN_UNHASHED_ALL_TENANTS: &str =
+    audit_line!(" FROM audit WHERE seq > $1::bigint ORDER BY seq LIMIT $2::bigint");
+
+pub(crate) const CHAIN_HASHED_ALL_TENANTS: &str = "\
+    UPDATE audit SET line_hash = line.hash \
+    FROM unnest($1::bigint[], $2::bytea[]) AS line (seq, hash) WHERE audit.seq = line.seq";
+
+pub(crate) const CHAIN_BEGUN_ALL_TENANTS: &str = "UPDATE audit_chain SET key_check = $1";
+
+pub(crate) const CHAIN_CLOSED_ALL_TENANTS: &str = "\
+    ALTER TABLE audit ALTER COLUMN line_hash SET NOT NULL; \
+    ALTER TABLE audit_chain ALTER COLUMN key_check SET NOT NULL";
 
 #[cfg(test)]
 mod tests {
@@ -195,31 +260,37 @@ mod tests {
         let mut all_tenants = Vec::new();
         for (name, text) in statements {
             let names_it = text.contains("tenant = $1")
-                || (text.contains("(tenant, ") && text.contains("VALUES ($1, "));
+                || (text.contains("(tenant, ")
+                    && (text.contains("VALUES ($1, ") || text.contains("SELECT $1::text, ")));
             // Parts of the search, which follow one that names it.
             let part = name.starts_with("FIND_") && name != "FIND_ATTRIBUTE";
             if name.ends_with("ALL_TENANTS") {
                 all_tenants.push(name);
                 assert!(!text.contains("tenant = "), "{name} is not for all tenants");
-            } else if name != "BEGIN" && !part {
+            } else if !name.starts_with("BEGIN") && !part {
                 assert!(
                     names_it,
                     "{name} does not name the tenant as its first parameter"
                 );
             }
         }
-        assert_eq!(all_tenants, ["JOURNAL_DUE_ALL_TENANTS"]);
+        // Those of the chain, which is of the server.
+        all_tenants.retain(|name| !name.starts_with("CHAIN_"));
+        assert_eq!(
+            all_tenants,
+            ["JOURNAL_DUE_ALL_TENANTS", "AUDIT_STAMPS_ALL_TENANTS"]
+        );
     }
 
     /// The statements of requests are here, where the test above reads
     /// them, and are not written from values anywhere else.
     #[test]
     fn requests_have_no_statement_outside_this_file() {
-        let store = include_str!("store.rs");
+        let store = concat!(include_str!("store.rs"), include_str!("chain.rs"));
         for word in ["SELECT ", "INSERT ", "UPDATE ", "DELETE "] {
             assert!(
                 !store.contains(word),
-                "store.rs has {word:?}: a statement belongs in sql.rs, as a constant"
+                "store.rs or chain.rs has {word:?}: a statement belongs in sql.rs, as a constant"
             );
         }
     }

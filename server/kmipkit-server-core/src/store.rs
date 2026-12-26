@@ -63,10 +63,13 @@ pub use kmipkit_plugin::{KeyClass, KeyRef, ObjectId, RequestId};
 
 #[cfg(feature = "testing")]
 pub mod battery;
+pub mod chain;
 #[cfg(feature = "testing")]
 mod failing;
 #[cfg(feature = "testing")]
 pub use failing::FailingStore;
+
+use chain::{AuditHead, Chained};
 
 /// The name of the attribute whose texts no two objects of a tenant share
 /// (rule 7): the one the specification gives the attribute *Name* (KMIP
@@ -79,6 +82,30 @@ pub trait Store: Send + Sync {
     /// Starts a change. Reading goes through a transaction too: what it
     /// reads is one moment of the catalogue.
     fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError>;
+
+    // --- The chain of the audit trail ------------------------------------------
+    //
+    // For the server's own task and for `audit verify`, and of every tenant.
+    // They are apart from any transaction, so that a request never waits for
+    // the chain, nor loses to it.
+
+    /// Gives their place in the [`chain`] to the saved lines that have
+    /// none, in the order of their numbers, `most` of them at most, and
+    /// answers how many. All of them or none. Two servers that do it at once
+    /// do it one after the other: the chain is one.
+    fn chain_audit(&self, most: u32) -> Result<u32, StoreError>;
+
+    /// Where the chain ends.
+    fn audit_head(&self) -> Result<AuditHead, StoreError>;
+
+    /// The lines of the chain after this place and this number, in the
+    /// order of the two, `most` of them at most. No two lines have one
+    /// place, and a catalogue somebody wrote in may have them.
+    fn audit_chained(&self, after: (u64, i64), most: u32) -> Result<Vec<Chained>, StoreError>;
+
+    /// Notes that the lines up to this place were sent out of the
+    /// catalogue. It never goes back.
+    fn audit_sent(&self, place: u64) -> Result<(), StoreError>;
 }
 
 /// A catalogue that is shared: a test keeps a hand on the one it gave the
@@ -86,6 +113,22 @@ pub trait Store: Send + Sync {
 impl<T: Store + ?Sized> Store for std::sync::Arc<T> {
     fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError> {
         (**self).begin()
+    }
+
+    fn chain_audit(&self, most: u32) -> Result<u32, StoreError> {
+        (**self).chain_audit(most)
+    }
+
+    fn audit_head(&self) -> Result<AuditHead, StoreError> {
+        (**self).audit_head()
+    }
+
+    fn audit_chained(&self, after: (u64, i64), most: u32) -> Result<Vec<Chained>, StoreError> {
+        (**self).audit_chained(after, most)
+    }
+
+    fn audit_sent(&self, place: u64) -> Result<(), StoreError> {
+        (**self).audit_sent(place)
     }
 }
 

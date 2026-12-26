@@ -61,6 +61,7 @@ fn the_first_opening_makes_the_tables_and_the_next_changes_nothing() {
     let expected = [
         "attributes",
         "audit",
+        "audit_chain",
         "journal",
         "meta",
         "names",
@@ -86,7 +87,13 @@ fn the_first_opening_makes_the_tables_and_the_next_changes_nothing() {
         .collect();
     assert_eq!(
         names,
-        [(1, "0001_catalogue"), (2, "0002_search"), (3, "0003_names")]
+        [
+            (1, "0001_catalogue"),
+            (2, "0002_search"),
+            (3, "0003_names"),
+            (4, "0004_audit_user"),
+            (5, "0005_audit_chain"),
+        ]
     );
 
     drop(catalogue.open("software").expect("the second opening"));
@@ -188,6 +195,8 @@ fn a_catalogue_of_the_first_schema_is_brought_up_to_date_with_its_objects() {
                  ALTER TABLE objects DROP COLUMN activation_date, \
                  DROP COLUMN deactivation_date, DROP COLUMN protect_stop_date, \
                  DROP COLUMN usage_mask; \
+                 DROP TABLE audit_chain; ALTER TABLE audit DROP COLUMN line_hash, \
+                 DROP COLUMN place, DROP COLUMN hash, DROP COLUMN user_name; \
                  DELETE FROM schema_migrations WHERE version > 1";
     client.batch_execute(first).expect("the first schema");
 
@@ -196,7 +205,7 @@ fn a_catalogue_of_the_first_schema_is_brought_up_to_date_with_its_objects() {
         .query_one("SELECT count(*) FROM schema_migrations", &[])
         .expect("the changes")
         .get(0);
-    assert_eq!(changes, 3);
+    assert_eq!(changes, 5);
     let filled = client
         .query("SELECT usage_mask, activation_date FROM objects", &[])
         .expect("the columns");
@@ -233,15 +242,15 @@ fn a_schema_newer_than_the_program_is_refused() {
     let mut client = catalogue.client();
     client
         .execute(
-            "INSERT INTO schema_migrations (version, name) VALUES (4, '0004_from_the_future')",
+            "INSERT INTO schema_migrations (version, name) VALUES (6, '0006_from_the_future')",
             &[],
         )
         .expect("a change this program does not know");
     assert_eq!(
         refused(catalogue.open("software")),
         StoreError::NewerSchema {
-            catalogue: 4,
-            program: 3
+            catalogue: 6,
+            program: 5
         }
     );
     // And it was not touched.
@@ -249,7 +258,7 @@ fn a_schema_newer_than_the_program_is_refused() {
         .query_one("SELECT count(*) FROM schema_migrations", &[])
         .expect("the changes")
         .get(0);
-    assert_eq!(changes, 4);
+    assert_eq!(changes, 6);
 }
 
 #[test]
