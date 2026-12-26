@@ -429,22 +429,19 @@ mod tests {
     /// Together they get no more guesses than one after another.
     #[test]
     fn guesses_at_once_are_counted_one_by_one() {
-        let (guard, now, users) = guard(2, 3600);
+        let (guard, _, mut users) = guard(2, 3600);
+        // Long enough for them to be at it together, were they let.
+        users[0].password = PasswordHash::with("the password of ana", 100_000).unwrap();
+        let start = std::sync::Barrier::new(16);
         std::thread::scope(|scope| {
             for _ in 0..16 {
-                let ask = || {
-                    guard.check(
-                        "app",
-                        &users,
-                        None,
-                        ("ana", "wrong"),
-                        &mut Proven::default(),
-                    )
-                };
-                scope.spawn(ask);
+                scope.spawn(|| {
+                    start.wait();
+                    let wrong = ("ana", "wrong");
+                    guard.check("app", &users, None, wrong, &mut Proven::default())
+                });
             }
         });
-        let _ = now;
         let count = locked(&guard.failures)[&key("app", "ana", None)].count;
         assert_eq!(count, 3);
     }

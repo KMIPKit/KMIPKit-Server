@@ -913,6 +913,10 @@ fn a_client_with_users_is_asked_for_one_and_its_password() {
         assert_eq!(reasons(&send(&door, &asked)), not_authenticated);
         assert_eq!(reasons(&send(&door, &right)), [None]);
 
+        // Nor with the certificate of a client that has no users.
+        let elsewhere = answer_to(&door, "nobody", &bytes(&right));
+        assert_eq!(reasons(&elsewhere), not_authenticated);
+
         // The client `other` may ask for nothing: its user does not change it.
         let other = with_user(version, Operation::Create, "bo", "that of bo");
         let other = answer_to(&door, "other", &bytes(&other));

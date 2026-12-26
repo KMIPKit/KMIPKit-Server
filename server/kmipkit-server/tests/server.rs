@@ -731,14 +731,16 @@ fn hash_of(password: &str) -> String {
     hash.trim_end().to_owned()
 }
 
-/// Reads what the server says until a line has `text`.
-fn until(said: &mut BufReader<ChildStderr>, log: &mut String, text: &str) {
+/// Has the server read its file again, and reads what it says until the line
+/// that says how it went, which always comes.
+fn read_again(server: &Running, said: &mut BufReader<ChildStderr>, log: &mut String) -> String {
+    signal(server, "-HUP");
     loop {
         let mut line = String::new();
         assert_ne!(said.read_line(&mut line).unwrap(), 0, "it ended: {log}");
         log.push_str(&line);
-        if line.contains(text) {
-            return;
+        if line.to_lowercase().contains("the configuration was ") {
+            return line;
         }
     }
 }
@@ -909,10 +911,10 @@ fn the_file_is_read_again_when_told_and_a_wrong_one_changes_nothing() {
     );
     let wrong = denied.replace("operations: [Query]", "operations: [Everything]");
     folder.write("server.yaml", &wrong, 0o600);
-    signal(&server, "-HUP");
-    until(&mut said, &mut log, "THE CONFIGURATION WAS NOT READ AGAIN");
-    assert!(log.lines().last().unwrap().starts_with("ERROR"), "{log}");
-    assert!(log.contains("clients[1].operations: "), "{log}");
+    let line = read_again(&server, &mut said, &mut log);
+    let error = "ERROR THE CONFIGURATION WAS NOT READ AGAIN";
+    assert!(line.starts_with(error), "{line}");
+    assert!(line.contains("clients[1].operations: "), "{line}");
     assert!(asks(&mut lab).is_ok() && asks(&mut stolen).is_ok());
     let (code, text) = status();
     assert_eq!(code, Some(0));
@@ -927,17 +929,19 @@ fn the_file_is_read_again_when_told_and_a_wrong_one_changes_nothing() {
     let mut sql = catalogue.client();
     sql.batch_execute("ALTER TABLE audit RENAME TO away")
         .unwrap();
-    signal(&server, "-HUP");
-    until(&mut said, &mut log, "cannot be written in the audit trail");
+    let line = read_again(&server, &mut said, &mut log);
+    assert!(
+        line.contains("cannot be written in the audit trail"),
+        "{line}"
+    );
     assert!(status().1.contains("cannot be written in the audit trail"));
-    assert!(!log.contains("the configuration was read again"), "{log}");
     sql.batch_execute("ALTER TABLE away RENAME TO audit")
         .unwrap();
     assert!(asks(&mut stolen).is_ok());
 
-    signal(&server, "-HUP");
-    until(&mut said, &mut log, "the configuration was read again");
-    assert!(log.contains("1 changes of clients, users and denied certificates, 1 connections"));
+    let line = read_again(&server, &mut said, &mut log);
+    let done = "1 changes of clients, users and denied certificates, 1 connections closed";
+    assert!(line.contains(done), "{line}");
     assert_eq!(status(), (Some(0), well));
     assert!(asks(&mut stolen).is_err());
     assert!(
