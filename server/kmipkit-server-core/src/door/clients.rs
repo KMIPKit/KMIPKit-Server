@@ -13,6 +13,7 @@ use kmipkit::s2c::Refusal;
 use kmipkit::spec::{Enumeration, Operation, ResultReason, State};
 use kmipkit_plugin::Client;
 use openssl::bn::BigNum;
+use openssl::error::ErrorStack;
 use openssl::pkey::{PKey, Public};
 use openssl::x509::{X509, X509Name, X509NameRef};
 
@@ -74,7 +75,7 @@ impl Enrolment {
             .map_err(unreadable)?
             .iter()
             .filter_map(|authority| authority.public_key().ok())
-            .find(|key| like.verify(key).unwrap_or(false))
+            .find(|key| is_signed_by(&like, key))
             .ok_or("no authority of the listener signed it: give the authority that did")?;
         if like.subject_name().entries().next().is_none() {
             // Every certificate without a subject would be this client.
@@ -163,17 +164,25 @@ impl Enrolment {
             Enrolment::Fingerprint(enrolled) => enrolled == fingerprint,
             Enrolment::IssuerAndSerial { issuer_key, serial } => {
                 certificate.serial_number().to_bn().ok().as_ref() == Some(serial)
-                    && certificate.verify(issuer_key).unwrap_or(false)
+                    && is_signed_by(certificate, issuer_key)
             }
             Enrolment::IssuerAndSubject {
                 issuer_key,
                 subject,
             } => {
                 certificate.subject_name().to_der().ok().as_ref() == Some(subject)
-                    && certificate.verify(issuer_key).unwrap_or(false)
+                    && is_signed_by(certificate, issuer_key)
             }
         }
     }
+}
+
+/// Whether this key signed the certificate. OpenSSL leaves why not in the
+/// thread, and the next read of a connection there would fail for it.
+fn is_signed_by(certificate: &X509, key: &PKey<Public>) -> bool {
+    let signed = certificate.verify(key).unwrap_or(false);
+    let _ = ErrorStack::get();
+    signed
 }
 
 /// Whether two are of the same certificates: compared by what they hold, and
@@ -437,11 +446,43 @@ mod tests {
     use openssl::bn::BigNumContext;
     use openssl::ec::EcGroup;
     use openssl::ecdsa::EcdsaSig;
+    use openssl::hash::MessageDigest;
     use openssl::nid::Nid;
     use openssl::sha::sha256;
 
     use super::*;
     use crate::door::certificates::Identity;
+
+    /// A certificate with this subject, signed by its own key, which is RSA.
+    fn rsa(name: &str) -> X509 {
+        let key = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        let mut subject = X509Name::builder().unwrap();
+        subject.append_entry_by_text("CN", name).unwrap();
+        let subject = subject.build();
+        let mut one = X509::builder().unwrap();
+        one.set_subject_name(&subject).unwrap();
+        one.set_issuer_name(&subject).unwrap();
+        one.set_pubkey(&key).unwrap();
+        let days = |n| openssl::asn1::Asn1Time::days_from_now(n).unwrap();
+        one.set_not_before(&days(0)).unwrap();
+        one.set_not_after(&days(1)).unwrap();
+        one.sign(&key, MessageDigest::sha256()).unwrap();
+        one.build()
+    }
+
+    /// OpenSSL writes why an RSA signature is wrong in the thread, and the next
+    /// thing the connection of the client reads would fail for it.
+    #[test]
+    fn a_signature_that_is_of_another_authority_leaves_no_error_in_the_thread() {
+        let (one, twin) = (rsa("app"), rsa("app"));
+        let pem = one.to_pem().unwrap();
+        let mut clients = Clients::default();
+        clients.enrol("app", Enrolment::issuer_and_subject_of(&pem, &pem).unwrap());
+        let (found, _) = clients.of_certificate(&twin.to_der().unwrap());
+        assert!(found.is_err());
+        let left = ErrorStack::get();
+        assert!(left.errors().is_empty(), "{left}");
+    }
 
     #[test]
     fn a_fingerprint_is_64_hexadecimal_digits_and_nothing_else() {

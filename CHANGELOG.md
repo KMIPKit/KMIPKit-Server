@@ -614,3 +614,19 @@ released yet.
     valid changes nothing, and the log says it every minute.
   - `status_socket` and `kmipkit-server status`: whether the server can serve, and
     what is degraded.
+- **The audit trail is a chain that can be checked** (decision 0063,
+  [`docs/audit.md`](docs/audit.md)).
+  - Each line has a hash of all its fields, written with it, and about a second
+    later its place in a chain, with the hash of the line before in its own. No
+    request waits for another because of it. With `audit.key_file` the hashes are
+    made with a key that is not in the database.
+  - `audit.send_to` sends each line to a file or to the standard output, at least
+    once. If they are not taken the server goes on and says so, in its log and in
+    `kmipkit-server status`; or it performs nothing more after
+    `audit.refuse_after_seconds`.
+  - `kmipkit-server audit verify` reads the whole chain, says the first line that
+    does not fit and why, and compares it with what was sent out. It ends with 3
+    if something is broken, and with 4 if it could not be read.
+  - Schema change 5, made when the server starts: the lines that are there enter
+    the chain. An older server does not open the catalogue after it.
+  - The outcome of a line has 64 KiB at most. It had 64 MiB.

@@ -12,6 +12,7 @@ use std::time::Duration;
 use kmipkit::protocol::Enumerated;
 use kmipkit::spec::{KeyFormatType, ObjectType, State};
 
+use super::chain::{AuditKey, START, verify};
 use super::{
     Attribute, AuditLine, Condition, FailingStore, JournalEnd, JournalKind, KeyClass, KeyRef,
     Match, Object, ObjectId, RequestId, Search, SearchKey, StateAt, Store, StoreError, Stored,
@@ -49,6 +50,7 @@ macro_rules! store_battery {
             the_journal_has_one_operation_open_per_object,
             the_journal_waits_and_looks_again,
             audit_lines_stay_as_written,
+            the_audit_is_one_chain_whoever_writes_it,
             a_catalogue_belongs_to_one_plugin,
             opened_at_once_it_is_made_once,
         );
@@ -1472,6 +1474,72 @@ pub fn audit_lines_stay_as_written(opener: &Opener<'_>) {
     assert!(audit.windows(2).all(|pair| pair[0].at <= pair[1].at));
     let age = audit[0].at.elapsed().unwrap_or_default();
     assert!(age < Duration::from_secs(3600), "written {age:?} ago");
+}
+
+/// Two servers on one catalogue write lines and give them places at once: the
+/// chain is one, has every line that was saved, and has each request in its
+/// order. What was sent out is noted and does not go back.
+pub fn the_audit_is_one_chain_whoever_writes_it(opener: &Opener<'_>) {
+    const WRITERS: u8 = 4;
+    const EACH: u8 = 20;
+    let servers = [open(opener), open(opener)];
+    let empty = servers[0].audit_head().expect("the head");
+    assert_eq!((empty.place, empty.hash, empty.waiting), (0, START, 0));
+    std::thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            let server = &servers[usize::from(writer % 2)];
+            scope.spawn(move || {
+                for number in 0..EACH {
+                    let mut one = line(&id(&format!("{writer}")), None);
+                    one.request = RequestId([number; 16]);
+                    // Not saved: it is in no chain.
+                    let mut dropped = server.begin().expect("begin");
+                    dropped.audit(TENANT, &[one.clone()]).expect("a line");
+                    drop(dropped);
+                    for outcome in [None, Some("success".to_owned())] {
+                        let line = AuditLine {
+                            outcome,
+                            ..one.clone()
+                        };
+                        // No writer loses to the chain: there is no retry.
+                        let mut saved = server.begin().expect("begin");
+                        saved.audit(TENANT, &[line]).expect("a line");
+                        saved.commit().expect("saved");
+                    }
+                }
+            });
+        }
+        for server in &servers {
+            scope.spawn(move || {
+                for _ in 0..40 {
+                    server.chain_audit(7).expect("places");
+                }
+            });
+        }
+    });
+    let [store, _] = &servers;
+    while store.chain_audit(100).expect("the rest") > 0 {}
+    let count = u64::from(WRITERS) * u64::from(EACH) * 2;
+    let head = verify(store.as_ref(), &AuditKey::default()).expect("the chain fits");
+    assert_eq!((head.place, head.waiting), (count, 0));
+
+    let lines = store.audit_chained((0, 0), 1000).expect("the lines");
+    for writer in 0..WRITERS {
+        let object = Some(id(&format!("{writer}")));
+        let of = lines.iter().map(|line| &line.audited.line);
+        let of: Vec<_> = of.filter(|line| line.object == object).collect();
+        let order = of
+            .iter()
+            .map(|line| (line.request.0[0], line.outcome.is_some()));
+        assert!(order.is_sorted(), "{of:?}");
+    }
+    let some = store.audit_chained((5, i64::MAX), 3).expect("a page");
+    assert_eq!(some[..], lines[5..8]);
+
+    for (sent, noted) in [(9, 9), (4, 9)] {
+        store.audit_sent(sent).expect("noted");
+        assert_eq!(store.audit_head().expect("the head").sent, noted);
+    }
 }
 
 /// A catalogue made with one plugin does not open with the name of

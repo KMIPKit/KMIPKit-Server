@@ -3,8 +3,10 @@
 //! (docs/decisions/0011-how-the-schema-changes.md).
 
 use kmipkit_server_core::store::StoreError;
+use kmipkit_server_core::store::chain::AuditKey;
 use postgres::Client;
 
+use crate::chain;
 use crate::config::unavailable;
 
 /// The schema changes, in order. The number of each is its place in this
@@ -21,7 +23,12 @@ const CHANGES: &[(&str, &str)] = &[
         "0004_audit_user",
         include_str!("../migrations/0004_audit_user.sql"),
     ),
+    (CHAIN, include_str!("../migrations/0005_audit_chain.sql")),
 ];
+
+/// The change that begins the chain of the audit trail: a part of it is the
+/// program's ([`chain::begin`]).
+const CHAIN: &str = "0005_audit_chain";
 
 /// The oldest PostgreSQL the store opens: the one it is tested with
 /// (docs/decisions/0010-postgresql-18-and-the-postgres-crate.md).
@@ -35,7 +42,12 @@ const LOCK: i64 = 0x004b_4d49_504b_6974;
 /// Checks the server, brings the schema up to date and checks the plugin.
 /// On a connection that has the schema of the catalogue as its search
 /// path.
-pub(crate) fn prepare(client: &mut Client, schema: &str, plugin: &str) -> Result<(), StoreError> {
+pub(crate) fn prepare(
+    client: &mut Client,
+    schema: &str,
+    plugin: &str,
+    key: &AuditKey,
+) -> Result<(), StoreError> {
     let row = client
         .query_one(
             "SELECT current_setting('server_version_num')::integer, \
@@ -49,7 +61,7 @@ pub(crate) fn prepare(client: &mut Client, schema: &str, plugin: &str) -> Result
     client
         .execute("SELECT pg_advisory_lock($1)", &[&LOCK])
         .map_err(unavailable)?;
-    let prepared = prepare_locked(client, schema, plugin);
+    let prepared = prepare_locked(client, schema, plugin, key);
     let unlocked = client
         .execute("SELECT pg_advisory_unlock($1)", &[&LOCK])
         .map_err(unavailable);
@@ -73,7 +85,34 @@ fn check_server(version_number: i32, encoding: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn prepare_locked(client: &mut Client, schema: &str, plugin: &str) -> Result<(), StoreError> {
+/// Checks a catalogue that is only to be looked at: its schema is that of
+/// this program, and its chain was begun with this key.
+pub(crate) fn look(client: &mut Client, key: &AuditKey) -> Result<(), StoreError> {
+    match pending(&applied(client)?)? {
+        0 => chain::check_key(client, key),
+        behind => Err(StoreError::Invalid(format!(
+            "the catalogue lacks {behind} schema changes of this program: a server of this \
+             version makes them when it starts"
+        ))),
+    }
+}
+
+/// The schema changes the catalogue has.
+fn applied(client: &mut Client) -> Result<Vec<(i64, String)>, StoreError> {
+    let rows = client.query(
+        "SELECT version, name FROM schema_migrations ORDER BY version",
+        &[],
+    );
+    let rows = rows.map_err(unavailable)?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+fn prepare_locked(
+    client: &mut Client,
+    schema: &str,
+    plugin: &str,
+    key: &AuditKey,
+) -> Result<(), StoreError> {
     let exists = client
         .query_opt("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])
         .map_err(unavailable)?
@@ -94,21 +133,15 @@ fn prepare_locked(client: &mut Client, schema: &str, plugin: &str) -> Result<(),
         )
         .map_err(unavailable)?;
 
-    let applied: Vec<(i64, String)> = client
-        .query(
-            "SELECT version, name FROM schema_migrations ORDER BY version",
-            &[],
-        )
-        .map_err(unavailable)?
-        .iter()
-        .map(|row| (row.get(0), row.get(1)))
-        .collect();
-    let pending = pending(&applied)?;
+    let pending = pending(&applied(client)?)?;
     for (index, (name, sql)) in CHANGES.iter().enumerate().skip(CHANGES.len() - pending) {
         // One change, whole or not at all, with the row that says it is
         // applied.
         let mut transaction = client.transaction().map_err(unavailable)?;
         transaction.batch_execute(sql).map_err(unavailable)?;
+        if *name == CHAIN {
+            chain::begin(&mut transaction, key)?;
+        }
         transaction
             .execute(
                 "INSERT INTO schema_migrations (version, name) VALUES ($1, $2)",
@@ -135,7 +168,7 @@ fn prepare_locked(client: &mut Client, schema: &str, plugin: &str) -> Result<(),
             configured: plugin.to_owned(),
         });
     }
-    Ok(())
+    chain::check_key(client, key)
 }
 
 /// How many of the last changes of this program the catalogue lacks. An

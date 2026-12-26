@@ -50,3 +50,4 @@ record supersedes the old one and both stay.
 | [0060](0060-how-much-an-object-and-an-answer-may-take.md) | How much an object and an answer may take | Accepted |
 | [0061](0061-a-key-that-replaces-another.md) | A key that replaces another | Accepted |
 | [0062](0062-the-identity-of-the-clients.md) | The identity of the clients | Accepted |
+| [0063](0063-the-chain-of-the-audit-trail.md) | The chain of the audit trail | Accepted |
