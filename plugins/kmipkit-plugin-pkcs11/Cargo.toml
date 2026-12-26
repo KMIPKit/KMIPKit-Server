@@ -27,7 +27,7 @@ log = "0.4"
 # The digests that are signed, public keys and the DER of a signature. No
 # secret of a key of the token ever reaches it.
 openssl = "0.10"
-# Who the process runs as: the owner a file with a PIN must have.
+# Who the process runs as: the owner the library of the token may have.
 rustix = { version = "1.1", features = ["process"] }
 # Reads the settings, which the contract gives as JSON text.
 serde_json = "1"

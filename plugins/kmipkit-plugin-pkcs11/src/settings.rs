@@ -1,12 +1,11 @@
 //! The settings of the plugin, and the file its PIN is in.
 
-use std::fs::File;
-use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kmipkit_plugin::{BackendError, ErrorKind};
+use kmipkit_plugin_common::secret;
 use zeroize::Zeroizing;
 
 /// The settings of the PKCS#11 plugin.
@@ -77,9 +76,6 @@ const NAMES: [&str; 10] = [
     "max_streams",
     "stream_idle_seconds",
 ];
-
-/// The longest PIN, in bytes, and with it its file.
-const MOST_PIN: u64 = 255;
 
 pub(crate) fn wrong(why: impl AsRef<str>) -> BackendError {
     BackendError::new(
@@ -176,47 +172,9 @@ impl Pin {
     /// wrong with the file, never what is in it.
     pub(crate) fn read(&self) -> Result<Zeroizing<String>, String> {
         match self {
-            Pin::File(file) => read(file, false),
-            Pin::Credential(name) => {
-                // The folder is in the environment, and the PIN never is.
-                let folder = std::env::var_os("CREDENTIALS_DIRECTORY")
-                    .ok_or("the process has no credentials: is \"LoadCredential=\" in its unit?")?;
-                read(&Path::new(&folder).join(name), true)
-            }
+            Pin::File(file) => secret::file(file, "PIN"),
+            Pin::Credential(name) => secret::credential(name, "PIN"),
         }
-    }
-}
-
-/// `credential`: systemd made the file. It is of root, and its group is the
-/// mask of the list that lets the user of the unit read it.
-fn read(path: &Path, credential: bool) -> Result<Zeroizing<String>, String> {
-    // Opened once: what is checked is what is read.
-    let mut file = File::open(path).map_err(|error| error.to_string())?;
-    let about = file.metadata().map_err(|error| error.to_string())?;
-    if !about.is_file() {
-        return Err("it is not a file".to_owned());
-    }
-    let me = rustix::process::geteuid().as_raw();
-    if about.uid() != me && !(credential && about.uid() == 0) {
-        return Err("it is not of the user the plugin runs as".to_owned());
-    }
-    let others = if credential { 0o007 } else { 0o077 };
-    if about.mode() & others != 0 {
-        return Err("others than its owner can open it: chmod 600".to_owned());
-    }
-    // Reserved at once: a buffer that grows leaves copies behind.
-    let mut text = Zeroizing::new(Vec::with_capacity(MOST_PIN as usize + 4));
-    (&mut file)
-        .take(MOST_PIN + 3)
-        .read_to_end(&mut text)
-        .map_err(|error| error.to_string())?;
-    let line = text.strip_suffix(b"\n").unwrap_or(&text);
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let is_a_pin = (1..=MOST_PIN as usize).contains(&line.len())
-        && line.iter().all(|byte| !byte.is_ascii_control());
-    match std::str::from_utf8(line) {
-        Ok(pin) if is_a_pin => Ok(Zeroizing::new(pin.to_owned())),
-        _ => Err("it must hold one line with the PIN, and nothing else".to_owned()),
     }
 }
 
@@ -254,8 +212,6 @@ fn only_ours(owner: u32, mode: u32, me: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     const ONE: &str = r#"{"library": "/p11.so", "token": "t", "pin_file": "/pin"}"#;
@@ -325,37 +281,5 @@ mod tests {
         ] {
             assert_eq!(only_ours(owner, mode, 7), ours, "{owner} {mode:o}");
         }
-    }
-
-    #[test]
-    fn a_pin_is_one_line_of_a_file_nobody_else_can_open() {
-        let folder = std::env::temp_dir().join(format!("kmipkit-pin-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let file = folder.join("pin");
-        let write = |text: &[u8], mode: u32| {
-            let _ = std::fs::remove_file(&file);
-            std::fs::write(&file, text).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-            Pin::File(file.clone()).read()
-        };
-        assert_eq!(*write(b"1234", 0o600).unwrap(), "1234");
-        assert_eq!(*write(b"12 34\n", 0o400).unwrap(), "12 34");
-        assert_eq!(*write(b"1234\r\n", 0o600).unwrap(), "1234");
-        for (text, mode) in [
-            (&b"hunter2"[..], 0o640),
-            (b"hunter2", 0o604),
-            (b"", 0o600),
-            (b"\n", 0o600),
-            (b"hunter2\nhunter2\n", 0o600),
-            (b"hunter2\0", 0o600),
-            (b"hunter2\xff", 0o600),
-            (&[b'1'; 256], 0o600),
-            (&[b'1'; 400], 0o600),
-        ] {
-            let why = write(text, mode).expect_err("it was taken for a PIN");
-            assert!(!why.contains("hunter2"), "{why}");
-        }
-        std::fs::remove_dir_all(&folder).unwrap();
-        assert!(Pin::File(file).read().is_err());
     }
 }
