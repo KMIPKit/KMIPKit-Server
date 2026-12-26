@@ -468,6 +468,7 @@ starts to use the new one. The old one is still there, to decrypt.
 | Links | *Replaced Object Link* to the old one; in a pair, also from each to the other | *Replacement Object Link* to the new one is added |
 | State | Counted from its dates | **As it was.** To retire it, ask *Revoke* |
 | *Usage Limits* | The same total, and the count starts from it | The count it had |
+| *Rotate Generation*, *Rotate Latest* and *Rotate Date* (2.1 and 3.0) | One more than that of the old key, true, and now | The generation it had, or 0, and false |
 | *Initial Date*, *Original Creation Date*, *Last Change Date* | Now | *Last Change Date* is now |
 | The rest of what a client gives, with the vendor attributes | Copied | As it was |
 
@@ -548,8 +549,8 @@ the request names, the most recently created first
 - No change of an attribute the backend keeps that has several values.
 - *Delete Attribute* of a link of KMIP 3.0 by a reference to its kind:
   it is deleted by its value.
-- No key is replaced by itself when a date comes: the *Rotate* attributes are
-  not kept.
+- No key is replaced by itself when a date comes: of the *Rotate*
+  attributes only the three that say what was done are kept.
 - No lease: *Obtain Lease* is not there, and *Lease Time* is only read.
 - No key on another curve than P-256, P-384 and P-521 is converted, nor
   registered if it is private. No private key but of RSA, of DSA and of EC

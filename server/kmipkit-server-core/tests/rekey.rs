@@ -88,6 +88,20 @@ fn date(said: &[Attribute], tag: Tag) -> Option<i64> {
     })
 }
 
+/// The *Rotate Date*, the *Rotate Generation* and the *Rotate Latest*.
+fn rotation(said: &[Attribute]) -> (Option<i64>, Option<i32>, Option<bool>) {
+    let mut rotation = (None, None, None);
+    for one in said {
+        match one {
+            Attribute::RotateDate(date) => rotation.0 = Some(*date),
+            Attribute::RotateGeneration(generation) => rotation.1 = Some(*generation),
+            Attribute::RotateLatest(latest) => rotation.2 = Some(*latest),
+            _ => {}
+        }
+    }
+    rotation
+}
+
 fn has(said: &[Attribute], tag: Tag) -> bool {
     said.iter().any(|one| one.tag() == tag)
 }
@@ -149,6 +163,16 @@ fn a_new_key_takes_the_attributes_and_the_names_of_the_old_one_in_every_version(
         };
         assert_eq!(last(&is), Attribute::LastChangeDate(made));
         assert!(has(&was, Tag::LastChangeDate));
+        // Which of the set it is. KMIP 2.0 has no attribute for it.
+        let (first_one, latest) = match version {
+            Version::V2_0 => ((None, None, None), (None, None, None)),
+            _ => (
+                (None, Some(0), Some(false)),
+                (Some(made), Some(1), Some(true)),
+            ),
+        };
+        assert_eq!(rotation(&was), first_one, "{version:?}");
+        assert_eq!(rotation(&is), latest, "{version:?}");
         // Each says the other, and nothing else.
         let of = |said: &[Attribute], kind| linked(said, kind);
         assert_eq!(of(&is, LinkType::ReplacedObjectLink), Some(old.clone()));
@@ -194,6 +218,9 @@ fn a_batch_goes_on_with_the_new_key() {
         };
         let said = lab.attributes(version, &last);
         assert_eq!(names(&said), ["first", "original", "second"]);
+        if version != Version::V2_0 {
+            assert_eq!(rotation(&said).1, Some(2));
+        }
         lab.change(&last, no_names()).unwrap();
     }
     lab.settled();
@@ -543,6 +570,12 @@ fn a_new_pair_takes_the_place_of_the_old_one_in_every_version() {
             let replacement = linked(&was, LinkType::ReplacementObjectLink);
             assert_eq!(replacement.as_ref(), Some(new));
             assert_eq!(is.iter().filter_map(Attribute::as_link).count(), 2);
+            if version != Version::V2_0 {
+                assert_eq!(rotation(&was), (None, Some(0), Some(false)));
+                let (date, generation, latest) = rotation(&is);
+                assert!(date.is_some());
+                assert_eq!((generation, latest), (Some(1), Some(true)));
+            }
             for tag in [
                 Tag::CryptographicAlgorithm,
                 Tag::CryptographicLength,

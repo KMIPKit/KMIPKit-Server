@@ -65,36 +65,43 @@ No mandatory case of the OASIS profiles uses these operations.
     the *Random Number Generator*, the state and what a revocation left. The new
     key has its own. Vendor attributes are copied.
 
+11. **The server sets three attributes of KMIP 2.1 and 3.0** "when object is
+    rotated", and no client may give them: *Rotate Generation*, one more than
+    that of the old key, *Rotate Latest*, true, and *Rotate Date*, now. The old
+    key gets a *Rotate Latest* of false, and a *Rotate Generation* of 0 if it had
+    none, as in the test case TC-REKEY-4. A key that was never replaced and
+    replaced none has none of them.
+
 ### The old key
 
-11. **Its state does not change**, and the backend is not told of anything. The
+12. **Its state does not change**, and the backend is not told of anything. The
     standard does not deactivate it. Whoever wants that asks *Revoke*.
-12. **It may be in any state but destroyed.** A key that was compromised is the
+13. **It may be in any state but destroyed.** A key that was compromised is the
     first that has to be replaced.
-13. **It is replaced once.** The standard has "only one such replacement object
+14. **It is replaced once.** The standard has "only one such replacement object
     per Managed Object" (KMIP 2.1, section 11.28), and does not say how a second
     *Re-key* is answered. It is *Invalid Field*. A client that means it deletes
     the *Replacement Object Link* first, or replaces the new key.
 
 ### What is refused
 
-14. **The reasons are those of the tables of these operations.** They have none
+15. **The reasons are those of the tables of these operations.** They have none
     for attributes, so what *Create* refuses with a reason such as *Non Unique
     Name Attribute* or *Attribute Read Only* is *Invalid Field* here, and an
     attribute the server does not keep is *Feature Not Supported*.
-15. **A destroyed key** is *Key Value Not Present*; an object of another type,
+16. **A destroyed key** is *Key Value Not Present*; an object of another type,
     *Invalid Object Type*; one of another client, *Object Not Found*. A private
     key with no *Public Key Link* is *Invalid Field*: there is no pair.
-16. **The rules of decision 0037 hold** for a backend that keeps *State*. An
+17. **The rules of decision 0037 hold** for a backend that keeps *State*. An
     *Activation Date* that has come is taken to it. One that is to come, which
     an *Offset* larger than 0 makes, a *Deactivation Date* and a *Protect Stop
     Date* are *Feature Not Supported*, copied or asked for.
-17. **The links between the old key and the new are of the server.** A request
+18. **The links between the old key and the new are of the server.** A request
     that gives one is *Invalid Field*.
 
 ### The permission
 
-18. **`ReKey` and `ReKeyKeyPair`**, each by its name, and it is enough: `Create`
+19. **`ReKey` and `ReKeyKeyPair`**, each by its name, and it is enough: `Create`
     is not needed with it, and does not bring it.
 
 ## Alternatives considered
@@ -116,8 +123,8 @@ No mandatory case of the OASIS profiles uses these operations.
   its name finds the new one from the moment it exists.
 - With the KMIP bridge a key that has a *Deactivation Date* is not replaced
   unless a later contract can give a backend a date.
-- Nothing replaces a key by itself: the attributes of KMIP for a rotation by
-  date are not kept.
+- Nothing replaces a key by itself: *Rotate Automatic*, *Rotate Interval*,
+  *Rotate Name* and *Rotate Offset* are not kept.
 - `tests/rekey.rs` has all of this in the three versions, with each write of
   the catalogue and each call to the backend cut in turn. `tests/bridge.rs`
   repeats the cuts with a KMIP server behind.

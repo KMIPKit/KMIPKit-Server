@@ -593,7 +593,8 @@ released yet.
   the message it could fit.
 - ***Re-key* and *Re-key Key Pair*** (decision 0061), in KMIP 2.0, 2.1 and 3.0,
   with any plugin that makes keys. The new key takes the attributes and the names
-  of the old one, and each has a link to the other. The old key keeps its state:
+  of the old one, each has a link to the other, and *Rotate Generation*, *Rotate
+  Latest* and *Rotate Date* say which is the latest. The old key keeps its state:
   nothing deactivates it. A cut leaves the old key as it was, or the change
   whole. A client needs the new permissions `ReKey` and `ReKeyKeyPair`.
   [`docs/objects.md`](docs/objects.md#a-key-that-replaces-another) says what is

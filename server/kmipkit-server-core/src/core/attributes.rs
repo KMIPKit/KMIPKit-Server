@@ -223,6 +223,12 @@ const RULES: &[Rule] = &[
     // deleted or updated."
     once(Tag::RandomNumberGenerator),
     server(Tag::RevocationReason),
+    // KMIP 2.1 and 3.0, "when object is rotated": a *Re-key* sets them
+    // (decision 0061). The other Rotate attributes ask the server to rotate
+    // by itself, which it does not do.
+    server(Tag::RotateDate),
+    server(Tag::RotateGeneration),
+    server(Tag::RotateLatest),
     once(Tag::Sensitive).changed(Change::Always),
     server(Tag::ShortUniqueIdentifier),
     server(Tag::State),

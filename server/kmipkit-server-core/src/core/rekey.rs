@@ -32,6 +32,8 @@ struct Old {
     object_type: ObjectType,
     /// What the new key takes from it ([`attributes::copied`]).
     copied: Vec<Given>,
+    /// Its *Rotate Generation*, which is 0 for a key that replaced none.
+    generation: i32,
 }
 
 fn link(kind: LinkType, id: &ObjectId) -> Given {
@@ -158,21 +160,35 @@ fn new_names(old: &Old, wanted: &Wanted) -> Vec<Given> {
         .collect()
 }
 
-/// Links the new key to the one it replaces.
-fn replaces(wanted: &mut Wanted, old: &Old) -> Result<(), Refusal> {
-    let link = link(LinkType::ReplacedObjectLink, &old.id);
-    wanted.rows.push(attributes::kept(&link)?);
+/// Links the new key to the one it replaces, and says which of the set it
+/// is: the latest, and one generation after the old one.
+fn replaces(wanted: &mut Wanted, old: &Old, now: i64) -> Result<(), Refusal> {
+    for attribute in [
+        link(LinkType::ReplacedObjectLink, &old.id),
+        Given::RotateDate(now),
+        Given::RotateGeneration(old.generation.saturating_add(1)),
+        Given::RotateLatest(true),
+    ] {
+        wanted.rows.push(attributes::kept(&attribute)?);
+    }
     Ok(())
 }
 
 /// An object once `new` has replaced it: without its names, and with a link
 /// to the new one. Its state is what it was.
-fn replaced(object: &mut Object, new: &ObjectId, now: i64) -> Result<(), Refusal> {
+fn replaced(object: &mut Object, generation: i32, new: &ObjectId, now: i64) -> Result<(), Refusal> {
     let name = Tag::Name.name();
     object.attributes.retain(|row| row.name != name);
     let link = link(LinkType::ReplacementObjectLink, new);
     object.attributes.push(attributes::kept(&link)?);
-    attributes::set(&mut object.attributes, &Given::LastChangeDate(now))
+    for attribute in [
+        Given::RotateGeneration(generation),
+        Given::RotateLatest(false),
+        Given::LastChangeDate(now),
+    ] {
+        attributes::set(&mut object.attributes, &attribute)?;
+    }
+    Ok(())
 }
 
 /// Writes that each old key has been replaced, with its line of the audit
@@ -195,7 +211,7 @@ fn replace(
             return Err(StoreError::Busy);
         }
         let mut object = stored.object;
-        replaced(&mut object, new, attributes::now())
+        replaced(&mut object, old.generation, new, attributes::now())
             .map_err(|refused| StoreError::Invalid(refused.message))?;
         tx.replace_object(TENANT, stored.version, &object)?;
         let line = journal::Asked::of(call).line(&old.id, Some(outcome(None)));
@@ -218,6 +234,7 @@ impl Core {
             id,
             object_type,
             copied,
+            generation: first!(kept, RotateGeneration).unwrap_or(0),
         };
         Ok((old, kept))
     }
@@ -246,7 +263,7 @@ impl Core {
                 return Err(no_dates());
             }
             self.names_free(call, &new_names(&old, &wanted))?;
-            replaces(&mut wanted, &old)?;
+            replaces(&mut wanted, &old, now)?;
             let id = new_id()?;
             // Asked before anything changes (decision 0013, point 8).
             let payload = vec![identifier(&id, call.version)?];
@@ -309,7 +326,7 @@ impl Core {
                 let asked = attributes::merged(common, own);
                 let mut half = self.half(&joined(old, &asked, now, request.offset)?)?;
                 let names = new_names(old, &half);
-                replaces(&mut half, old)?;
+                replaces(&mut half, old, now)?;
                 Ok((half, names))
             };
             let (new_private, names) = half(&private, &request.private_key_attributes)?;
