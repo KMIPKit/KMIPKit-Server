@@ -120,7 +120,16 @@ impl FailingBackend {
         call: &'static str,
         work: impl FnOnce() -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        match self.cuts.take(call) {
+        self.cut_as(self.cuts.take(call), call, work)
+    }
+
+    fn cut_as<T>(
+        &self,
+        cut: Option<Cut>,
+        call: &'static str,
+        work: impl FnOnce() -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        match cut {
             Some(Cut::Stopped(stop)) => {
                 let answer = Self::apply(self.cuts.take(call), work);
                 stop.here();
@@ -193,7 +202,7 @@ impl Backend for FailingBackend {
                 });
                 Err(unknown())
             }
-            cut => Self::apply(cut, || self.inner.create_key(ctx, req)),
+            cut => self.cut_as(cut, "create_key", || self.inner.create_key(ctx, req)),
         }
     }
 

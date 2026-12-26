@@ -3,7 +3,10 @@
 
 use kmipkit::protocol::attributes::CryptographicDomainParameters;
 use kmipkit::protocol::objects::KeyBlock;
-use kmipkit::protocol::operations::{CreateKeyPairRequest, CreateKeyPairResponse};
+use kmipkit::protocol::operations::{
+    CreateKeyPairRequest, CreateKeyPairResponse, ReKeyKeyPairRequest, ReKeyKeyPairResponse,
+    ReKeyRequest, ReKeyResponse,
+};
 use kmipkit::spec::RecommendedCurve;
 
 use super::*;
@@ -244,5 +247,194 @@ pub fn a_destruction_that_is_cut_is_finished(lab: &Lab) {
             assert_eq!(lab.destroy(&id).unwrap_err(), ResultReason::ObjectDestroyed);
         }
     }
+    lab.settled();
+}
+
+fn id_of(identifier: Identifier) -> String {
+    match identifier {
+        Identifier::Id(id) => id,
+        other => panic!("not an identifier: {other:?}"),
+    }
+}
+
+impl Lab {
+    /// *Re-key*: the identifier of the new key.
+    pub fn re_key(&self, client: &str, version: Version, request: &ReKeyRequest) -> Answer<String> {
+        let item = RequestBatchItem::new(Operation::ReKey, request.encode(version).unwrap());
+        let fields = self.one(client, version, item)?;
+        let response = ReKeyResponse::decode(&fields, version).unwrap();
+        Ok(id_of(response.unique_identifier))
+    }
+
+    /// *Re-key Key Pair*: the identifiers of the new private key and of the
+    /// new public one.
+    pub fn re_key_pair(
+        &self,
+        version: Version,
+        request: &ReKeyKeyPairRequest,
+    ) -> Answer<(String, String)> {
+        let item = RequestBatchItem::new(Operation::ReKeyKeyPair, request.encode(version).unwrap());
+        let fields = self.one("lab", version, item)?;
+        let response = ReKeyKeyPairResponse::decode(&fields, version).unwrap();
+        Ok((
+            id_of(response.private_key_unique_identifier),
+            id_of(response.public_key_unique_identifier),
+        ))
+    }
+}
+
+/// The *Re-key* of this key, with nothing more.
+pub fn of_key(id: &str) -> ReKeyRequest {
+    ReKeyRequest {
+        unique_identifier: Some(Identifier::Id(id.to_owned())),
+        ..ReKeyRequest::default()
+    }
+}
+
+/// The *Re-key Key Pair* of this pair, with nothing more.
+pub fn of_pair(private: &str) -> ReKeyKeyPairRequest {
+    ReKeyKeyPairRequest {
+        private_key_unique_identifier: Some(Identifier::Id(private.to_owned())),
+        ..ReKeyKeyPairRequest::default()
+    }
+}
+
+/// A key that replaces another is made whole, or the old one is as it was
+/// and has its name: cut at each step, of a key and of a pair, whose dates
+/// have come.
+pub fn a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(lab: &Lab) {
+    let named = |name: &str| {
+        let name = Attribute::Name(Name::new(name));
+        vec![Attribute::ActivationDate(COME), name]
+    };
+    type Again = fn(&Lab, &str) -> Answer<String>;
+    let of_a_key: Again = |lab, id| lab.re_key("lab", V, &of_key(id));
+    let of_a_pair: Again = |lab, id| lab.re_key_pair(V, &of_pair(id)).map(|ids| ids.0);
+    let capabilities = lab.truth.capabilities();
+    let keeps = capabilities.keeps.contains(&Tag::State);
+    let mut tried = 0;
+    for (call, again) in [("create_key", of_a_key), ("create_key_pair", of_a_pair)] {
+        let (declared, pair) = match call {
+            "create_key" => (Call::CreateKey, false),
+            _ => (Call::CreateKeyPair, true),
+        };
+        if !capabilities.declares(declared) {
+            continue;
+        }
+        tried += 1;
+        println!("real: re-key, {call}");
+        let (name, public_name) = (format!("{call} d"), format!("{call} Q"));
+        let olds = match pair {
+            false => vec![lab.create_with(V, named(&name)).unwrap()],
+            true => {
+                let made = pair_with(lab, named(&name), named(&public_name));
+                let (private, public) = made.unwrap();
+                vec![private, public]
+            }
+        };
+        let names = &[name.clone(), public_name][..olds.len()];
+        let has = |name: &str| lab.locate(V, vec![Attribute::Name(Name::new(name))]);
+        let before: Vec<Object> = olds.iter().map(|id| lab.stored(id)).collect();
+        let (objects, keys) = (lab.objects().len(), lab.keys().len());
+        let as_it_was = |why: &str| {
+            for (old, before) in olds.iter().zip(&before) {
+                assert_eq!(lab.stored(old), *before, "{call}: {why}");
+            }
+            for (old, name) in olds.iter().zip(names) {
+                assert_eq!(has(name), [old.clone()], "{call}: {why}");
+            }
+            assert_eq!(lab.objects().len(), objects, "{call}: {why}");
+        };
+
+        // Each write of the catalogue in turn, the commits too.
+        let mut writes = 0;
+        let new = loop {
+            lab.store.fail_at(writes + 1);
+            let made = again(lab, &olds[0]);
+            lab.store.fail_at(0);
+            match made {
+                Ok(new) => break new,
+                Err(reason) => assert_eq!(reason, ResultReason::GeneralFailure),
+            }
+            writes += 1;
+            as_it_was(&format!("write {writes}"));
+            lab.pass();
+            assert_eq!(lab.keys().len(), keys, "{call}: write {writes}");
+        };
+        // The row and its line; the old objects and their lines; the new
+        // ones, their lines and the end of the row; and the commits.
+        let least = 2 + 1 + 2 * olds.len() as u64 + olds.len() as u64 + 2 + 1;
+        assert!(writes >= least, "{call}: {writes}");
+        // And whole.
+        assert_eq!(lab.objects().len(), objects + olds.len());
+        assert_eq!(lab.keys().len(), keys + 1);
+        assert_eq!(lab.state(&new), State::Active);
+        assert_eq!(has(&name), [new.clone()]);
+        for old in &olds {
+            assert_eq!(lab.state(old), State::Active);
+        }
+        if keeps {
+            assert_eq!(lab.backend_state(&new), State::Active);
+            assert_eq!(lab.backend_state(&olds[0]), State::Active);
+        }
+
+        // The new key is replaced now, and it is the backend that is cut.
+        let before = lab.stored(&new);
+        let (objects, keys) = (lab.objects().len(), lab.keys().len());
+        let as_it_was = |why: &str| {
+            assert_eq!(lab.stored(&new), before, "{call}: {why}");
+            assert_eq!(has(&name), [new.clone()], "{call}: {why}");
+            assert_eq!(lab.objects().len(), objects, "{call}: {why}");
+        };
+        let mut cuts = vec![(call, Cut::Refused(ErrorKind::NoSpace))];
+        for cut in [call, "set_state"] {
+            if cut == call || keeps {
+                cuts.extend([
+                    (cut, Cut::AnswerLost),
+                    (cut, Cut::RequestLost),
+                    (cut, Cut::Panic),
+                ]);
+            }
+        }
+        if keeps {
+            cuts.push(("set_state", Cut::Refused(ErrorKind::Denied)));
+        }
+        for (cut, how) in cuts {
+            let why = format!("{cut} {how:?}");
+            lab.cuts.next(cut, how);
+            again(lab, &new).unwrap_err();
+            as_it_was(&why);
+            lab.pass();
+            lab.later(1000);
+            lab.core.pass();
+            assert_eq!(lab.keys().len(), keys, "{call}: {why}");
+        }
+        // Saved, and the answer lost: it is read again, and it is there.
+        lab.store.lose_the_answer_at(writes);
+        let last = again(lab, &new).unwrap();
+        lab.store.fail_at(0);
+        assert_eq!(has(&name), [last.clone()]);
+        // Not saved, and the catalogue gone: the task undoes the new key.
+        lab.store.fail_at(writes);
+        lab.store.and_go_away();
+        assert_eq!(again(lab, &last), Err(ResultReason::GeneralFailure));
+        lab.store.away(false);
+        lab.store.fail_at(0);
+        assert_eq!(has(&name), [last.clone()]);
+        assert_eq!(lab.keys().len(), keys + 2);
+        lab.pass();
+        assert_eq!(lab.keys().len(), keys + 1);
+
+        // Nothing is left in a backend that is not the lab's.
+        let reason = Some(RevocationReasonCode::CessationOfOperation);
+        for (id, _, has_key) in lab.objects() {
+            if has_key {
+                lab.revoke(V, &id, reason, None).unwrap();
+                lab.destroy(&id).unwrap();
+            }
+        }
+        assert!(lab.keys().is_empty());
+    }
+    assert!(tried > 0, "the plugin makes no keys");
     lab.settled();
 }
