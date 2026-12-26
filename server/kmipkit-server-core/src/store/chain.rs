@@ -75,6 +75,7 @@ impl AuditKey {
         for field in [
             Some(tenant),
             line.client.as_deref(),
+            line.user.as_deref(),
             Some(&*line.operation),
             line.object.as_ref().map(|object| &*object.0),
             line.outcome.as_deref(),
@@ -233,6 +234,7 @@ mod tests {
             line: AuditLine {
                 request: RequestId([7; 16]),
                 client: Some("lab".to_owned()),
+                user: None,
                 operation: "Create".to_owned(),
                 object: Some(ObjectId("ab".to_owned())),
                 outcome: None,
@@ -247,13 +249,15 @@ mod tests {
     /// Each field, and where one ends and the next starts, is in the hash.
     #[test]
     fn no_two_lines_have_the_same_hash() {
-        let changes: [fn(&mut Audited); 10] = [
+        let changes: [fn(&mut Audited); 12] = [
             |_| {},
             |a| a.at += Duration::from_micros(1),
             |a| a.line.request.0[15] = 8,
             |a| a.line.client = None,
             |a| a.line.client = Some(String::new()),
             |a| a.line.client = Some("labC".to_owned()),
+            |a| a.line.user = Some(String::new()),
+            |a| a.line.user = Some("ana".to_owned()),
             |a| a.line.operation = "create".to_owned(),
             |a| a.line.object = None,
             |a| a.line.object = Some(ObjectId("a".to_owned())),
@@ -285,15 +289,15 @@ mod tests {
         let line = plain.line(1, "default", &audited()).unwrap();
         assert_eq!(
             hex(line),
-            "558d0eefed42e90b330bb90d1bbdc6091ff3209553db369954da1921135c2118"
+            "296aecc042d77e600afc9868c836bfe27daf8db19173ab7b1f74b66fa969397c"
         );
         assert_eq!(
             hex(plain.link(1, &START, &line).unwrap()),
-            "4606e558172d0ce0533afef7c380549c341b203b49f4c9eaaafe7c6d7e772533"
+            "514e94374b306d024ddde81999ac106218b09fce36fb84ccd00f1aaf55caa271"
         );
         assert_eq!(
             hex(key().line(1, "default", &audited()).unwrap()),
-            "75aa020ef27b2922394d280fa2ef96dd9d0724ba5971a84fe4d4dea5d38ea88c"
+            "ca66e08ceb5bfecf5fcc4b0ad61c075c1e6f0edcacf5d416c49d9d995544298c"
         );
     }
 

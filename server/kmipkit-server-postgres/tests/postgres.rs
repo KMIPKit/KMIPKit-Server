@@ -190,6 +190,7 @@ fn a_catalogue_of_the_first_schema_is_brought_up_to_date_with_its_objects() {
     drop(store);
     let mut client = catalogue.client();
     let first = "UPDATE attributes SET text_key = 'shared' WHERE name = 'Name'; \
+                 ALTER TABLE audit DROP COLUMN user_name; \
                  DROP TABLE names; DROP INDEX objects_by_owner; \
                  DROP STATISTICS attributes_numbers, attributes_texts; \
                  ALTER TABLE objects DROP COLUMN activation_date, \

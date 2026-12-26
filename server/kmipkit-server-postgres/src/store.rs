@@ -23,6 +23,11 @@ use crate::{chain, schema, sql};
 /// attribute, in bytes. They are in indexes, which refuse long texts.
 const MAX_NAME_BYTES: usize = 1024;
 
+/// The longest outcome of an audit line, in bytes: 64 KiB. Those of a
+/// request are a few words; that of a change of the configuration has what
+/// the operator wrote of a client.
+const MAX_OUTCOME_BYTES: usize = 64 << 10;
+
 /// The longest text or binary value, in bytes: 64 MiB. PostgreSQL holds
 /// more, and a KMIP message of that size is already past any limit a
 /// server sets.
@@ -462,12 +467,15 @@ impl Transaction for PgTransaction<'_> {
                 if let Some(client_name) = &line.client {
                     name("the client of an audit line", client_name)?;
                 }
+                if let Some(user) = &line.user {
+                    name("the user of an audit line", user)?;
+                }
                 name("the operation of an audit line", &line.operation)?;
                 if let Some(object) = &line.object {
                     name("the identifier of the object", &object.0)?;
                 }
                 if let Some(outcome) = &line.outcome {
-                    name("the outcome of an audit line", outcome)?;
+                    within("the outcome of an audit line", outcome, MAX_OUTCOME_BYTES)?;
                 }
             }
             chain::add(client, key, tenant, lines)
@@ -800,9 +808,14 @@ fn name(what: &str, value: &str) -> Result<(), StoreError> {
     if value.is_empty() {
         return Err(StoreError::Invalid(format!("{what} is empty")));
     }
-    if value.len() > MAX_NAME_BYTES {
+    within(what, value, MAX_NAME_BYTES)
+}
+
+/// A text of so many bytes at most.
+fn within(what: &str, value: &str, most: usize) -> Result<(), StoreError> {
+    if value.len() > most {
         return Err(StoreError::Invalid(format!(
-            "{what} has {} bytes: at most {MAX_NAME_BYTES}",
+            "{what} has {} bytes: at most {most}",
             value.len()
         )));
     }

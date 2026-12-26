@@ -73,7 +73,7 @@ impl Identity {
 
 /// The door without a connection: what it answers a request of a client
 /// it has let in, with the limits of [`Limits::default`](super::Limits).
-pub struct Desk(super::request::Responder);
+pub struct Desk(super::request::Responder, super::Known);
 
 impl Desk {
     /// A door in front of these operations.
@@ -81,23 +81,41 @@ impl Desk {
         permissions: Box<dyn super::Permissions>,
         operations: Box<dyn super::Operations>,
     ) -> Desk {
+        Desk::with_users(super::Clients::default(), permissions, operations)
+    }
+
+    /// A door whose clients have these users.
+    pub fn with_users(
+        clients: super::Clients,
+        permissions: Box<dyn super::Permissions>,
+        operations: Box<dyn super::Operations>,
+    ) -> Desk {
         let limits = super::Limits::default();
         let mut sizes = kmipkit::ttlv::Limits::default();
         sizes.max_message_size = limits.max_request_bytes;
         sizes.max_depth = limits.max_depth;
-        Desk(super::request::Responder {
+        let guard =
+            super::passwords::Guard::new(limits.password_failures, limits.password_longest_wait);
+        let responder = super::request::Responder {
             limits: sizes,
             max_batch_items: limits.max_batch_items,
             max_response_bytes: limits.max_response_bytes,
-            permissions,
+            guard: guard.expect("random bytes"),
             operations,
             run: 0x7E57,
             answered: std::sync::atomic::AtomicU64::new(1),
-        })
+        };
+        let known = super::Known {
+            clients,
+            permissions,
+        };
+        Desk(responder, known)
     }
 
     /// The response to a request of `client`, as its bytes in TTLV.
     pub fn answer(&self, client: &kmipkit_plugin::Client, request: &[u8]) -> Vec<u8> {
-        self.0.respond(client, request).to_vec()
+        let mut session = super::request::Session::default();
+        let response = self.0.respond(&self.1, client, &mut session, request);
+        response.to_vec()
     }
 }

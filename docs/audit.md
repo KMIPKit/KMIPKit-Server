@@ -98,7 +98,7 @@ Each line is a JSON object:
 | `place` | Its place in the chain. **To discard the repeated ones, look at this** |
 | `number` | Its number in the table. Some are left out: a transaction that was not saved had them |
 | `at_microseconds` | When, since 1970-01-01 UTC |
-| `tenant`, `client`, `operation`, `object`, `outcome` | As in the table: `null` is none |
+| `tenant`, `client`, `user`, `operation`, `object`, `outcome` | As in the table: `null` is none |
 | `request` | The number of the request, in hexadecimal |
 | `line_hash`, `hash` | The hash of the line, and that of the chain |
 
@@ -106,7 +106,8 @@ Each line is a JSON object:
   sent; if the server falls before it writes that down, it sends them again.
 - **If the place takes nothing**, the lines wait in the catalogue and the log
   has one `ERROR`, and one `INFO` when it is over. The server goes on, unless
-  `audit.refuse_after_seconds` says for how long.
+  `audit.refuse_after_seconds` says for how long. `kmipkit-server status` says it
+  too ([`configuration.md`](configuration.md#status_socket-whether-it-can-serve)).
 - **The file** is made for its owner only, written at its end, and saved to the
   disk before the catalogue is told. It is opened each time, so to rotate it
   is to move it, and nobody has to be told:
@@ -144,7 +145,7 @@ line_hash = H( "KMIPKit-Server audit line 1" 00
                number            8 bytes
                at_microseconds   8 bytes
                request           16 bytes
-               tenant, client, operation, object, outcome:
+               tenant, client, user, operation, object, outcome:
                                  00 if there is none; if there is,
                                  01, its length in 8 bytes, and its text )
 

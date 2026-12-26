@@ -501,6 +501,11 @@ pub struct AuditLine {
     /// The name of the client. `None` when the server acts on its own, as
     /// its task that settles the journal does.
     pub client: Option<String>,
+    /// The user of KMIP the request proved to be, or was refused as: one the
+    /// configuration has, or
+    /// [`UNKNOWN_USER`](crate::door::clients::UNKNOWN_USER), and never a text
+    /// a client made up. `None` when it gave no user.
+    pub user: Option<String>,
     /// What was asked: the name of the operation.
     pub operation: String,
     /// The object it was about.

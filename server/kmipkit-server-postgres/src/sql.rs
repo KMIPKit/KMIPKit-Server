@@ -168,16 +168,17 @@ pub(crate) const AUDIT_STAMPS_ALL_TENANTS: &str = "\
 
 pub(crate) const INSERT_AUDIT: &str = "\
     INSERT INTO audit \
-        (tenant, seq, at, request, client, operation, object_id, outcome, line_hash) \
+        (tenant, seq, at, request, client, operation, object_id, outcome, user_name, line_hash) \
     OVERRIDING SYSTEM VALUE \
     SELECT $1::text, line.* FROM unnest($2::bigint[], $3::timestamptz[], $4::bytea[], \
-        $5::text[], $6::text[], $7::text[], $8::text[], $9::bytea[]) AS line";
+        $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], \
+        $10::bytea[]) AS line";
 
 /// The columns of a line, in the order `chain::audited` reads them.
 macro_rules! audit_line {
     ($rest:literal) => {
         concat!(
-            "SELECT at, request, client, operation, object_id, outcome, seq, tenant",
+            "SELECT at, request, client, operation, object_id, outcome, seq, tenant, user_name",
             $rest
         )
     };

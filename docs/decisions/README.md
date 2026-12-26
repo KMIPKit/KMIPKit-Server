@@ -19,7 +19,7 @@ record supersedes the old one and both stay.
 | [0011](0011-how-the-schema-changes.md) | How the schema of the catalogue changes | Accepted |
 | [0012](0012-serializable-transactions-and-a-version-per-object.md) | Serializable transactions, and a version on each object | Accepted |
 | [0013](0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md) | What the door answers when it cannot do what it is asked | Accepted |
-| [0014](0014-a-client-is-an-enrolled-certificate.md) | A client is an enrolled certificate | Accepted |
+| [0014](0014-a-client-is-an-enrolled-certificate.md) | A client is an enrolled certificate | Accepted; goes on in 0062 |
 | [0015](0015-the-dependencies-of-the-door.md) | The dependencies of the door | Accepted |
 | [0016](0016-the-reference-and-the-master-key-of-the-software-plugin.md) | The reference and the master key of the software plugin | Accepted |
 | [0017](0017-the-journal-and-the-gate.md) | The journal and the gate | Accepted |
@@ -48,4 +48,5 @@ record supersedes the old one and both stay.
 | [0042](0042-the-endurance-part-of-the-checker.md) | The endurance part of the checker | Accepted |
 | [0050](0050-what-is-left-of-a-pair-in-a-token.md) | What is left of a pair in a token | Accepted |
 | [0060](0060-how-much-an-object-and-an-answer-may-take.md) | How much an object and an answer may take | Accepted |
+| [0062](0062-the-identity-of-the-clients.md) | The identity of the clients | Accepted |
 | [0063](0063-the-chain-of-the-audit-trail.md) | The chain of the audit trail | Accepted |

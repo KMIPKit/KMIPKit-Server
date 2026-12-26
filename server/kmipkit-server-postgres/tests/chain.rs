@@ -10,6 +10,7 @@ fn write(store: &PgStore, count: u8) {
     let line = |number| AuditLine {
         request: RequestId([number; 16]),
         client: Some("lab".to_owned()),
+        user: (number % 2 == 0).then(|| "ana".to_owned()),
         operation: "Create".to_owned(),
         object: Some(ObjectId(format!("object {number}"))),
         outcome: Some("success".to_owned()),
@@ -47,6 +48,8 @@ fn whoever_writes_in_the_table_is_found() {
         "request = decode(repeat('ff', 16), 'hex')",
         "client = NULL",
         "client = ''",
+        "user_name = 'eve'",
+        "user_name = NULL",
         "operation = 'Destroy'",
         "object_id = 'object 5'",
         "outcome = NULL",

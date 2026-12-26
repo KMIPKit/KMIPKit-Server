@@ -16,6 +16,11 @@ After=kmipkit-plugin.service network-online.target postgresql.service
 [Service]
 Type=exec
 ExecStart=/usr/local/bin/kmipkit-server run /etc/kmipkit-server/server.yaml
+# It reads its clients and the denied certificates again.
+ExecReload=/bin/kill -HUP $MAINPID
+# For its `status_socket`.
+RuntimeDirectory=kmipkit-server
+RuntimeDirectoryMode=0700
 User=kmipkit-server
 Group=kmipkit-server
 # What lets it reach the socket of the plugin.

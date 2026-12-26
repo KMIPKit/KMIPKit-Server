@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use kmipkit::spec::{Enumeration, Operation, State};
 use kmipkit_server_core::core;
-use kmipkit_server_core::door::{Clients, Enrolment, Limits, Settings, WrittenPermissions};
+use kmipkit_server_core::door::{
+    Clients, Enrolment, Limits, PasswordHash, Settings, WrittenPermissions,
+};
 use kmipkit_server_core::store::chain::AuditKey;
 use kmipkit_server_grpc::Socket;
 use kmipkit_server_postgres::PostgresConfig;
@@ -37,8 +39,21 @@ pub struct Config {
     pub plugin: Plugin,
     /// The times of a call to the plugin and of the journal.
     pub core: core::Settings,
+    /// Where the server says how it is, if it does.
+    pub status_socket: Option<PathBuf>,
     /// How much the server logs.
     pub log_level: log::LevelFilter,
+}
+
+/// What is written of the clients
+/// ([`Clients::written`](kmipkit_server_core::door::Clients::written)).
+pub type Written = Vec<(String, String)>;
+
+impl Config {
+    /// What it says of the clients.
+    pub fn written(&self) -> Written {
+        self.clients.written(&self.permissions)
+    }
 }
 
 /// The block `plugin` of the file.
@@ -62,7 +77,16 @@ pub fn load(path: &Path) -> Result<Config, String> {
     if std::fs::metadata(path).is_ok_and(|file| file.permissions().mode() & 0o004 != 0) {
         eprintln!(
             "{}: any user of this machine can read it, and the settings of a plugin may have a \
-             secret: chmod 600, unless yours have none",
+             secret, and the hash of a password lets its reader try to guess it: chmod 600, \
+             unless yours has neither",
+            path.display()
+        );
+    }
+    if config.clients.denies_what_can_be_rewritten() {
+        eprintln!(
+            "{}: a certificate is denied by its fingerprint, and a client is enrolled by its \
+             subject. If it is a certificate of that client this may not stop a thief, who can \
+             give it another fingerprint: deny it by its serial number",
             path.display()
         );
     }
@@ -360,10 +384,18 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
                 *count = given as usize;
             }
         }
+        // NIST SP 800-63B: no more than 100 in a row.
+        if let Some(failures) = limits.number("password_failures", 100)? {
+            all.password_failures = failures as u32;
+        }
         let times = [
             ("handshake_timeout_seconds", &mut all.handshake_timeout),
             ("idle_timeout_seconds", &mut all.idle_timeout),
             ("shutdown_timeout_seconds", &mut all.shutdown_timeout),
+            (
+                "password_longest_wait_seconds",
+                &mut all.password_longest_wait,
+            ),
         ];
         for (key, time) in times {
             if let Some(seconds) = limits.number(key, DAY)? {
@@ -381,29 +413,20 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         let name = client.required("name")?;
         // The audit trail has it in each line, and what cannot be audited is
         // refused.
-        if name.len() > NAME_BYTES || name.contains('\0') {
-            let why = format!("must have {NAME_BYTES} bytes at most, and no U+0000");
-            return Err(client.wrong("name", &why));
-        }
-        let fingerprint = client.text("certificate_sha256")?;
+        name_fits(&name).map_err(|why| client.wrong("name", &why))?;
         let like = client.text("issuer_and_subject_of")?;
-        let (key, enrolment) = match (fingerprint, like) {
-            (Some(fingerprint), None) => {
-                ("certificate_sha256", Enrolment::fingerprint(&fingerprint))
-            }
-            (None, Some(like)) => {
-                let pem = std::fs::read(folder.join(like)).map_err(|e| e.to_string());
-                (
-                    "issuer_and_subject_of",
-                    pem.and_then(|pem| Enrolment::issuer_and_subject_of(&pem, &authorities)),
-                )
-            }
+        let enrolment = match (certificate(&mut client, folder, &authorities)?, like) {
+            (Some(enrolment), None) => enrolment,
+            (None, Some(like)) => std::fs::read(folder.join(like))
+                .map_err(|error| error.to_string())
+                .and_then(|pem| Enrolment::issuer_and_subject_of(&pem, &authorities))
+                .map_err(|why| client.wrong("issuer_and_subject_of", &why))?,
             _ => {
-                let why = "give certificate_sha256 or issuer_and_subject_of, one of the two";
+                let why = "give certificate_sha256, issuer_and_serial_number or \
+                           issuer_and_subject_of, one of the three";
                 return Err(client.wrong("name", why));
             }
         };
-        let enrolment = enrolment.map_err(|why| client.wrong(key, &why))?;
         if clients.has(&name, &enrolment) {
             return Err(client.wrong("name", "this client, or its certificate, is written twice"));
         }
@@ -427,10 +450,30 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
             let unknown = "one of Deactivated and Compromised";
             states.push(known.ok_or_else(|| client.wrong("process_with_keys", unknown))?);
         }
+        for (number, user) in client.list("users")?.into_iter().enumerate() {
+            let mut user = Section::of(client.name(&format!("users[{number}]")), user)?;
+            let called = user.required("name")?;
+            name_fits(&called).map_err(|why| user.wrong("name", &why))?;
+            let hash = PasswordHash::parse(&user.required("password_hash")?);
+            let hash = hash.map_err(|why| user.wrong("password_hash", &why))?;
+            let added = clients.add_user(&name, called, hash);
+            added.map_err(|why| user.wrong("name", why))?;
+            user.end()?;
+        }
         client.end()?;
         clients.enrol(&name, enrolment);
         permissions.allow(&name, operations);
         permissions.allow_processing_with(&name, states);
+    }
+
+    for (number, denied) in file.list("denied_certificates")?.into_iter().enumerate() {
+        let mut denied = Section::of(format!("denied_certificates[{number}]"), denied)?;
+        let certificate = certificate(&mut denied, folder, &authorities)?.ok_or_else(|| {
+            let why = "give certificate_sha256 or issuer_and_serial_number";
+            format!("{}: {why}", denied.path)
+        })?;
+        denied.end()?;
+        clients.deny(certificate);
     }
 
     let mut catalogue = catalogue(&mut file, folder)?;
@@ -513,6 +556,10 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         signatures.end()?;
     }
 
+    let status_socket = match file.has("status_socket") {
+        true => Some(file.file("status_socket", folder)?),
+        false => None,
+    };
     let log_level = match file.text("log_level")? {
         None => log::LevelFilter::Info,
         Some(level) => level
@@ -528,11 +575,53 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         audit: audit.send_to,
         plugin,
         core,
+        status_socket,
         log_level,
     })
 }
 
-/// The longest name of a client, which is what the catalogue keeps of it.
+/// The one certificate a client or a denial is of, by its fingerprint or by
+/// its serial number, if it says either.
+fn certificate(
+    section: &mut Section,
+    folder: &Path,
+    authorities: &[u8],
+) -> Result<Option<Enrolment>, String> {
+    let fingerprint = section.text("certificate_sha256")?;
+    let serial = section.section("issuer_and_serial_number")?;
+    match (fingerprint, serial) {
+        (None, None) => Ok(None),
+        (Some(fingerprint), None) => Enrolment::fingerprint(&fingerprint)
+            .map(Some)
+            .map_err(|why| section.wrong("certificate_sha256", &why)),
+        (None, Some(mut of)) => {
+            let issuer = std::fs::read(of.file("issuer_file", folder)?);
+            let issuer = issuer.map_err(|error| of.wrong("issuer_file", &error.to_string()))?;
+            let serial = of.required("serial_number")?;
+            let path = of.path.clone();
+            of.end()?;
+            Enrolment::issuer_and_serial_number(&issuer, &serial, authorities)
+                .map(Some)
+                .map_err(|why| format!("{path}: {why}"))
+        }
+        (Some(_), Some(_)) => {
+            let why = "one of this and issuer_and_serial_number, and not both";
+            Err(section.wrong("certificate_sha256", why))
+        }
+    }
+}
+
+/// Whether the audit trail can keep the name of a client or of a user.
+fn name_fits(name: &str) -> Result<(), String> {
+    match name.len() > NAME_BYTES || name.contains('\0') {
+        true => Err(format!(
+            "must have {NAME_BYTES} bytes at most, and no U+0000"
+        )),
+        false => Ok(()),
+    }
+}
+
+/// The longest name of a client or of a user, which is what the catalogue keeps of it.
 const NAME_BYTES: usize = 1024;
 
 /// The longest time a setting can say, in seconds.

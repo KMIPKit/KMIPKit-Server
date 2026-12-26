@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use kmipkit::Secret;
-use kmipkit::transport::listener::{Incoming, Listener, ListenerConfig, is_accept_timeout};
+use kmipkit::transport::listener::{Closer, Incoming, Listener, ListenerConfig, is_accept_timeout};
 use kmipkit::transport::{Error as Transport, Responder as _};
 use openssl::pkey::PKey;
 use openssl::x509::X509;
@@ -23,12 +23,14 @@ use openssl::x509::X509;
 #[cfg(feature = "lab")]
 pub mod certificates;
 pub mod clients;
+pub mod passwords;
 pub mod request;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 pub use clients::{Clients, Enrolment, Permissions, WrittenPermissions, seen};
 pub use kmipkit::s2c::Refusal;
+pub use passwords::PasswordHash;
 pub use request::{Call, NoOperations, OPERATIONS, Operations, Step};
 
 /// Where the server listens, and as whom.
@@ -102,6 +104,11 @@ pub struct Limits {
     /// How long the requests being answered have to end when the server
     /// is told to stop. 10 seconds.
     pub shutdown_timeout: Duration,
+    /// Wrong passwords in a row of a user from an address that bring no
+    /// wait. 5.
+    pub password_failures: u32,
+    /// The longest wait the next ones bring. 15 minutes.
+    pub password_longest_wait: Duration,
 }
 
 impl Default for Limits {
@@ -116,6 +123,8 @@ impl Default for Limits {
             handshake_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(10),
+            password_failures: 5,
+            password_longest_wait: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -129,7 +138,10 @@ pub struct Door {
 /// What every connection has of the door.
 struct Shared {
     limits: Limits,
-    clients: Clients,
+    /// Who may come in, and the connections that did. Under one lock: when
+    /// the clients are others, no connection is let in by the old ones and
+    /// missed by the look at those that are open.
+    inside: Mutex<Inside>,
     responder: request::Responder,
     /// Connections open, the ones still in their handshake too.
     connections: AtomicUsize,
@@ -141,6 +153,30 @@ struct Shared {
     answering: AtomicUsize,
     /// Set when the server stops: no request is answered from then on.
     stopping: AtomicBool,
+}
+
+/// The clients, and their connections.
+struct Inside {
+    known: Arc<Known>,
+    open: HashMap<u64, Open>,
+    /// How many there were: the number of the next one.
+    count: u64,
+}
+
+/// Who may come in, and what each may do: what is replaced whole when the
+/// configuration is read again.
+pub(crate) struct Known {
+    pub(crate) clients: Clients,
+    pub(crate) permissions: Box<dyn Permissions>,
+}
+
+/// A connection of a client.
+struct Open {
+    /// Its certificate, in DER.
+    certificate: Vec<u8>,
+    client: String,
+    peer: String,
+    closer: Closer,
 }
 
 impl Door {
@@ -175,14 +211,21 @@ impl Door {
             limits: sizes,
             max_batch_items: limits.max_batch_items,
             max_response_bytes: limits.max_response_bytes,
-            permissions,
+            guard: passwords::Guard::new(limits.password_failures, limits.password_longest_wait)?,
             operations,
             run: u64::from_be_bytes(run),
             answered: AtomicU64::new(1),
         };
         let shared = Shared {
             limits,
-            clients,
+            inside: Mutex::new(Inside {
+                known: Arc::new(Known {
+                    clients,
+                    permissions,
+                }),
+                open: HashMap::new(),
+                count: 0,
+            }),
             responder,
             connections: AtomicUsize::new(0),
             of_client: Mutex::default(),
@@ -204,6 +247,32 @@ impl Door {
     /// How many connections are open now.
     pub fn connections(&self) -> usize {
         self.shared.connections.load(Ordering::SeqCst)
+    }
+
+    /// Replaces the clients and what each may do. A connection whose
+    /// certificate is no longer of the same client is closed: a request it is
+    /// waiting for ends, and its answer is not sent. Returns how many were.
+    pub fn replace(&self, clients: Clients, permissions: Box<dyn Permissions>) -> usize {
+        let mut inside = locked(&self.shared.inside);
+        inside.known = Arc::new(Known {
+            clients,
+            permissions,
+        });
+        let Inside { known, open, .. } = &mut *inside;
+        let before = open.len();
+        open.retain(|_, connection| {
+            let (found, fingerprint) = known.clients.of_certificate(&connection.certificate);
+            let why = match found {
+                Ok(client) if client.name == connection.client => return true,
+                Ok(_) => "is of another client now",
+                Err(why) => why,
+            };
+            let (peer, client) = (&connection.peer, &connection.client);
+            log::warn!("{peer}: {client:?}: its certificate, SHA-256 {fingerprint}, {why}: closed");
+            connection.closer.close();
+            false
+        });
+        before - open.len()
     }
 
     /// Serves clients until `stop` is set. Then it accepts no connection
@@ -241,6 +310,7 @@ impl Door {
             shared: Arc::clone(&self.shared),
             client: None,
             handshake: None,
+            open: None,
         };
         // Counted before it is compared: two cannot take the last place.
         if self.shared.connections.fetch_add(1, Ordering::SeqCst) >= most {
@@ -277,12 +347,17 @@ struct Place {
     client: Option<String>,
     /// Whose handshake it is, while it is one and counted.
     handshake: Option<IpAddr>,
+    /// Its number among the connections of [`Inside`].
+    open: Option<u64>,
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
         self.shared.connections.fetch_sub(1, Ordering::SeqCst);
         self.handshake_is_over();
+        if let Some(open) = self.open {
+            locked(&self.shared.inside).open.remove(&open);
+        }
         if let Some(client) = &self.client {
             let mut of_client = locked(&self.shared.of_client);
             if let Some(count) = of_client.get_mut(client) {
@@ -345,12 +420,30 @@ impl Place {
         };
         self.handshake_is_over();
         let certificate = connection.peer_certificate().unwrap_or_default();
-        let (identity, fingerprint) = shared.clients.of_certificate(&certificate);
-        let Some(identity) = identity else {
-            // Nothing is read from it, and nothing is said to it.
-            log::warn!("{peer}: its certificate, SHA-256 {fingerprint}, is not enrolled: closed");
-            return;
+        let (identity, fingerprint, number) = {
+            let mut inside = locked(&shared.inside);
+            let (found, fingerprint) = inside.known.clients.of_certificate(&certificate);
+            let identity = match found {
+                Ok(identity) => identity,
+                Err(why) => {
+                    drop(inside);
+                    // Nothing is read from it, and nothing is said to it.
+                    log::warn!("{peer}: its certificate, SHA-256 {fingerprint}, {why}: closed");
+                    return;
+                }
+            };
+            let number = inside.count;
+            inside.count += 1;
+            let open = Open {
+                certificate,
+                client: identity.name.clone(),
+                peer: peer.clone(),
+                closer: connection.closer(),
+            };
+            inside.open.insert(number, open);
+            (identity, fingerprint, number)
         };
+        self.open = Some(number);
         let client = identity.name.as_str();
         {
             let most = shared.limits.max_connections_per_client;
@@ -364,10 +457,7 @@ impl Place {
             self.client = Some(client.to_owned());
         }
         log::debug!("{peer}: {client:?} connected, certificate SHA-256 {fingerprint}");
-        // `kmipkit` 1.2.0: the deadline for a whole message is set on this
-        // connection, and its handle to end it from another thread is kept
-        // in `shared`, for a server that stops and for a call to the plugin
-        // that outlives its client.
+        let mut session = request::Session::new(address.map(|peer| machine(peer.ip())));
         loop {
             let request = match connection.receive() {
                 Ok(Some(request)) => Secret::new(request),
@@ -384,7 +474,17 @@ impl Place {
             if shared.stopping.load(Ordering::SeqCst) {
                 break;
             }
-            let response = shared.responder.respond(&identity, &request);
+            // A request that had arrived when its certificate was denied is
+            // not performed.
+            let known = {
+                let inside = locked(&shared.inside);
+                let is_open = inside.open.contains_key(&number);
+                is_open.then(|| Arc::clone(&inside.known))
+            };
+            let Some(known) = known else { break };
+            let response = shared
+                .responder
+                .respond(&known, &identity, &mut session, &request);
             if let Err(error) = connection.reply(&response) {
                 break log::debug!("{peer}: {client:?}: {error}");
             }

@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use kmipkit_server_core::store::chain::{self, Chained, Unverified, microseconds};
@@ -25,9 +26,9 @@ const PIECE: u32 = 1000;
 const REST: Duration = Duration::from_secs(1);
 
 /// The longest line of a file that is compared, which bounds what is read at
-/// once. The longest the server writes is shorter: six fields of 1024 bytes,
-/// each of which JSON may write with six.
-const LONGEST: u64 = 64 << 10;
+/// once. The longest the server writes is shorter: an outcome of 64 KiB and
+/// five names of 1024 bytes, each byte of which JSON may write with six.
+const LONGEST: u64 = 512 << 10;
 
 /// What `audit verify` ends with when the chain, or a file, is not what the
 /// server wrote. 1 is a mistake in the settings, and 2 in the command.
@@ -85,6 +86,7 @@ fn json(line: &Chained) -> Value {
         "tenant": line.tenant,
         "request": hex(&audited.line.request.0),
         "client": audited.line.client,
+        "user": audited.line.user,
         "operation": audited.line.operation,
         "object": audited.line.object.as_ref().map(|object| &object.0),
         "outcome": audited.line.outcome,
@@ -99,9 +101,9 @@ pub struct Trail<'a> {
     outside: Option<Outside>,
     /// The last line this server sent: its place and its hash. In memory,
     /// where who writes in the catalogue does not reach.
-    last: Option<(u64, [u8; 32])>,
+    last: Mutex<Option<(u64, [u8; 32])>>,
     /// Why the last pass failed: said once, and not every second.
-    failure: Option<String>,
+    failure: Mutex<Option<String>>,
 }
 
 impl<'a> Trail<'a> {
@@ -109,14 +111,20 @@ impl<'a> Trail<'a> {
         Trail {
             store,
             outside,
-            last: None,
-            failure: None,
+            last: Mutex::default(),
+            failure: Mutex::default(),
         }
+    }
+
+    /// Why the lines wait in the catalogue, if they do.
+    pub fn failed(&self) -> Option<String> {
+        let failure = self.failure.lock();
+        failure.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Until `stop` is set. `sent` is told each time the outside took what
     /// there was for it.
-    pub fn run(&mut self, stop: &AtomicBool, sent: impl Fn()) {
+    pub fn run(&self, stop: &AtomicBool, sent: impl Fn()) {
         while !stop.load(Ordering::SeqCst) {
             if !self.pass(&sent) {
                 std::thread::park_timeout(REST);
@@ -126,26 +134,28 @@ impl<'a> Trail<'a> {
 
     /// Chains some lines and sends some: whether there may be more. What
     /// fails is in the log, and is tried again in the next pass.
-    pub fn pass(&mut self, sent: impl Fn()) -> bool {
-        match self.piece() {
+    pub fn pass(&self, sent: impl Fn()) -> bool {
+        let done = self.piece();
+        let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        match done {
             Ok(more) => {
                 sent();
-                if self.failure.take().is_some() {
+                if failure.take().is_some() {
                     log::info!("the audit trail is chained and sent out again");
                 }
                 more
             }
             Err(why) => {
-                if self.failure.as_ref() != Some(&why) {
+                if failure.as_ref() != Some(&why) {
                     log::error!("the audit trail waits in the catalogue: {why}");
                 }
-                self.failure = Some(why);
+                *failure = Some(why);
                 false
             }
         }
     }
 
-    fn piece(&mut self) -> Result<bool, String> {
+    fn piece(&self) -> Result<bool, String> {
         let said = |error: StoreError| error.to_string();
         let chained = self.store.chain_audit(PIECE).map_err(said)?;
         let Some(outside) = &self.outside else {
@@ -156,13 +166,12 @@ impl<'a> Trail<'a> {
         let sent = self.store.audit_head().map_err(said)?.sent;
         let after = (sent.saturating_sub(1), i64::MAX);
         let lines = self.store.audit_chained(after, PIECE).map_err(said)?;
+        let mut known = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let lines = match lines.split_first() {
             _ if sent == 0 => &lines[..],
             Some((first, new))
                 if first.place == sent
-                    && self
-                        .last
-                        .is_none_or(|last| last.0 != sent || last.1 == first.hash) =>
+                    && known.is_none_or(|last| last.0 != sent || last.1 == first.hash) =>
             {
                 new
             }
@@ -185,7 +194,7 @@ impl<'a> Trail<'a> {
             .map_err(|error| format!("it cannot be sent out: {error}"))?;
         // Cut here, they are sent again: at least once, and the place of each
         // says which it is.
-        self.last = Some((last.place, last.hash));
+        *known = Some((last.place, last.hash));
         self.store.audit_sent(last.place).map_err(said)?;
         Ok(true)
     }
@@ -359,6 +368,7 @@ mod tests {
             let line = |number| AuditLine {
                 request: RequestId([number; 16]),
                 client: Some("a \"client\"\n".to_owned()),
+                user: Some("ana".to_owned()),
                 operation: "Create".to_owned(),
                 object: None,
                 outcome: Some("failed: ItemNotFound".to_owned()),
@@ -384,9 +394,9 @@ mod tests {
         /// Writes lines, and sends them to the file `audit`.
         fn send(&self, count: u8) {
             self.write(count);
-            let mut trail = self.trail();
+            let trail = self.trail();
             trail.pass(|| ());
-            assert_eq!(trail.failure, None);
+            assert_eq!(trail.failed(), None);
         }
 
         /// The files against the catalogue: from where to where, and how
@@ -438,26 +448,20 @@ mod tests {
     fn what_the_outside_does_not_take_waits_for_it() {
         let lab = Lab::new();
         let folder = PathBuf::from(lab.path("later"));
-        let mut trail = Trail::new(&lab.store, Some(Outside::File(folder.join("audit"))));
+        let trail = Trail::new(&lab.store, Some(Outside::File(folder.join("audit"))));
         lab.write(3);
         let sent = std::cell::Cell::new(0);
         let told = || sent.set(sent.get() + 1);
         for _ in 0..2 {
             assert!(!trail.pass(told));
-            assert!(
-                trail
-                    .failure
-                    .as_ref()
-                    .unwrap()
-                    .contains("cannot be sent out")
-            );
+            assert!(trail.failed().unwrap().contains("cannot be sent out"));
         }
         assert_eq!((sent.get(), lab.store.audit_head().unwrap().sent), (0, 0));
         // They are in the chain all the same.
         assert_eq!(lab.chain(), Ok(3));
         std::fs::create_dir(&folder).unwrap();
         trail.pass(told);
-        assert_eq!((sent.get(), &trail.failure), (1, &None));
+        assert_eq!((sent.get(), trail.failed()), (1, None));
         assert_eq!(lab.compare(&["later/audit"]), Ok((1, 3, 0)));
     }
 
@@ -499,14 +503,14 @@ mod tests {
             "line 5 was sent out and is not in the catalogue"
         );
         // The server finds it too, the next time it sends something.
-        let mut trail = lab.trail();
+        let trail = lab.trail();
         trail.pass(|| ());
-        let failure = trail.failure.unwrap();
+        let failure = trail.failed().unwrap();
         assert!(failure.starts_with("line 6 was sent out"), "{failure}");
 
         // And one that is running, when the chain has grown again.
         let lab = Lab::new();
-        let mut trail = lab.trail();
+        let trail = lab.trail();
         lab.write(6);
         trail.pass(|| ());
         lab.sql(
@@ -515,7 +519,7 @@ mod tests {
         );
         lab.write(5);
         trail.pass(|| ());
-        let failure = trail.failure.unwrap();
+        let failure = trail.failed().unwrap();
         assert!(failure.starts_with("line 6 was sent out"), "{failure}");
 
         // The second line changed, and all the hashes made again.
@@ -547,9 +551,9 @@ mod tests {
         for _ in 0..9 {
             lab.write(250);
         }
-        let mut trail = lab.trail();
+        let trail = lab.trail();
         while trail.pass(|| ()) {}
-        assert_eq!(trail.failure, None);
+        assert_eq!(trail.failed(), None);
         assert_eq!(lab.store.audit_head().unwrap().sent, 2250);
         assert_eq!(lab.chain(), Ok(2250));
         assert_eq!(lab.compare(&["audit"]), Ok((1, 2250, 0)));

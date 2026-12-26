@@ -57,7 +57,7 @@ be sent out, and for a command that checks both. Two things pull apart:
    It has the hash of that line in its memory, so after it is started again it
    only sees that the line is there.
 8. **If the outside takes nothing the server goes on**, and says it once in its
-   log. With `audit.refuse_after_seconds`, past that time it performs no
+   log and in `kmipkit-server status`. With `audit.refuse_after_seconds`, past that time it performs no
    operation until it can send again; what the door answers itself, such as
    *Query*, goes on.
 9. **`audit verify` reads and changes nothing**, stops at the first line that
@@ -67,9 +67,11 @@ be sent out, and for a command that checks both. Two things pull apart:
     their numbers. The program makes their hashes, in the transaction of the
     schema change, because the database is not to have the key. A server from
     before cannot write in the table after it.
-11. **The outcome of a line has 1024 bytes at most**, as its other fields had.
-    The server writes there texts of its own, all short; now no field of a line
-    has room for more.
+11. **The outcome of a line has 64 KiB at most**; its other fields had 1024
+    bytes already. What a client asks ends in a few words of the server's. Only a
+    change of the configuration
+    ([decision 0062](0062-the-identity-of-the-clients.md)) writes more, and it is
+    what the operator wrote.
 
 ## Consequences
 
