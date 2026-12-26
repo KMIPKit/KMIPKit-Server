@@ -486,6 +486,13 @@ pub(crate) fn sign(
             // To sign, `Plan` has seen that both are said.
             let mask = mask.unwrap_or(plan.hash);
             let salt = usize::try_from(salt.unwrap_or_default()).unwrap_or_default();
+            // Not asked for, though PKCS#11 allows it: the same data would
+            // always have the same signature.
+            if salt == 0 {
+                return Err(unsupported(
+                    "the plugin does not ask a token for a PSS with no salt",
+                ));
+            }
             // RFC 8017, section 9.1.1, step 3.
             let room = (usize::from(reference.bits) - 1).div_ceil(8);
             if digest.len() + salt + 2 > room {

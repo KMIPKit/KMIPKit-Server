@@ -879,7 +879,7 @@ fn openssl_verifies_the_signatures_of_rsa() {
             let of = (name, &created.key);
             let pkcs1 = named.clone().padding_method(P::Pkcs1V1_5);
             signs(&*backend, of, &public, (&pkcs1, md, None));
-            for salt in [0, 20, hash_bytes] {
+            for salt in [20, hash_bytes] {
                 let mut pss = named.clone().padding_method(P::Pss);
                 pss.mask_generator = Some(MaskGenerator::Mgf1.into());
                 pss.mask_generator_hashing_algorithm = Some(hash.into());
@@ -916,6 +916,11 @@ fn openssl_verifies_the_signatures_of_rsa() {
             let request = Sign::new(&pss, ToSign::Data(b"data"));
             let refused = backend.sign(&ctx(), name, &created.key, &request);
             assert_eq!(kind(refused), Some(ErrorKind::BadParameters));
+            // None: no token is asked for it.
+            pss.salt_length = Some(0);
+            let request = Sign::new(&pss, ToSign::Data(b"data"));
+            let refused = backend.sign(&ctx(), name, &created.key, &request);
+            assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
         }
         backend.destroy_key(&ctx(), name, &created.key).unwrap();
     }

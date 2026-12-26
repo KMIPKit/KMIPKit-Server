@@ -70,12 +70,13 @@ with.
 | Secret data and opaque objects | The token would keep them and hold them to nothing |
 | RSA of less than 2048 bits, DSA, Ed25519, ChaCha20 | Not asked for, though a token may have them ([decision 0035](decisions/0035-the-pkcs11-plugin.md), point 4) |
 | ECB with PKCS5 | PKCS#11 has no mechanism that pads ECB |
+| To sign with PSS and a salt of 0 bytes | Not asked for: the same data would always have the same signature. One that somebody else made is verified |
 | An HMAC with an AES key | A token takes a key made for it. Create one with *Cryptographic Algorithm* `HMAC-SHA256` |
 | A key with a use such as *Certificate Sign*, *CRL Sign* or *Key Agreement* | PKCS#11 has no attribute for it, so the token could not hold the key to it |
 | States | PKCS#11 has none. The server keeps them, and does not use a key that is not *Active* |
 
 In every other thing (the lengths of an IV and of a tag, the hashes, the
-salt) it asks and refuses the same as the software plugin.
+longest salt) it asks and refuses the same as the software plugin.
 
 ### The parameters
 
