@@ -29,7 +29,8 @@ use zeroize::Zeroizing;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Settings {
-    /// The PKCS#11 library of the token, as a path from the root.
+    /// The PKCS#11 library of the token, as a path from the root. Only root
+    /// and the user the plugin runs as may write it and the folders it is in.
     pub library: PathBuf,
     /// The label of the token.
     pub token: String,
@@ -219,6 +220,38 @@ fn read(path: &Path, credential: bool) -> Result<Zeroizing<String>, String> {
     }
 }
 
+/// The library, with no links in its path: what is checked is what is
+/// loaded.
+///
+/// The path comes from the server, and the code runs beside the PIN. So
+/// nobody may have put another file there but root and the user the plugin
+/// runs as: not in the file, and not in a folder on the way to it. In a
+/// folder with the sticky bit, as `/tmp`, anybody can.
+pub(crate) fn library(path: &Path) -> Result<PathBuf, BackendError> {
+    let unread = |failed| wrong(format!("the library cannot be read: {failed}"));
+    let file = path.canonicalize().map_err(unread)?;
+    if !file.metadata().map_err(unread)?.is_file() {
+        return Err(wrong("the library is not a file"));
+    }
+    let me = rustix::process::geteuid().as_raw();
+    for part in file.ancestors() {
+        let about = part.metadata().map_err(unread)?;
+        if !only_ours(about.uid(), about.mode(), me) {
+            return Err(wrong(format!(
+                "the library is not loaded: others than root and the user the plugin runs as can \
+                 write {}",
+                part.display()
+            )));
+        }
+    }
+    Ok(file)
+}
+
+/// Whether nobody but root and `me` can write what has this owner and mode.
+fn only_ours(owner: u32, mode: u32, me: u32) -> bool {
+    (owner == 0 || owner == me) && mode & 0o022 == 0
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -277,6 +310,20 @@ mod tests {
             let refused = Settings::from_json(&text).expect_err(&text);
             assert_eq!(refused.kind, ErrorKind::BadSettings, "{text}");
             assert!(!refused.detail.contains("hunter2"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn what_others_can_write_is_not_ours() {
+        for (owner, mode, ours) in [
+            (0, 0o755, true),
+            (7, 0o700, true),
+            (8, 0o755, false),
+            (0, 0o775, false),
+            (7, 0o757, false),
+            (0, 0o1777, false),
+        ] {
+            assert_eq!(only_ours(owner, mode, 7), ours, "{owner} {mode:o}");
         }
     }
 

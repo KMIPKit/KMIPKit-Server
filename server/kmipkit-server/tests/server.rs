@@ -1259,6 +1259,14 @@ fn what_is_signed_is_nowhere_but_in_the_answers() {
     }
 }
 
+/// Why the server refused it.
+fn refused<T: std::fmt::Debug>(answer: Result<T, Error>) -> Option<ResultReason> {
+    match answer.unwrap_err() {
+        Error::Server { reason, .. } => reason.and_then(|reason| reason.known()),
+        other => panic!("{other}"),
+    }
+}
+
 /// Whether a client decrypts what it encrypted with a key that it then
 /// revoked for this reason. In KMIP 2.x: every *Revoke* of 3.0 compromises.
 fn decrypts_once_revoked(client: &mut Client, reason: RevocationReasonCode) -> bool {
@@ -1289,8 +1297,15 @@ fn decrypts_once_revoked(client: &mut Client, reason: RevocationReasonCode) -> b
         ..DecryptRequest::default()
     };
     // Encrypt never comes back, whatever the client may do.
-    assert!(client.send(&encrypt).is_err());
-    client.send(&decrypt).is_ok()
+    let state = Some(ResultReason::WrongKeyLifecycleState);
+    assert_eq!(refused(client.send(&encrypt)), state);
+    match client.send(&decrypt) {
+        Ok(_) => true,
+        no => {
+            assert_eq!(refused(no), state);
+            false
+        }
+    }
 }
 
 /// `process_with_keys`, from the file to the answer (decision 0028).
@@ -1384,7 +1399,8 @@ fn a_lab_makes_what_it_needs_and_says_that_it_is_one() {
     }
     // A client may ask for anything, and does not see another's objects.
     let mut other = connect(port, "client-4");
-    assert!(other.get(key.unique_identifier.clone()).send().is_err());
+    let hidden = refused(other.get(key.unique_identifier.clone()).send());
+    assert_eq!(hidden, Some(ResultReason::ObjectNotFound));
     stop(server, said, &mut log);
     let notices = |log: &str| {
         let mut lines = log.lines();
@@ -1510,7 +1526,8 @@ fn health_is_a_server_that_attends_and_not_a_port_that_is_open() {
     let refused = anybody
         .connect()
         .and_then(|mut client| client.discover_versions().send().map(drop));
-    assert!(refused.is_err());
+    // By TLS: no KMIP answer came.
+    assert!(!matches!(refused, Ok(()) | Err(Error::Server { .. })));
     stop(server, said, &mut log);
     let lines: Vec<&str> = log[before..].lines().collect();
     assert_eq!(lines.len(), 2, "{log}");
@@ -2006,7 +2023,13 @@ fn a_plugin_in_another_process_passes_the_checker() {
         .arg("--json")
         .arg(&json)
         .args(["--endurance", "2"]);
-    assert_eq!(again.output().unwrap().status.code(), Some(0));
+    let output = again.output().unwrap();
+    let (report, said) = (output.stdout, output.stderr);
+    let (report, said) = (
+        String::from_utf8_lossy(&report),
+        String::from_utf8_lossy(&said),
+    );
+    assert_eq!(output.status.code(), Some(0), "{report}{said}");
     let json = std::fs::read_to_string(json).unwrap();
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(json["plugin"]["name"], "fake");

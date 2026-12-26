@@ -234,16 +234,17 @@ way, the transaction may have been saved, may not, and **may still be
 saved**: PostgreSQL may be at it. Reading on another connection can answer
 too early. So the core first writes the same row of the journal in a
 transaction it never saves: PostgreSQL answers that write only when the
-lost transaction is over. Then it reads. If it cannot ask at all, the
+lost transaction is over. Then it reads. If it cannot ask at all, or
+PostgreSQL does not answer in time (`catalogue.statement_timeout_seconds`), the
 answer is "nobody knows", and the table above says what each step does
 with that. `a_write_on_a_row_of_the_journal_waits_for_the_transaction_that_has_it`
 holds PostgreSQL to this.
 
-The task takes a row the same way before it destroys the keys of a
-creation, and ends the row in the same transaction. A request that is
-still alive in another server, and whose backend answers at last, cannot
-then save its object: both transactions end the same row, and the
-catalogue lets one pass
+The task saves that it takes a row before it destroys the keys of a
+creation, in a transaction of its own, and ends the row in another. A request
+that is still alive in another server, and whose backend answers at last, finds
+that the row has an attempt it did not make, and does not save its object: see
+"Two servers on one catalogue", above
 (`the_task_destroys_no_key_that_a_request_of_another_node_saves_meanwhile`).
 
 ## The three kinds of plugin
@@ -438,6 +439,6 @@ follows the backend.** The tests are in
   with their notes, and nothing lists them. Nor does anything compare the
   list of keys of a backend with the catalogue, which is what would find
   an orphan in a backend without labels.
-- A statement of the catalogue has no deadline. Waiting for a commit that
-  was cut takes as long as PostgreSQL takes to give up the connection
-  that died.
+- Waiting for a commit that was cut takes `catalogue.statement_timeout_seconds`
+  twice at most. If PostgreSQL has not ended it by then, nobody knows whether it
+  was saved: the client is answered *General Failure* and the task finds out.

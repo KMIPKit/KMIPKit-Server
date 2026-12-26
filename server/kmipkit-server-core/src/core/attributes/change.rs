@@ -721,7 +721,13 @@ mod tests {
         );
         assert_eq!(delete(&two, None, None), Err(ResultReason::InvalidField));
         // What always has a value, and what the server sets.
-        for kept in [Tag::State, Tag::Extractable, Tag::ActivationDate] {
+        // Without *Sensitive*, *Get* would give the key.
+        for kept in [
+            Tag::State,
+            Tag::Extractable,
+            Tag::Sensitive,
+            Tag::ActivationDate,
+        ] {
             assert_eq!(
                 delete(&[], None, Some(kept.into())),
                 Err(ResultReason::AttributeReadOnly)

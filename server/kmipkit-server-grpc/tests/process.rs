@@ -18,7 +18,7 @@ use kmipkit_plugin::{
     ObjectId, Plugin, PluginInfo, RequestId, Sign, StateChange, Step, StreamRef, ToSign, Verify,
     VerifyMac,
 };
-use kmipkit_plugin_check::{Outcome, check};
+use kmipkit_plugin_check::{Options, Outcome, check, check_with};
 use kmipkit_plugin_fake::{FakePlugin, Fault as Fake};
 use kmipkit_plugin_grpc::{MOST_ENTRIES, largest_message, proto};
 use kmipkit_server_grpc::testing::{Fault, Served, serve};
@@ -113,6 +113,22 @@ fn the_fake_passes_the_checker_through_the_socket() {
     let report = check(&place.find().unwrap(), &Config::new("{}"));
     // The rest is the endurance part, which nobody asked for.
     for check in &report.checks[..14] {
+        assert_eq!(check.outcome, Outcome::Passed, "{report}");
+    }
+}
+
+/// A creation with no answer by its deadline ends the connection, and only
+/// `health` makes another. The checker asks it, as the server does: a machine
+/// that is slow fails no plugin.
+#[test]
+fn a_creation_that_is_late_does_not_fail_the_checker_through_the_socket() {
+    let place = Place::new();
+    let slow = FakePlugin::new().with_fault(Fake::SlowWhenShort);
+    let _served = place.serve(&Arc::new(slow));
+    let mut options = Options::default();
+    options.endurance = Some(SECOND);
+    let report = check_with(&place.find().unwrap(), &Config::new("{}"), &options);
+    for check in &report.checks[14..17] {
         assert_eq!(check.outcome, Outcome::Passed, "{report}");
     }
 }
@@ -564,30 +580,54 @@ fn another_plugin_at_the_same_socket_is_not_taken_for_the_first() {
     until_it_is_back(&*backend);
 }
 
-/// A wrong PIN tried again and again locks a token.
+/// A wrong PIN tried again and again locks a token. Also with a token that
+/// refuses it after the server has stopped waiting.
 #[test]
 fn settings_the_plugin_refuses_are_not_tried_again() {
+    for late in [false, true] {
+        let place = Place::new();
+        let served = place.serve(&Arc::new(FakePlugin::new()));
+        let backend = place.open();
+        drop(served);
+        let served = Served::new(changed(|plugin| plugin.refuses = true), &place.socket()).unwrap();
+        if late {
+            served.next("Open", Fault::Late(SECOND * 3 / 2));
+        }
+        let mut said = Vec::new();
+        for _ in 0..150 {
+            let health = backend.health(Instant::now() + SECOND);
+            assert!(matches!(health, Health::Down(_)), "{health:?}");
+            said.push(health);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(served.calls(), ["Greet", "Close", "Open"], "{late}");
+        let Some(Health::Down(said)) = said.pop() else {
+            unreachable!()
+        };
+        // One line of the log, whatever the plugin writes.
+        assert!(
+            said.contains("not asked again") && said.ends_with("wrong PIN"),
+            "{said}"
+        );
+    }
+}
+
+/// It is waited for, and not opened again meanwhile.
+#[test]
+fn a_plugin_that_is_slow_to_open_is_opened_once() {
     let place = Place::new();
     let served = place.serve(&Arc::new(FakePlugin::new()));
     let backend = place.open();
     drop(served);
-    let served = Served::new(changed(|plugin| plugin.refuses = true), &place.socket()).unwrap();
-    let mut said = Vec::new();
-    for _ in 0..150 {
-        let health = backend.health(Instant::now() + SECOND);
-        assert!(matches!(health, Health::Down(_)), "{health:?}");
-        said.push(health);
+    let served = place.serve(&Arc::new(FakePlugin::new()));
+    served.next("Open", Fault::Late(3 * SECOND));
+    let start = Instant::now();
+    while backend.health(Instant::now() + SECOND / 2) != Health::Ok {
+        assert!(start.elapsed() < 20 * SECOND);
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(served.calls(), ["Greet", "Close", "Open"]);
-    let Some(Health::Down(said)) = said.pop() else {
-        unreachable!()
-    };
-    // One line of the log, whatever the plugin writes.
-    assert!(
-        said.contains("not asked again") && said.ends_with("wrong PIN"),
-        "{said}"
-    );
+    assert!(start.elapsed() >= 3 * SECOND);
+    assert_eq!(served.calls(), AGAIN);
 }
 
 /// The core may ask as often as it wants: it is the wait that decides.

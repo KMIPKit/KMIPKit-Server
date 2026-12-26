@@ -8,10 +8,10 @@
 //! it, in [`clients`]. `docs/configuration.md` has the settings.
 
 use std::collections::HashMap;
-use std::net::ToSocketAddrs;
+use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use kmipkit::Secret;
@@ -81,6 +81,7 @@ impl Settings {
 #[derive(Debug, Clone)]
 pub struct Limits {
     /// Connections at once, the ones still in their handshake too. 256.
+    /// Half of them at most are handshakes of one machine.
     pub max_connections: usize,
     /// Connections at once of one client. 16.
     pub max_connections_per_client: usize,
@@ -134,6 +135,8 @@ struct Shared {
     connections: AtomicUsize,
     /// Connections open of each client.
     of_client: Mutex<HashMap<String, usize>>,
+    /// Connections of each [`machine`] that are still in their handshake.
+    handshakes: Mutex<HashMap<IpAddr, usize>>,
     /// Requests being answered.
     answering: AtomicUsize,
     /// Set when the server stops: no request is answered from then on.
@@ -183,6 +186,7 @@ impl Door {
             responder,
             connections: AtomicUsize::new(0),
             of_client: Mutex::default(),
+            handshakes: Mutex::default(),
             answering: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
         };
@@ -233,14 +237,30 @@ impl Door {
     /// Gives a connection its thread, if there is room for one more.
     fn admit(&self, incoming: Incoming) {
         let most = self.shared.limits.max_connections;
-        let place = Place {
+        let mut place = Place {
             shared: Arc::clone(&self.shared),
             client: None,
+            handshake: None,
         };
         // Counted before it is compared: two cannot take the last place.
         if self.shared.connections.fetch_add(1, Ordering::SeqCst) >= most {
             log::warn!("{most} connections are open: one more was closed");
             return;
+        }
+        // shortcut: several machines together still take every place, until
+        // their handshakes time out. With an `Incoming::closer()` in
+        // `kmipkit` the oldest handshake could be closed for the new one.
+        if let Some(peer) = incoming.peer_addr() {
+            let from = machine(peer.ip());
+            let most = most.div_ceil(2);
+            let mut handshakes = locked(&self.shared.handshakes);
+            let count = handshakes.entry(from).or_default();
+            if *count >= most {
+                log::warn!("{peer}: {most} handshakes of {from} are open: one more was closed");
+                return;
+            }
+            *count += 1;
+            place.handshake = Some(from);
         }
         let serve = move || place.serve(incoming);
         if let Err(error) = std::thread::Builder::new().name("door".into()).spawn(serve) {
@@ -255,13 +275,16 @@ struct Place {
     shared: Arc<Shared>,
     /// The client, once known and counted.
     client: Option<String>,
+    /// Whose handshake it is, while it is one and counted.
+    handshake: Option<IpAddr>,
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
         self.shared.connections.fetch_sub(1, Ordering::SeqCst);
+        self.handshake_is_over();
         if let Some(client) = &self.client {
-            let mut of_client = self.shared.of_client();
+            let mut of_client = locked(&self.shared.of_client);
             if let Some(count) = of_client.get_mut(client) {
                 *count -= 1;
             }
@@ -269,17 +292,35 @@ impl Drop for Place {
     }
 }
 
-impl Shared {
-    /// A thread that panicked while it counted does not take the count
-    /// away from the others.
-    fn of_client(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
-        self.of_client
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+/// A count, also if a thread panicked while it counted.
+fn locked<T>(count: &Mutex<T>) -> MutexGuard<'_, T> {
+    count.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The address a machine is counted by: an IPv4 address, however it is
+/// written, or the /64 of an IPv6 one, which one machine has whole.
+fn machine(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() & (!0 << 64)).into(),
+        address => address,
     }
 }
 
 impl Place {
+    fn handshake_is_over(&mut self) {
+        let Some(from) = self.handshake.take() else {
+            return;
+        };
+        let mut handshakes = locked(&self.shared.handshakes);
+        if let Some(count) = handshakes.get_mut(&from) {
+            *count -= 1;
+            // Anybody can add an address: none stays that has nothing.
+            if *count == 0 {
+                handshakes.remove(&from);
+            }
+        }
+    }
+
     /// The life of a connection, on its thread.
     fn serve(mut self, incoming: Incoming) {
         let shared = Arc::clone(&self.shared);
@@ -302,6 +343,7 @@ impl Place {
                 return log::log!(level, "{peer}: {error}");
             }
         };
+        self.handshake_is_over();
         let certificate = connection.peer_certificate().unwrap_or_default();
         let (identity, fingerprint) = shared.clients.of_certificate(&certificate);
         let Some(identity) = identity else {
@@ -312,7 +354,7 @@ impl Place {
         let client = identity.name.as_str();
         {
             let most = shared.limits.max_connections_per_client;
-            let mut of_client = shared.of_client();
+            let mut of_client = locked(&shared.of_client);
             let count = of_client.entry(client.to_owned()).or_default();
             if *count >= most {
                 log::warn!("{peer}: {client:?} has {most} connections open: one more was closed");
@@ -371,5 +413,20 @@ impl<'a> Answering<'a> {
 impl Drop for Answering<'_> {
     fn drop(&mut self) {
         self.0.answering.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machine_is_its_ipv4_address_or_its_ipv6_network() {
+        let machine = |text: &str| machine(text.parse().unwrap()).to_string();
+        assert_eq!(machine("192.0.2.7"), "192.0.2.7");
+        assert_eq!(machine("::ffff:192.0.2.7"), "192.0.2.7");
+        assert_eq!(machine("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::");
+        assert_eq!(machine("2001:db8:1:2:ffff::1"), "2001:db8:1:2::");
+        assert_ne!(machine("2001:db8:1:3::1"), "2001:db8:1:2::");
     }
 }

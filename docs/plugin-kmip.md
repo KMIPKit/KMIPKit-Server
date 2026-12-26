@@ -108,7 +108,7 @@ an error, and so is a value out of its range.
 | `connections` | 8 | 1 to 256 | How many calls it takes at the same time, each with a connection. There is one more, to ask whether the other server is well |
 | `connect_seconds` | 5 | 1 to 600 | How long opening a connection may take. Less than `plugin.timeout_seconds` |
 | `max_message_bytes` | 1048576 (1 MiB) | 1 to 16777216 | The largest data of one call. More is *Server Limit Exceeded*: long data goes in pieces |
-| `max_streams` | 16 | 1 to 512 | How many long data may be half way at the same time |
+| `max_streams` | 64 | 1 to 512 | How many long data may be half way at the same time, of all the clients. Keep it above `streams.max_per_client` of the server (16 unless told), or one client can take them all. The other server has a limit of its own, and this server is one client there |
 | `stream_idle_seconds` | 60 | 1 to 86400 | How long a long data waits for its next piece before the bridge forgets it |
 
 A file is taken from the folder of the configuration unless it starts at the

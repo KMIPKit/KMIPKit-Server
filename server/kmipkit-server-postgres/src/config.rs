@@ -38,6 +38,11 @@ pub struct PostgresConfig {
     pub ca_file: Option<PathBuf>,
     /// How long connecting may take. Ten seconds unless told.
     pub connect_timeout: Duration,
+    /// How long PostgreSQL may take for one statement. Then it cancels it,
+    /// and nothing of its transaction is saved. PostgreSQL takes the limit
+    /// away from a commit, and the store from the changes of the schema.
+    /// Thirty seconds unless told.
+    pub statement_timeout: Duration,
     /// How many connections stay open when nobody uses them. Four unless
     /// told.
     pub idle_connections: usize,
@@ -60,6 +65,7 @@ impl PostgresConfig {
             schema: "kmipkit".to_owned(),
             ca_file: None,
             connect_timeout: Duration::from_secs(10),
+            statement_timeout: Duration::from_secs(30),
             idle_connections: 4,
         }
     }
@@ -126,7 +132,12 @@ impl PostgresConfig {
             // `public` can stand in for one of ours. The name was checked
             // above: it is the one text of a setting that is written
             // inside a statement.
-            .options(&format!("-c search_path={}", self.schema));
+            .options(&format!(
+                "-c search_path={} -c statement_timeout={}",
+                self.schema,
+                // In milliseconds, and 0 is no limit.
+                self.statement_timeout.as_millis().max(1)
+            ));
         Ok(Connection {
             config,
             tls: MakeTlsConnector::new(tls.build()),

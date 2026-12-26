@@ -26,12 +26,14 @@
 //!    old connection: greets, closes the backend, which a plugin that did
 //!    not fall may have open, and opens it. If it cannot, or if the new
 //!    connection is lost soon, the one that comes after a wait tries again;
-//!    the wait is longer each time.
+//!    the wait is longer each time. While the plugin has not answered an
+//!    `Open`, no other is sent, and a refusal that comes late is a refusal.
 //!
 //! Nothing but `health` connects, and the core asks it at its own pace. No
 //! call is ever sent twice.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -53,6 +55,10 @@ use crate::{End, line, unavailable};
 /// servers that lost their plugins at once do not all come back at once.
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
+
+/// How long the answer to an `Open` is waited for when a connection is made
+/// again. `health` does not wait for it: it asks later what became of it.
+const OPENING: Duration = Duration::from_secs(3600);
 
 /// How long closing the backend may take when the server stops.
 const CLOSING: Duration = Duration::from_secs(2);
@@ -132,12 +138,19 @@ struct Down {
     number: u64,
     /// When to try again, and how long to wait after that. `None`: never.
     again: Option<(Instant, Duration)>,
+    /// An opening the plugin has not answered yet. Nothing else is tried
+    /// before it does: it may be about to refuse a PIN.
+    opening: Option<Receiver<Opened>>,
 }
+
+/// A new connection with the backend open at the other end, and what it can
+/// do.
+type Opened = Result<(Connection, Capabilities), BackendError>;
 
 impl Remote {
     pub(crate) fn open(end: End, name: String, config: Config) -> Result<Remote, BackendError> {
         let deadline = Instant::now() + end.timeout;
-        let (connection, capabilities) = connect(&end, 1, &name, &config, deadline)?;
+        let (connection, capabilities) = connect(&end, 1, &name, &config, deadline, deadline)?;
         let up = Up {
             connection: Arc::new(connection),
             since: Instant::now(),
@@ -187,30 +200,50 @@ impl Remote {
             old: Arc::downgrade(connection),
             number: connection.number + 1,
             again: Some((Instant::now() + shorter(wait), longer(wait))),
+            opening: None,
         });
     }
 
     /// The connection `health` asks on: the one there is, or a new one if
     /// it is time. Or why the backend is down.
     fn connection_or_new(&self, deadline: Instant) -> Result<Arc<Connection>, String> {
-        let (number, wait) = match &mut *self.link() {
+        let (opening, number, wait) = match &mut *self.link() {
             Link::Up(up) => return Ok(Arc::clone(&up.connection)),
             Link::Down(down) => {
                 let Some((at, wait)) = down.again.filter(|_| down.said) else {
                     down.said = true;
                     return Err(down.why.clone());
                 };
-                // A call on the old connection may still do its work: what
-                // the journal finds before it ends is not the last word.
-                if Instant::now() < at || down.old.strong_count() > 0 {
-                    return Err(down.why.clone());
-                }
+                let opening = match down.opening.take() {
+                    // One look: the time of this call is not for it.
+                    Some(opening) => (opening, Duration::ZERO),
+                    // A call on the old connection may still do its work: what
+                    // the journal finds before it ends is not the last word.
+                    None if Instant::now() < at || down.old.strong_count() > 0 => {
+                        return Err(down.why.clone());
+                    }
+                    None => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        (self.begin(down.number, deadline), left)
+                    }
+                };
                 // Nobody else tries meanwhile.
-                down.again = Some((deadline + wait, wait));
-                (down.number, wait)
+                down.again = Some((deadline + wait.max(FIRST_WAIT), wait));
+                (opening, down.number, wait)
             }
         };
-        let made = connect(&self.end, number, &self.name, &self.config, deadline);
+        let made = match opening.0.recv_timeout(opening.1) {
+            Ok(made) => made,
+            Err(RecvTimeoutError::Timeout) => {
+                let why = "the plugin has not opened its backend yet".to_owned();
+                if let Link::Down(down) = &mut *self.link() {
+                    down.why.clone_from(&why);
+                    down.opening = Some(opening.0);
+                }
+                return Err(why);
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(unavailable("there was no thread for it")),
+        };
         let made = made.and_then(|(connection, capabilities)| {
             match same(&self.capabilities, &capabilities) {
                 true => Ok(connection),
@@ -249,10 +282,31 @@ impl Remote {
                     old: Weak::new(),
                     number: number + 1,
                     again,
+                    opening: None,
                 });
                 Err(why)
             }
         }
+    }
+
+    /// Connects and opens the backend, on a thread that waits for the answer
+    /// after nobody else does.
+    fn begin(&self, number: u64, deadline: Instant) -> Receiver<Opened> {
+        let (tell, opening) = channel();
+        let (end, name, config) = (self.end.clone(), self.name.clone(), self.config.clone());
+        let open = move || {
+            let until = Instant::now() + OPENING;
+            // With nobody to tell, the connection is closed.
+            tell.send(connect(&end, number, &name, &config, deadline, until))
+                .ok();
+        };
+        if let Err(error) = std::thread::Builder::new()
+            .name("plugin open".into())
+            .spawn(open)
+        {
+            log::error!("no thread to open the plugin: {error}");
+        }
+        opening
     }
 
     /// A call of the contract: its answer, or what its absence means.
@@ -304,15 +358,15 @@ impl Remote {
     }
 }
 
-/// A new connection with the backend open at the other end, and what it
-/// can do.
+/// Makes a connection by `deadline`, and opens the backend by `until`.
 fn connect(
     end: &End,
     number: u64,
     name: &str,
     config: &Config,
     deadline: Instant,
-) -> Result<(Connection, Capabilities), BackendError> {
+    until: Instant,
+) -> Opened {
     let (connection, info, contract) = end.greet(number, deadline)?;
     if info.name != name {
         let why = format!("the plugin that is there now is {:?}", info.name);
@@ -337,10 +391,11 @@ fn connect(
         &connection,
         &OPEN,
         0,
-        deadline,
+        until,
         request,
         |reply: proto::OpenReply| text(reply.read()),
     ))?;
+    let deadline = until.min(Instant::now() + end.timeout);
     let request = Ok(proto::CapabilitiesRequest {});
     let capabilities = whole(call(
         end,
@@ -673,36 +728,11 @@ impl Backend for Remote {
         after: Option<&Cursor>,
         limit: u32,
     ) -> Result<KeyPage, BackendError> {
-        let request = proto::ListKeysRequest::new(ctx, after, limit);
-        self.ask(
-            &LIST_KEYS,
-            ctx.deadline,
-            request,
-            |reply: proto::ListKeysReply| match text(reply.read())? {
-                Ok(page) if page.keys.len() > limit as usize => {
-                    Err(format!("{} keys and not {limit}", page.keys.len()))
-                }
-                answer => Ok(answer),
-            },
-        )
+        ask!(self.LIST_KEYS(ctx, after, limit) ListKeysRequest ListKeysReply)
     }
 
     fn find_key(&self, ctx: &Context<'_>, id: &ObjectId) -> Result<Vec<Found>, BackendError> {
-        let request = proto::FindKeyRequest::new(ctx, id);
-        self.ask(
-            &FIND_KEY,
-            ctx.deadline,
-            request,
-            |reply: proto::FindKeyReply| {
-                match text(reply.read())? {
-                    // The journal destroys what this answers.
-                    Ok(found) if found.iter().any(|key| key.id.as_ref() != Some(id)) => {
-                        Err("a key with another label".to_owned())
-                    }
-                    answer => Ok(answer),
-                }
-            },
-        )
+        ask!(self.FIND_KEY(ctx, id) FindKeyRequest FindKeyReply)
     }
 
     fn refresh_ref(

@@ -261,6 +261,14 @@ fn long_data_has_one_mac() {
     let begun = lab.verify_as("lab", V, &first).unwrap();
     let ended = lab.mac(&next(&begun.correlation_value, b"", true));
     assert_eq!(ended, Err(ResultReason::InvalidCorrelationValue));
+    // The server said so and not the backend: the data goes on.
+    let last = MacVerifyRequest {
+        cryptographic_parameters: None,
+        correlation_value: begun.correlation_value,
+        final_indicator: Some(true),
+        ..verify(&id, b"second third", &whole)
+    };
+    assert_eq!(lab.verify(&last), Ok(true));
 }
 
 /// As the long data of an *Encrypt* does (`crypt.rs`).

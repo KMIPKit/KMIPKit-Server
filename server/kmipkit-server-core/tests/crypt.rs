@@ -664,6 +664,39 @@ fn long_data_comes_in_several_requests() {
     }
 }
 
+/// Everybody may ask for everything, and sees the objects of everybody.
+struct AllSeen;
+
+impl Permissions for AllSeen {
+    fn may(&self, _: &str, _: Operation) -> bool {
+        true
+    }
+    fn processes_with(&self, _: &str, _: State) -> bool {
+        false
+    }
+    fn sees(&self, _: &str, _: &str) -> bool {
+        true
+    }
+    fn owners_seen(&self, _: &str) -> Vec<String> {
+        vec!["lab".to_owned(), "other".to_owned()]
+    }
+}
+
+/// Two clients that may use one key do not go on with each other's data.
+#[test]
+fn a_correlation_value_is_of_the_client_that_began_and_not_of_the_key() {
+    let mut lab = lab();
+    let door: Box<dyn Operations> = Box::new(Arc::clone(&lab.core));
+    lab.desk = Desk::new(Box::new(AllSeen), door);
+    let id = lab.key(vec![]);
+    let value = lab.begin("lab", &id).unwrap();
+    lab.begin("other", &id).unwrap();
+    let next = more_to_encrypt(&id, &value, b"more", true);
+    let theirs = lab.encrypt_as("other", V, &next).unwrap_err();
+    assert_eq!(theirs, ResultReason::InvalidCorrelationValue);
+    lab.encrypt(&next).unwrap();
+}
+
 /// One answer, one text, for every value that is not good.
 #[test]
 fn a_correlation_value_is_of_the_client_the_key_and_the_operation_that_began() {
@@ -829,6 +862,10 @@ fn usage_limits_are_taken_before_and_only_by_what_protects() {
         done.sum()
     });
     assert_eq!((done, lab.count_left(&id)), (1, Some(0)));
+    // Before: with nothing left, the backend is not asked.
+    lab.cuts.next("crypt", Cut::Panic);
+    let refused = lab.encrypt(&encrypt(&id, CLEAR));
+    assert_eq!(refused.unwrap_err(), ResultReason::PermissionDenied);
 }
 
 /// What a use that failed took is given back by a batch that is undone: the
@@ -891,13 +928,22 @@ fn usage_limits_are_not_changed_once_they_are_used() {
     assert_eq!(lab.count_left(&id), Some(19));
 }
 
-/// Two uses of one key are in the backend together, and the catalogue has
-/// no transaction open meanwhile.
+/// Two uses of one key are in the backend together: one does not wait for
+/// the other.
 #[test]
 fn uses_of_one_key_run_at_the_same_time() {
     let lab = lab();
     let id = lab.key(vec![]);
+    let stop = Stop::default();
+    lab.cuts.next("crypt", Cut::Stopped(stop.clone()));
     std::thread::scope(|scope| {
+        let slow = scope.spawn(|| lab.encrypt(&encrypt(&id, CLEAR)));
+        stop.wait();
+        // One is with the backend, and another begins and ends.
+        let another = lab.encrypt(&encrypt(&id, CLEAR));
+        stop.go();
+        slow.join().unwrap().unwrap();
+        another.unwrap();
         for _ in 0..8 {
             scope.spawn(|| {
                 for _ in 0..10 {
@@ -910,7 +956,7 @@ fn uses_of_one_key_run_at_the_same_time() {
     });
     let used = "SELECT count(*)::text FROM audit WHERE operation IN ('Encrypt', 'Decrypt') AND \
                 outcome = 'success' AND object_id IS NOT NULL";
-    assert_eq!(lab.texts(used), [[Some("160".to_owned())]]);
+    assert_eq!(lab.texts(used), [[Some("162".to_owned())]]);
 }
 
 #[test]

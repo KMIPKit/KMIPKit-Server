@@ -540,3 +540,39 @@ released yet.
   bits from a backend that keeps masks, and *Locate* no longer finds it by a
   mask of no bits.
 - An identifier with a zero byte is *Object Not Found*, not *General Failure*.
+- **What a second audit found.**
+  - **The KMIP bridge finds a key pair that was destroyed by half.** If the
+    undo of a *Create Key Pair* was cut after the public object was destroyed,
+    the private key stayed in the other server for ever, and nothing looked
+    for it again. The journal finds it by its name and destroys it.
+  - **One machine with no certificate can no longer keep every client out.** 256
+    connections that said nothing took every place. The TLS handshakes under way
+    of one address (of one /64 in IPv6) are half of `limits.max_connections` at
+    most. Several machines at once are for a firewall.
+  - **The PKCS#11 plugin does not load a library that others can write.** The
+    page said that only root may, and nobody looked: whoever ran code as the
+    user of the server could have it load any file, beside the PIN. The file and
+    each folder of its path must be of root or of the user the plugin runs as,
+    and closed to writing by their group and by others. **A plugin whose library
+    is in such a folder does not open now**, and says which one it is.
+  - Every *Get* looks at the object again before it gives the key. Only the
+    first one of each object did: a later one gave a key that was destroyed,
+    obliterated or made sensitive while the backend answered.
+  - A plugin in a process of its own that takes long to refuse its settings is
+    not asked again. The server stopped waiting, took it for one that was not
+    there and tried again, so a slow token was given a wrong PIN several times.
+  - `max_streams` of the KMIP bridge is 64 unless told, and not 16: one client
+    could take every long data of the bridge. In the PKCS#11 plugin it is still
+    16, because each needs a session of the token. Its page says what to do.
+  - **PostgreSQL cancels a statement of the server that takes more than 30
+    seconds**, and nothing of its change is saved. A new setting,
+    `catalogue.statement_timeout_seconds`. There was no limit. A commit and the
+    changes of the schema have none.
+  - `checked` refuses a key with another label from `find_key`, and a page of
+    `list_keys` with more keys than were asked for. Only a plugin in a process
+    of its own was held to it. The server destroys what `find_key` gives.
+- **`check-plugin --endurance` does not fail a good plugin on a slow machine.** A
+  creation that had no answer by its short deadline ended the connection with the
+  plugin, which is right, and check 16 then asked for the key without asking
+  `health`, which is what connects again. It asks it now, as the server does, and
+  so does check 18.

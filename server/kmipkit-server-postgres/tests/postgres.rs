@@ -7,7 +7,8 @@ use std::time::Duration;
 use kmipkit::protocol::Enumerated;
 use kmipkit::spec::{ObjectType, State};
 use kmipkit_server_core::store::{
-    Attribute, KeyRef, Object, ObjectId, Search, SearchKey, Store, StoreError, UNIQUE_NAME,
+    Attribute, JournalKind, KeyRef, Object, ObjectId, Search, SearchKey, Store, StoreError,
+    UNIQUE_NAME,
 };
 use kmipkit_server_postgres::testing::{TestCatalogue, client};
 use kmipkit_server_postgres::{PgStore, PostgresConfig};
@@ -535,4 +536,66 @@ fn a_connection_that_died_is_replaced() {
     assert!(matches!(error, StoreError::Unavailable(_)), "{error}");
     assert_eq!(transaction.commit(), Err(StoreError::Aborted));
     works();
+}
+
+/// A statement that takes too long is cancelled, and nothing of its change is
+/// saved. The commit and the changes of the schema are not.
+#[test]
+fn a_statement_has_a_limit_and_a_commit_has_none() {
+    let catalogue = TestCatalogue::new();
+    let mut config = catalogue.config().clone();
+    config.statement_timeout = Duration::from_millis(200);
+
+    // Another server is at the schema, for longer than that.
+    let mut other = catalogue.client();
+    other
+        .batch_execute("SELECT pg_advisory_lock(x'004b4d49504b6974'::bigint)")
+        .unwrap();
+    let store = std::thread::scope(|scope| {
+        let opening = scope.spawn(|| PgStore::open(&config, "software"));
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!opening.is_finished(), "it waits for the other one");
+        drop(other);
+        opening.join().unwrap().expect("it opens")
+    });
+
+    // The row of the first is waited for, and only so long.
+    let (object, hour) = (ObjectId("one".to_owned()), Duration::from_secs(3600));
+    let mut first = store.begin().unwrap();
+    let kind = JournalKind::Create;
+    first.journal_open("default", &object, kind, hour).unwrap();
+    for _ in 0..2 {
+        let mut second = store.begin().unwrap();
+        let elsewhere = ObjectId("two".to_owned());
+        second
+            .journal_open("default", &elsewhere, kind, hour)
+            .unwrap();
+        let waited = second.journal_open("default", &object, kind, hour);
+        assert!(
+            matches!(&waited, Err(StoreError::Unavailable(why)) if why.contains("57014")),
+            "{waited:?}"
+        );
+        assert_eq!(second.commit(), Err(StoreError::Aborted));
+        let mut look = store.begin().unwrap();
+        let row = look.journal_open_on("default", &elsewhere).unwrap();
+        assert!(row.is_none(), "nothing of it was saved");
+    }
+
+    // A commit that takes longer than a statement may. PostgreSQL sees to it:
+    // one that waited for a standby and was cancelled would say it is saved.
+    drop(first);
+    catalogue
+        .client()
+        .batch_execute(
+            "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN PERFORM pg_sleep(0.6); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON journal \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow()",
+        )
+        .unwrap();
+    let mut slow = store.begin().unwrap();
+    slow.journal_open("default", &object, kind, hour).unwrap();
+    slow.commit().unwrap();
+    let mut look = store.begin().unwrap();
+    assert!(look.journal_open_on("default", &object).unwrap().is_some());
 }

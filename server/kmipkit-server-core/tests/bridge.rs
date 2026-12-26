@@ -561,6 +561,65 @@ fn the_journal_settles_what_the_network_lost() {
     near.settled();
 }
 
+/// The undo of a pair that is cut between its two objects: the journal has
+/// no reference, and finds the private one by its name.
+#[test]
+fn a_pair_that_is_undone_by_half_is_found_again() {
+    let other = Other::new();
+    let bridge = open(&other, &[]);
+    let settings = Settings {
+        journal_look_for: Duration::ZERO,
+        ..Settings::default()
+    };
+    let near = Lab::real(Arc::new(BridgePlugin), bridge, settings);
+    let denied: fn(&mut ttlv::Ttlv) = |message| {
+        with_tag(message, Tag::ResultReason, |value| {
+            *value = ttlv::Value::Enumeration(ResultReason::PermissionDenied.value());
+            true
+        });
+    };
+    // What the other server says of a public object that is destroyed.
+    for says in [|_: &mut ttlv::Ttlv| (), denied] {
+        // The object is not saved, so the pair is undone.
+        near.store.fail_at(4);
+        other.next(Operation::Destroy, Fault::Answers(|_| ()));
+        other.next(Operation::Destroy, Fault::RequestLost);
+        makings::pair(&near).unwrap_err();
+        near.store.fail_at(0);
+        assert_eq!(other.there(), 1);
+        assert_eq!(near.phases().last().unwrap(), "open");
+
+        other.next(Operation::Get, Fault::Answers(says));
+        near.pass();
+        assert_eq!(other.there(), 0);
+        near.settled();
+        other.asked();
+    }
+}
+
+/// What `find_key` gives, the server destroys: a key the other server gives
+/// for a name it has not is not given.
+#[test]
+fn a_key_with_another_name_is_not_found() {
+    let other = Other::new();
+    let bridge = open(&other, &[]);
+    bridge.create_key(&ctx(), &aes("mine")).unwrap();
+    let found = || bridge.find_key(&ctx(), &id("mine")).unwrap().len();
+    assert_eq!(found(), 1);
+    // As if the *Locate* had not looked at the name.
+    other.next(
+        Operation::GetAttributes,
+        Fault::Answers(|message| {
+            with_tag(message, Tag::NameValue, |value| {
+                *value = ttlv::Value::TextString("of somebody else".to_owned());
+                true
+            });
+        }),
+    );
+    assert_eq!(found(), 0);
+    other.asked();
+}
+
 /// What the other server makes is looked at before it is anybody's.
 #[test]
 fn an_answer_that_is_not_what_was_asked_is_not_given() {

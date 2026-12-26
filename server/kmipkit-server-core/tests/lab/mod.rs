@@ -41,7 +41,7 @@ pub mod other;
 pub use keeper::{Descriptions, Keeper};
 pub use kmipkit_server_core::core::{Core, Settings};
 pub use kmipkit_server_core::door::testing::Desk;
-pub use kmipkit_server_core::door::{Operations, WrittenPermissions};
+pub use kmipkit_server_core::door::{Operations, Permissions, WrittenPermissions};
 pub use kmipkit_server_core::gate::{Cut, Cuts, FailingBackend, Gate, Stop};
 pub use kmipkit_server_core::store::{
     FailingStore, JournalEnd, JournalKind, Object, Store, Transaction,
@@ -601,7 +601,16 @@ pub fn started(
     backend: Arc<dyn Backend>,
     settings: &Settings,
 ) -> (Arc<FailingStore>, Cuts, Arc<Core>, Desk) {
-    let store = Arc::new(FailingStore::new(Box::new(catalogue.open("fake").unwrap())));
+    started_on(catalogue.open("fake").unwrap(), backend, settings)
+}
+
+/// The same, on a catalogue that is reached in another way.
+pub fn started_on(
+    catalogue: impl Store + 'static,
+    backend: Arc<dyn Backend>,
+    settings: &Settings,
+) -> (Arc<FailingStore>, Cuts, Arc<Core>, Desk) {
+    let store = Arc::new(FailingStore::new(Box::new(catalogue)));
     let (backend, cuts) = FailingBackend::new(backend);
     let shared: Box<dyn Store> = Box::new(Arc::clone(&store));
     let core = Arc::new(Core::new(

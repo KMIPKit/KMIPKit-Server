@@ -1001,7 +1001,13 @@ impl Core {
                 }
                 Ok(Some(object))
             })?,
-            false => self.answer(call, &id, Ok(()))?,
+            // Asked again here too: the backend took its time, and the
+            // object may be destroyed, gone or sensitive by now.
+            false => {
+                let again = self.look(call, &id);
+                let again = again.and_then(|now| retrievable(&now.object, call.version));
+                self.answer(call, &id, again)?;
+            }
         }
         call.answered(id.0);
         Ok(payload)

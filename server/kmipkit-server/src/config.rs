@@ -365,6 +365,9 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
     if let Some(seconds) = section.number("connect_timeout_seconds", DAY)? {
         catalogue.connect_timeout = Duration::from_secs(seconds);
     }
+    if let Some(seconds) = section.number("statement_timeout_seconds", DAY)? {
+        catalogue.statement_timeout = Duration::from_secs(seconds);
+    }
     if let Some(connections) = section.number("idle_connections", 1024)? {
         catalogue.idle_connections = connections as usize;
     }

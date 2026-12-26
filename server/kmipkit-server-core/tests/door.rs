@@ -71,6 +71,10 @@ impl Lab {
     }
 
     fn start_with(limits: Limits, operations: Box<dyn Operations>) -> Lab {
+        Lab::start_at("127.0.0.1:0", limits, operations)
+    }
+
+    fn start_at(address: &str, limits: Limits, operations: Box<dyn Operations>) -> Lab {
         static NUMBER: AtomicUsize = AtomicUsize::new(0);
         let number = NUMBER.fetch_add(1, Ordering::SeqCst);
         let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -100,7 +104,7 @@ impl Lab {
         permissions.allow("app", vec![Operation::Query]);
 
         let settings = Settings {
-            address: "127.0.0.1:0".to_owned(),
+            address: address.to_owned(),
             certificate_file,
             key_file,
             client_ca_file: folder.join("ca.pem"),
@@ -358,6 +362,37 @@ fn no_more_connections_than_the_limit_in_all() {
     drop(first);
     lab.has_connections(1);
     assert!(lab.answers(&lab.lab));
+}
+
+#[test]
+fn one_machine_that_says_nothing_does_not_take_every_place() {
+    let limits = short(|limits| {
+        limits.max_connections = 8;
+        limits.handshake_timeout = Duration::from_secs(60);
+    });
+    let lab = Lab::start_at("[::]:0", limits, Box::new(NoOperations));
+    // They come from ::1, and the clients from 127.0.0.1.
+    let silent = || TcpStream::connect(("::1", lab.port)).unwrap();
+    let mut strangers: Vec<_> = (0..12).map(|_| silent()).collect();
+    lab.has_connections(4);
+    // The four that were too many are closed.
+    for stranger in &mut strangers[4..] {
+        assert!(!matches!(stranger.read(&mut [0]), Ok(1)));
+    }
+    assert!(lab.answers(&lab.lab));
+    // A handshake that ended is no longer counted: more clients than the
+    // half come from one address.
+    lab.has_connections(4);
+    drop(strangers);
+    lab.has_connections(0);
+    let clients: Vec<_> = (0..8).map(|_| lab.connect(&lab.lab).unwrap()).collect();
+    lab.has_connections(8);
+    drop(clients);
+    lab.has_connections(0);
+    // And a place of a handshake that failed is given back.
+    let again: Vec<_> = (0..4).map(|_| silent()).collect();
+    lab.has_connections(4);
+    drop(again);
 }
 
 #[test]

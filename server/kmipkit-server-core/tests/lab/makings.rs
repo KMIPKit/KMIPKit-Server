@@ -102,7 +102,10 @@ fn declared(lab: &Lab, [create, pair, import]: [fn(&Lab) -> Answer<String>; 3]) 
     ];
     let capabilities = lab.truth.capabilities();
     let declared = |(call, making)| capabilities.declares(call).then_some(making);
-    all.into_iter().filter_map(declared).collect()
+    let makings: Vec<Making> = all.into_iter().filter_map(declared).collect();
+    // Or a test that goes over them would pass and prove nothing.
+    assert!(!makings.is_empty(), "the plugin makes no keys");
+    makings
 }
 
 pub fn a_key_that_is_made_and_not_saved_is_not_left(lab: &Lab) {

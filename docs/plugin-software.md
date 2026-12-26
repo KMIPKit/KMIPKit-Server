@@ -38,6 +38,12 @@ into it.
   asks, the same as any other cipher, and never by itself. **Nothing turns
   them off**: the plugin has no setting for it, and the server has none
   yet. A client that may encrypt may encrypt with them.
+- **A 3DES key that is registered is taken as it comes.** If its first and
+  second part are equal, or its second and third, what it does is single DES,
+  with a key of 56 bits, and the object still says 168. NIST SP 800-67 does
+  not allow such a key, and an OASIS test case registers one
+  (`TC-STREAM-ENC-2`), so the server does not refuse it: **whoever registers
+  3DES keys has to check them**.
 
 What an attacker gets in each case is in
 [decision 0016](decisions/0016-the-reference-and-the-master-key-of-the-software-plugin.md).

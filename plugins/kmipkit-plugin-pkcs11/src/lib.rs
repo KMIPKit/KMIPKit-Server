@@ -80,7 +80,8 @@ impl Plugin for Pkcs11Plugin {
                 format!("the PKCS#11 plugin does not speak contract {}", config.core),
             ));
         }
-        let settings = Settings::from_json(&config.settings)?;
+        let mut settings = Settings::from_json(&config.settings)?;
+        settings.library = settings::library(&settings.library)?;
         let loaded = LoadedLibrary {
             path: settings.library.display().to_string(),
             sha256: fingerprint(&settings.library)?,

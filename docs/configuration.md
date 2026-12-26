@@ -95,6 +95,7 @@ catalogue:
   schema: kmipkit
   ca_file: catalogue-ca.pem
   connect_timeout_seconds: 10
+  statement_timeout_seconds: 30
   idle_connections: 4
 
 plugin:
@@ -189,6 +190,19 @@ Each is a whole number, 1 or more.
 
 A client that keeps a connection open and silent for longer than
 `idle_timeout_seconds` finds it closed, and connects again.
+
+Whoever reaches the port takes a place before it shows a certificate, until its
+TLS handshake ends or `handshake_timeout_seconds` pass. So that one machine
+cannot keep the clients out, **the handshakes under way of one address are half
+of `max_connections` at most**; one more is closed, before TLS. An IPv6 address
+counts by its /64. This does not stop:
+
+- **Several machines at once.** Together they take every place, and no new client
+  gets in while they go on. The clients that are connected stay. That is for a
+  firewall.
+- **What comes through a proxy or a balancer that hides the address of the
+  client.** All of it counts as one address, so one machine can use up the half
+  that is for all.
 
 ## `clients`: who gets in, and what each may do
 
@@ -290,6 +304,7 @@ The server opens it before the plugin, and does not start without it.
 | `schema` | `kmipkit` | The schema of the catalogue, made if it is not there. One catalogue per schema |
 | `ca_file` | none | The authorities that may have signed the certificate of PostgreSQL, in PEM. Added to those of the system. Giving it asks for TLS with a local server too |
 | `connect_timeout_seconds` | 10 | How long connecting may take |
+| `statement_timeout_seconds` | 30 | How long PostgreSQL may take for one statement. Then PostgreSQL cancels it: nothing of the change is saved, and the client is answered *General Failure*. It is of each statement, and a request has several. A commit has no limit, nor do the changes of the schema when the server starts |
 | `idle_connections` | 4 | How many connections stay open when nobody uses them. With more requests at once than this, the server opens a connection for each of the rest and is slower ([`performance.md`](performance.md)) |
 
 **Set `idle_connections` to how many requests you expect at once.** With 16
@@ -393,7 +408,8 @@ told the `program` of one
 | A use of a key in several requests was half way | It is lost: *Invalid Correlation Value*, and the client begins again |
 | The plugin comes back | The server connects by itself, some seconds later. It waits longer after each attempt that fails, up to 30 seconds |
 | It comes back with another name, or able to do other things than before | It is not used, and the log says it. Start the server again |
-| It refuses its settings when it comes back | It is not asked again until the server starts again: a wrong PIN tried many times locks a token |
+| It refuses its settings when it comes back | It is not asked again until the server starts again: a wrong PIN tried many times locks a token. Also if it takes longer to refuse them than the server waits |
+| It takes long to open when it comes back | The backend is down until it opens. It is not asked a second time meanwhile |
 
 A plugin that hangs is noticed by the task of the journal, which asks it how
 it is every `journal.interval_seconds` and gives it `timeout_seconds` to

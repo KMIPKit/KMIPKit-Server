@@ -349,7 +349,12 @@ plugin. A call that breaks one never reaches the backend.
   with the last piece, answer `BadParameters`.
 
 An answer that is not what its step asks for is `Internal`: the last piece
-gives the end result, and any other the reference to go on.
+gives the end result, and any other the reference to go on. So are random bytes
+that are not as many as were asked for.
+
+A page of `list_keys` with more keys than its limit, and a key with another label
+from `find_key`, are `Unavailable`: they say nothing of what the backend has. The
+server destroys what `find_key` gives, and it asks again.
 
 ## Capabilities
 

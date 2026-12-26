@@ -532,6 +532,48 @@ fn a_backend_that_destroys_later_has_nothing_removed_through_kmip() {
     assert_eq!(lab.keys().len(), 1);
 }
 
+/// The first *Get* writes *Fresh*, and the others write nothing on the
+/// object: they look at it again all the same.
+#[test]
+fn a_second_get_that_is_overtaken_gives_nothing() {
+    let lab = Lab::new();
+    let sensitive = || Change::Set(Attribute::Sensitive(true));
+    type Overtakes<'a> = &'a dyn Fn(&str);
+    let overtakes: [(Overtakes<'_>, ResultReason); 3] = [
+        (
+            &|id| lab.destroy(id).unwrap(),
+            ResultReason::ObjectDestroyed,
+        ),
+        (
+            &|id| lab.obliterate("lab", id).unwrap(),
+            ResultReason::ObjectNotFound,
+        ),
+        (
+            &|id| lab.change(id, sensitive()).unwrap(),
+            ResultReason::Sensitive,
+        ),
+    ];
+    for (overtake, reason) in overtakes {
+        let id = lab.create().unwrap();
+        lab.get(V30, &id, None).unwrap();
+        let stop = Stop::default();
+        lab.cuts.next("export_key", Cut::Stopped(stop.clone()));
+        let given = std::thread::scope(|scope| {
+            let get = scope.spawn(|| lab.get(V30, &id, None));
+            stop.wait();
+            overtake(&id);
+            stop.go();
+            get.join().unwrap()
+        });
+        assert_eq!(given, Err(reason));
+        let lines = lab.audit();
+        let last = lines.last().unwrap();
+        assert_eq!(last.1, "Get");
+        assert!(last.3.starts_with("failed"), "{last:?}");
+    }
+    lab.settled();
+}
+
 #[test]
 fn a_get_that_waited_for_a_destroy_gives_nothing() {
     let lab = Lab::new();
