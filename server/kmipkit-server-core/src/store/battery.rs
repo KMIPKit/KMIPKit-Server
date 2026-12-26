@@ -1695,4 +1695,32 @@ pub fn the_objects_with_a_key_come_in_pages_and_their_keys_are_known(open: &Open
     known.sort_by_key(|key| key.0.len());
     assert_eq!(known, [asked[0].clone(), asked[3].clone()]);
     assert_eq!(store.known_keys(TENANT, &[]), Ok(Vec::new()));
+    let label = id("in the backend");
+    change(store.as_ref(), |t| {
+        for (key, of) in [(&asked[0], Some("b")), (&asked[3], Some("d"))] {
+            assert_eq!(t.object_of_key(TENANT, key)?, of.map(id));
+        }
+        // Of nobody, and of another tenant.
+        assert_eq!(t.object_of_key(TENANT, &asked[1])?, None);
+        assert_eq!(t.object_of_key(TENANT, &asked[2])?, None);
+        assert_eq!(t.labelled(TENANT, &id("a"))?, Some(id("a")));
+        assert_eq!(t.labelled(TENANT, &id("e"))?, None);
+        assert_eq!(t.labelled(TENANT, &label)?, None);
+        let object = Object {
+            label: Some(label.clone()),
+            ..key("f")
+        };
+        t.insert_object(TENANT, &object)?;
+        assert_eq!(t.labelled(TENANT, &label)?, Some(id("f")));
+        // Its key is not called as it is.
+        assert_eq!(t.labelled(TENANT, &id("f"))?, None);
+        let making = id("being made");
+        let minute = Duration::from_secs(60);
+        t.journal_open(TENANT, &id("g"), Some(&making), JournalKind::Import, minute)?;
+        assert_eq!(t.labelled(TENANT, &making)?, Some(id("g")));
+        t.journal_open(TENANT, &id("h"), None, JournalKind::Create, minute)?;
+        assert_eq!(t.labelled(TENANT, &id("h"))?, Some(id("h")));
+        Ok(())
+    })
+    .expect("looked");
 }

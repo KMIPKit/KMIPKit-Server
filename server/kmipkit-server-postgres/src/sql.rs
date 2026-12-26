@@ -160,6 +160,18 @@ macro_rules! journal_entry {
 
 pub(crate) const JOURNAL_OPEN_ON: &str = journal_entry!("tenant = $1 AND object_id = $2");
 
+pub(crate) const LABELLED: &str = "\
+    SELECT id FROM objects \
+        WHERE tenant = $1 AND (id = $2 AND key_label IS NULL OR key_label = $2) \
+    UNION ALL \
+    SELECT object_id FROM journal \
+        WHERE phase = 'open' AND tenant = $1 \
+            AND (object_id = $2 AND key_label IS NULL OR key_label = $2) \
+    LIMIT 1";
+
+pub(crate) const OBJECT_OF_KEY: &str =
+    "SELECT id FROM objects WHERE tenant = $1 AND key_ref = $2 LIMIT 1";
+
 pub(crate) const JOURNAL_DUE_ALL_TENANTS: &str =
     journal_entry!("due_at <= clock_timestamp() ORDER BY due_at, seq LIMIT $1::bigint");
 

@@ -286,6 +286,16 @@ pub trait Transaction {
         object: &ObjectId,
     ) -> Result<Option<JournalEntry>, StoreError>;
 
+    /// The object whose key has this label in the backend, or on which an
+    /// operation is open whose key has it. One of them, if there are several.
+    fn labelled(&mut self, tenant: &str, label: &ObjectId) -> Result<Option<ObjectId>, StoreError>;
+
+    /// The object of the tenant whose key has this reference. A key has one
+    /// object: whoever adds one for a key that was there asks this first, in
+    /// the same transaction.
+    fn object_of_key(&mut self, tenant: &str, key: &KeyRef)
+    -> Result<Option<ObjectId>, StoreError>;
+
     /// The open operations whose time has come, of **every tenant**, the
     /// longest due first, `limit` at most. For the server's own task, never
     /// for the request of a client.
