@@ -157,5 +157,7 @@ is told them, and the states of an object. [`docs/crypt.md`](docs/crypt.md)
 has how a client encrypts and decrypts with a key, and what it is answered
 when it may not. [`docs/compare.md`](docs/compare.md) has how the server finds
 that a backend lost a key, or has one nobody knows.
+[`docs/backup.md`](docs/backup.md) has how to copy the catalogue and restore
+it, and why a restored one waits for somebody to say yes.
 [`docs/performance.md`](docs/performance.md) has what was
 measured.

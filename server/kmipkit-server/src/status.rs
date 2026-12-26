@@ -14,7 +14,7 @@ use kmipkit_plugin::Health;
 use rustix::fs::Mode;
 use rustix::process::umask;
 
-use crate::compare;
+use crate::{compare, restored};
 
 const CAN_SERVE: &str = "can serve";
 const BACKEND: &str = "backend: ";
@@ -28,6 +28,8 @@ const NO_BACKEND: u8 = 3;
 pub struct Now {
     /// Whether the catalogue answers.
     pub catalogue: Result<(), String>,
+    /// Why it was restored from a copy, if nobody has accepted it.
+    pub restored: Option<String>,
     /// How the backend was when it was last asked.
     pub backend: Health,
     /// Whether requests reach it.
@@ -51,6 +53,11 @@ pub fn text(now: Now) -> String {
     let (mut cannot, mut degraded) = (Vec::new(), Vec::new());
     if let Err(why) = now.catalogue {
         cannot.push(format!("the catalogue: {why}"));
+    }
+    if let Some(why) = now.restored {
+        cannot.push(format!(
+            "the catalogue was restored from a copy, and waits to be compared and accepted: {why}"
+        ));
     }
     let backend = match now.backend {
         Health::Ok if !now.backend_used => {
@@ -140,11 +147,13 @@ impl Status {
     }
 
     /// Answers whoever connects, until `stop` is set: with `text`, or with
-    /// what `compare` writes if that is what it asks for, one at a time.
+    /// what `compare` writes if that is what it asks for, one at a time, or
+    /// with what `accept` does.
     pub fn run(
         &self,
         stop: &AtomicBool,
         text: impl Fn() -> String,
+        accept: impl Fn(UnixStream),
         compare: impl Fn(&UnixStream) + Sync,
     ) {
         let (compare, telling) = (&compare, &AtomicBool::new(false));
@@ -154,7 +163,10 @@ impl Status {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 };
-                if !asks_to_compare(&mut asks) {
+                let asked = asked(&mut asks);
+                if asked == *restored::ASKED.as_bytes() {
+                    accept(asks);
+                } else if asked != *compare::ASKED.as_bytes() {
                     // It fits in what the kernel keeps: who does not read it
                     // holds nobody. Who is gone does not matter.
                     asks.write_all(text().as_bytes()).ok();
@@ -171,12 +183,15 @@ impl Status {
     }
 }
 
-/// Whether that is what it writes. Who writes nothing asks how the server is,
-/// and holds the others no longer than this.
-fn asks_to_compare(asks: &mut UnixStream) -> bool {
+/// The first word it writes. Who writes nothing asks how the server is, and
+/// holds the others no longer than this.
+fn asked(asks: &mut UnixStream) -> [u8; compare::ASKED.len()] {
     let mut said = [0; compare::ASKED.len()];
     asks.set_read_timeout(Some(Duration::from_millis(200))).ok();
-    asks.read_exact(&mut said).is_ok() && said == *compare::ASKED.as_bytes()
+    match asks.read_exact(&mut said) {
+        Ok(()) => said,
+        Err(_) => Default::default(),
+    }
 }
 
 impl Drop for Status {
@@ -218,6 +233,7 @@ mod tests {
     fn well() -> Now {
         Now {
             catalogue: Ok(()),
+            restored: None,
             backend: Health::Ok,
             backend_used: true,
             configuration: None,
@@ -277,6 +293,11 @@ mod tests {
             ..well()
         });
         assert!(said.contains("\ncannot serve: the catalogue: not available\nnothing is"));
+        let said = text(Now {
+            restored: Some("somebody said so".to_owned()),
+            ..well()
+        });
+        assert!(said.starts_with("alive\ncannot serve: the catalogue was restored"));
         let waits = "the audit trail waits in the catalogue: the disk is full";
         for (audit_stops, says) in [(false, "can serve\ndegraded"), (true, "\ncannot serve")] {
             let said = text(Now {

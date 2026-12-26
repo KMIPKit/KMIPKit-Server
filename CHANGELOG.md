@@ -647,3 +647,17 @@ released yet.
     and the command ends with 3, where it ended with 1. There is a fifth line, the
     last comparison.
   - Schema change 6, made when the server starts: an index of the references.
+- **A catalogue that is restored from a copy is known, and held** (decision 0068,
+  [`docs/backup.md`](docs/backup.md)). The copies are made and restored with the
+  tools of PostgreSQL.
+  - The server performs nothing on it, and tells the backend nothing, until it is
+    compared with the backend and `kmipkit-server restored accept <status_socket>`
+    says yes. What the copy had half done is closed and told, never settled.
+  - `kmipkit-server restored <file>` marks one that nothing shows, such as a disk
+    or a virtual machine that was put back.
+  - `catalogue.new_timeline_is_a_restore`: a PostgreSQL that began a new timeline
+    counts as restored, a standby that took over among them. `true` unless told.
+  - A schema that was restored in part does not open.
+  - `kmipkit-server audit verify` says that a copy was restored, if a line does,
+    when the files have lines the catalogue lost.
+  - Schema change 9, made when the server starts: the place of the catalogue.

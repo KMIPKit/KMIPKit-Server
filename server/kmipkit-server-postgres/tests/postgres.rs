@@ -610,3 +610,134 @@ fn a_statement_has_a_limit_and_a_commit_has_none() {
     let mut look = store.begin().unwrap();
     assert!(look.journal_open_on("default", &object).unwrap().is_some());
 }
+
+/// The place the catalogue says it is in.
+fn say_home(catalogue: &TestCatalogue, change: &str) {
+    let change = format!("UPDATE meta SET home = {change}");
+    let changed = catalogue.client().batch_execute(&change);
+    changed.expect("the place is written");
+}
+
+fn accept(store: &PgStore) {
+    let mut transaction = store.begin().expect("a transaction");
+    transaction.accept_restored("a note").expect("accepted");
+    transaction.commit().expect("saved");
+}
+
+#[test]
+fn a_catalogue_restored_from_a_copy_says_so_until_it_is_accepted() {
+    let catalogue = TestCatalogue::new();
+    let store = catalogue.open("software").expect("open");
+    let copy = catalogue.copy();
+    // To make a copy changes nothing.
+    assert_eq!(store.restored(), Ok(None));
+
+    let other = catalogue.elsewhere();
+    other.restore(&copy);
+    let restored = other.open("software").expect("a copy opens");
+    let why = restored.restored().expect("read").expect("restored");
+    assert!(why.contains("another place"), "{why}");
+    drop(restored);
+    let restored = other.open("software").expect("and again");
+    assert!(restored.restored().expect("read").is_some(), "still");
+    accept(&restored);
+    assert_eq!(restored.restored(), Ok(None));
+    assert_eq!(store.restored(), Ok(None), "the first one is where it was");
+
+    // In the place of the one that was lost.
+    drop(store);
+    catalogue.restore(&copy);
+    let store = catalogue.open("software").expect("a copy opens");
+    assert!(store.restored().expect("read").is_some());
+    accept(&store);
+    assert_eq!(store.restored(), Ok(None));
+
+    // What nothing shows, somebody says.
+    store.mark_restored().expect("marked");
+    let why = store.restored().expect("read").expect("restored");
+    assert!(why.contains("said so"), "{why}");
+}
+
+/// Going back to a point in time changes the timeline, and nothing else.
+#[test]
+fn a_new_timeline_is_a_restore_unless_the_operator_says_otherwise() {
+    let catalogue = TestCatalogue::new();
+    let store = catalogue.open("software").expect("open");
+    say_home(&catalogue, "regexp_replace(home, '[^/]*$', 'FFFFFFFF')");
+    let why = store.restored().expect("read").expect("restored");
+    assert!(why.contains("and it was on FFFFFFFF"), "{why}");
+    let mut config = catalogue.config().clone();
+    config.new_timeline_is_a_restore = false;
+    let store = PgStore::open(&config, "software").expect("open");
+    assert_eq!(store.restored(), Ok(None));
+    // Another database is one all the same.
+    say_home(&catalogue, "'1/' || home");
+    assert!(store.restored().expect("read").is_some());
+}
+
+#[test]
+fn a_catalogue_from_before_it_knew_its_place_is_taken_to_be_in_it() {
+    let catalogue = TestCatalogue::new();
+    drop(catalogue.open("software").expect("open"));
+    say_home(&catalogue, "NULL");
+    let store = catalogue.open("software").expect("open");
+    assert_eq!(store.restored(), Ok(None));
+}
+
+/// The power goes while a copy is restored. As the documentation says to do
+/// it, nothing is left; done in another way, what is left does not open.
+#[test]
+fn a_restore_that_is_cut_leaves_nothing_or_what_does_not_open() {
+    let catalogue = TestCatalogue::new();
+    let store = catalogue.open("software").expect("open");
+    let mut transaction = store.begin().expect("a transaction");
+    let object = Object {
+        id: ObjectId("a".to_owned()),
+        object_type: Enumerated::Known(ObjectType::SymmetricKey),
+        state: Enumerated::Known(State::PreActive),
+        owner: "lab".to_owned(),
+        key: Some(KeyRef(vec![1])),
+        class: None,
+        format: None,
+        public: None,
+        attributes: Vec::new(),
+    };
+    transaction
+        .insert_object("default", &object)
+        .expect("added");
+    transaction.commit().expect("saved");
+    let copy = catalogue.copy();
+    let other = catalogue.elsewhere();
+    let is_there = || {
+        let sql = "SELECT 1 FROM pg_namespace WHERE nspname = $1";
+        let rows = other.client().query(sql, &[&catalogue.config().schema]);
+        !rows.expect("the schemas").is_empty()
+    };
+
+    // The list of what is in a copy is at its start, so half of one is cut in
+    // the middle of the rows, and what is there of it is restored.
+    let mut cut_in_the_rows = 0;
+    for parts in 1..=9 {
+        let half = &copy[..copy.len() * parts / 10];
+        let whole = ["--single-transaction", "--exit-on-error"];
+        assert!(!other.restores(half, &whole), "{parts}: it is said");
+        assert!(!is_there(), "{parts}: nothing is left");
+        assert!(!other.restores(half, &["--exit-on-error"]), "{parts}");
+        if is_there() {
+            cut_in_the_rows += 1;
+            refused(other.open("software"));
+            other.lose();
+        }
+    }
+    assert!(cut_in_the_rows > 0);
+    // Every row is there, and none of the keys of the tables.
+    let rows = ["--section=pre-data", "--section=data"];
+    assert!(other.restores(&copy, &rows));
+    let error = refused(other.open("software")).to_string();
+    assert!(error.contains("did not get to its end"), "{error}");
+    other.restore(&copy);
+    let store = other.open("software").expect("whole, it opens");
+    let mut transaction = store.begin().expect("a transaction");
+    let found = transaction.object("default", &object.id).expect("read");
+    assert_eq!(found.expect("it is there").object, object);
+}

@@ -1,0 +1,321 @@
+//! A catalogue of yesterday with a backend of today: what the server does
+//! when it starts on it, and what it never does. The copies are made and
+//! restored with the programs of PostgreSQL, as `docs/backup.md` says.
+
+use std::sync::atomic::AtomicBool;
+
+use kmipkit_plugin::ErrorKind;
+use kmipkit_server_core::core::compare::Difference;
+
+mod lab;
+use lab::makings::of_key;
+use lab::*;
+
+const V: Version = Version::V2_1;
+static GOING: AtomicBool = AtomicBool::new(false);
+
+fn lab() -> Lab {
+    let settings = Settings {
+        compare_confirm_after: Duration::ZERO,
+        ..Settings::default()
+    };
+    Lab::with(FakePlugin::new(), settings)
+}
+
+fn name(name: &str) -> Attribute {
+    Attribute::Name(Name::new(name))
+}
+
+/// The server stops, its catalogue is replaced by the copy, and it starts.
+fn restore(lab: &mut Lab, copy: &[u8]) {
+    lab.catalogue.restore(copy);
+    lab.restart();
+    assert!(lab.core.held().is_some(), "it is held");
+}
+
+fn compare(core: &Core) -> Vec<Difference> {
+    let mut found = Vec::new();
+    core.compare(&|| false, &mut |difference| found.push(difference.clone()))
+        .unwrap();
+    found
+}
+
+/// The labels of the keys no object has, and of the objects without theirs.
+fn unknown_and_gone(found: &[Difference]) -> (Vec<String>, Vec<String>) {
+    let (mut unknown, mut gone) = (Vec::new(), Vec::new());
+    for difference in found {
+        match difference {
+            Difference::Unknown { label, .. } => unknown.push(label.clone().unwrap().0),
+            Difference::Gone { object, .. } => gone.push(object.0.clone()),
+            _ => {}
+        }
+    }
+    unknown.sort();
+    (unknown, gone)
+}
+
+/// All the time and the passes the journal wants.
+fn time_passes(lab: &Lab) {
+    for _ in 0..4 {
+        lab.later(100_000);
+        lab.core.pass();
+    }
+}
+
+fn compromise(lab: &Lab, id: &str) {
+    let code = Some(RevocationReasonCode::KeyCompromise);
+    lab.revoke(V, id, code, Some(77)).unwrap();
+}
+
+/// The worst that could happen: the copy was made while a key was being
+/// created and another destroyed. Both operations ended after it, the first
+/// key is in use and the second was not destroyed. No old row touches them.
+#[test]
+fn what_a_copy_has_half_done_is_never_settled() {
+    let mut lab = lab();
+    let kept = lab.create().unwrap();
+    lab.cuts.next("destroy_key", Cut::RequestLost);
+    lab.destroy(&kept).unwrap_err();
+    let told = lab.create().unwrap();
+    lab.activate(&told).unwrap();
+    lab.cuts
+        .next("set_state", Cut::Refused(ErrorKind::Unavailable));
+    compromise(&lab, &told);
+    lab.cuts.next("create_key", Cut::AnswerLost);
+    lab.create().unwrap_err();
+    assert_eq!(
+        lab.phases().iter().filter(|phase| *phase == "open").count(),
+        3
+    );
+    let copy = lab.catalogue.copy();
+    let keys = lab.keys();
+    let made = keys
+        .iter()
+        .flatten()
+        .find(|id| **id != kept && **id != told);
+    let made = made.unwrap().clone();
+
+    restore(&mut lab, &copy);
+    let before = lab.rows();
+    time_passes(&lab);
+    assert_eq!(lab.keys(), keys);
+    assert_eq!(lab.rows(), before, "nothing is settled");
+    // Whoever asks, for whatever, in each version.
+    for version in Version::ALL {
+        for refused in [
+            lab.create_as("lab", version).err(),
+            lab.get(version, &kept, None).err(),
+            lab.one("lab", version, destroy_item(version, Some(&kept)))
+                .err(),
+        ] {
+            assert_eq!(refused, Some(ResultReason::GeneralFailure));
+        }
+    }
+
+    // Not before it is compared, whose report sees what the rows hide.
+    let refused = lab.core.accept_restored().unwrap_err();
+    assert!(refused.contains("not compared"), "{refused}");
+    lab.core.compare(&|| true, &mut |_| ()).unwrap_err();
+    lab.core.accept_restored().unwrap_err();
+    let found = compare(&lab.core);
+    assert_eq!(unknown_and_gone(&found), (vec![made.clone()], vec![]));
+    let states = |found: &Difference| {
+        matches!(found, Difference::Different { object, what }
+            if object.0 == told && what[0].contains("Compromised here and Active"))
+    };
+    assert!(found.iter().any(states), "{found:?}");
+    assert_eq!(lab.rows(), before);
+
+    let mut left: Vec<_> = lab.core.accept_restored().unwrap();
+    left.sort_by_key(|entry| entry.id.0);
+    let left: Vec<_> = left.iter().map(|row| (row.kind, &*row.object.0)).collect();
+    let expected = [
+        (JournalKind::Destroy, &*kept),
+        (JournalKind::State, &*told),
+        (JournalKind::Create, &*made),
+    ];
+    assert_eq!(left, expected);
+    lab.core.accept_restored().unwrap_err();
+    time_passes(&lab);
+    assert_eq!(lab.keys(), keys, "every key is there");
+    assert_eq!(lab.backend_state(&told), State::Active, "and is as it was");
+    assert_eq!(lab.state(&told), State::Compromised);
+    assert!(!lab.phases().contains(&"open".to_owned()));
+    let lines = lab.audit();
+    let last = lines.last().unwrap();
+    assert_eq!((&*last.0, &*last.1), ("-", "Restore"));
+    assert!(last.3.contains("with 3 operations"), "{}", last.3);
+    let closed = lines
+        .iter()
+        .filter(|line| line.3.contains("a copy that was"));
+    assert_eq!(closed.count(), 3);
+
+    // It serves, and what is asked now is done.
+    lab.destroy(&kept).unwrap();
+    let new = lab.create().unwrap();
+    let mut keys: Vec<_> = [new, told, made].map(Some).into();
+    keys.sort();
+    assert_eq!(lab.keys(), keys);
+}
+
+/// What moved since the copy was made: it is said, and none of it is guessed.
+#[test]
+fn a_catalogue_of_yesterday_with_a_backend_of_today() {
+    let mut lab = lab();
+    let destroyed = lab.create().unwrap();
+    let revoked = lab.create().unwrap();
+    lab.activate(&revoked).unwrap();
+    let rotated = lab.create_with(V, vec![name("payroll")]).unwrap();
+    let copy = lab.catalogue.copy();
+
+    lab.destroy(&destroyed).unwrap();
+    let code = Some(RevocationReasonCode::CessationOfOperation);
+    lab.revoke(V, &revoked, code, None).unwrap();
+    let once = lab.re_key("lab", V, &of_key(&rotated)).unwrap();
+    let twice = lab.re_key("lab", V, &of_key(&once)).unwrap();
+    let made = lab.create().unwrap();
+    let keys = lab.keys();
+
+    restore(&mut lab, &copy);
+    let found = compare(&lab.core);
+    let mut since = vec![once.clone(), twice.clone(), made.clone()];
+    since.sort();
+    assert_eq!(
+        unknown_and_gone(&found),
+        (since.clone(), vec![destroyed.clone()])
+    );
+    let moved = |found: &&Difference| {
+        matches!(found, Difference::Different { object, what }
+            if object.0 == revoked && what[0].contains("Active here and Deactivated"))
+    };
+    assert_eq!(found.iter().filter(moved).count(), 1, "{found:?}");
+    assert_eq!(found.len(), 5);
+    assert_eq!(lab.core.accept_restored().unwrap(), []);
+    time_passes(&lab);
+    assert_eq!(lab.keys(), keys);
+
+    // The key that is gone gets its mark, as at any other time.
+    assert!(lab.core.compare_now(&GOING));
+    lab.core.confirm(&GOING);
+    let marked = lab.locate(V, vec![Attribute::KeyValuePresent(false)]);
+    assert_eq!(marked, [destroyed]);
+    // The name is of the key of yesterday, and those made since are of nobody
+    // the server knows. None of their identifiers is given again.
+    assert_eq!(lab.locate(V, vec![name("payroll")]), [rotated.as_str()]);
+    let new = lab.create().unwrap();
+    assert!(!since.contains(&new));
+    // Two that disagree on a state: the key is used if both allow it.
+    assert_eq!(lab.state(&revoked), State::Active);
+    assert_eq!(lab.backend_state(&revoked), State::Deactivated);
+}
+
+/// Two servers alive on two copies, and one backend: neither takes the keys
+/// of the other for its own to undo.
+#[test]
+fn two_servers_on_two_copies_destroy_nothing_of_each_other() {
+    let lab = lab();
+    let shared = lab.create().unwrap();
+    lab.cuts.next("create_key", Cut::AnswerLost);
+    lab.create().unwrap_err();
+    let copy = lab.catalogue.copy();
+    lab.settled();
+
+    let elsewhere = lab.catalogue.elsewhere();
+    elsewhere.restore(&copy);
+    let backend = Arc::from(lab.plugin.open(&Config::new("{}")).unwrap());
+    let (_, _, other, _) = started(&elsewhere, backend, &lab.settings);
+    assert!(other.held().is_some());
+    assert_eq!(lab.core.held(), None);
+    // The rehearsal of a restore: the first goes on, and loses nothing.
+    let mine = lab.create().unwrap();
+    other.pass();
+    let found = compare(&other);
+    assert_eq!(unknown_and_gone(&found), (vec![mine.clone()], vec![]));
+    lab.settled();
+    // Nobody should say yes with the first alive.
+    other.accept_restored().unwrap();
+    other.pass();
+    other.compare_now(&GOING);
+    other.confirm(&GOING);
+    lab.settled();
+    let mut keys = vec![Some(shared), Some(mine)];
+    keys.sort();
+    assert_eq!(lab.keys(), keys);
+}
+
+/// The yes is one transaction: cut anywhere, it was said or it was not.
+#[test]
+fn a_yes_that_is_cut_was_said_or_was_not() {
+    let mut lab = lab();
+    lab.cuts.next("create_key", Cut::AnswerLost);
+    lab.create().unwrap_err();
+    let copy = lab.catalogue.copy();
+    let keys = lab.keys();
+    restore(&mut lab, &copy);
+    compare(&lab.core);
+    // The place and the rows; the line of the row, that of the yes, the end.
+    for write in 1..=4 {
+        lab.store.fail_at(write);
+        lab.core.accept_restored().unwrap_err();
+        assert!(lab.core.held().is_some(), "write {write}");
+        assert_eq!(lab.phases(), ["open"]);
+        assert!(!lab.audit().iter().any(|line| line.1 == "Restore"));
+    }
+    // The server falls there: the next one holds it too, and compares again.
+    lab.restart();
+    assert!(lab.core.held().is_some());
+    compare(&lab.core);
+    lab.store.lose_the_answer_at(4);
+    let said = lab.core.accept_restored().unwrap_err();
+    assert!(said.starts_with("it is accepted"), "{said}");
+    assert_eq!(lab.core.held(), None);
+    assert_eq!(lab.phases(), ["failed"]);
+    time_passes(&lab);
+    assert_eq!(lab.keys(), keys);
+}
+
+/// The PostgreSQL of a server that runs goes back in time under it: what was
+/// open then is not settled, and a yes to one server is a yes to all.
+#[test]
+fn a_catalogue_that_goes_back_under_a_server_is_held_by_it() {
+    let lab = lab();
+    let id = lab.create().unwrap();
+    let second = lab.plugin.open(&Config::new("{}")).unwrap();
+    let (_, _, other, _) = started(&lab.catalogue, Arc::from(second), &lab.settings);
+    let sql = "UPDATE meta SET home = regexp_replace(home, '[^/]*$', 'FFFFFFFF'); \
+               UPDATE journal SET phase = 'open', kind = 'destroy', due_at = now()";
+    lab.catalogue.client().batch_execute(sql).unwrap();
+    let keys = lab.keys();
+    for core in [&lab.core, &other] {
+        core.pass();
+        assert!(core.held().unwrap().contains("timeline"));
+    }
+    assert_eq!(lab.keys(), keys);
+    assert_eq!(lab.create().err(), Some(ResultReason::GeneralFailure));
+    compare(&other);
+    assert_eq!(other.accept_restored().unwrap().len(), 1);
+    lab.core.pass();
+    assert_eq!(lab.core.held(), None);
+    assert_eq!(lab.keys(), keys);
+    lab.destroy(&id).unwrap();
+}
+
+/// Nobody can say yes while the backend does not answer: nothing was compared.
+/// When it is back the catalogue is held all the same.
+#[test]
+fn with_the_backend_away_a_restored_catalogue_waits() {
+    let mut lab = lab();
+    lab.create().unwrap();
+    let copy = lab.catalogue.copy();
+    restore(&mut lab, &copy);
+    lab.cuts.next("health", Cut::RequestLost);
+    lab.core.pass();
+    assert!(!lab.core.gate().is_open());
+    lab.core.compare(&|| false, &mut |_| ()).unwrap_err();
+    lab.core.accept_restored().unwrap_err();
+    lab.core.pass();
+    assert!(lab.core.gate().is_open() && lab.core.held().is_some());
+    assert_eq!(compare(&lab.core), []);
+    lab.core.accept_restored().unwrap();
+    lab.create().unwrap();
+}
