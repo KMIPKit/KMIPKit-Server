@@ -660,4 +660,4 @@ released yet.
   - A schema that was restored in part does not open.
   - `kmipkit-server audit verify` says that a copy was restored, if a line does,
     when the files have lines the catalogue lost.
-  - Schema change 9, made when the server starts: the place of the catalogue.
+  - A schema change, made when the server starts: the place of the catalogue.

@@ -22,7 +22,7 @@ label and destroy it.
    no format of ours. A program that copies tables would have to follow every
    change of the schema, and would do worse what `pg_dump` does.
    [`backup.md`](../backup.md) has the procedure, and the tests run it.
-2. **A catalogue knows its place** (schema change 9): the identifier of the
+2. **A catalogue knows its place** (a schema change): the identifier of the
    PostgreSQL, the numbers of the database and of the table of the objects, and
    the timeline. A copy brings the place of the original. If it is not the one
    it is in, it was restored. `pg_restore` makes another table, a copied
