@@ -65,6 +65,13 @@ impl Core {
         Ok(held.why.is_some())
     }
 
+    /// Holds a catalogue that did not say whether it was restored.
+    pub(super) fn hold_unasked(&self, error: &StoreError) {
+        let why = format!("nobody knows whether it was: {error}");
+        log::warn!("the catalogue may have been restored from a copy: {why}");
+        self.hold_of().why = Some(why);
+    }
+
     /// A comparison that began while the catalogue was held for this reason
     /// got to its end.
     pub(super) fn compared_while_held(&self, since: &str) {

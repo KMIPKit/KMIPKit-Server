@@ -249,10 +249,10 @@ impl Core {
             audit_sent: Mutex::new(Instant::now()),
             held: Mutex::default(),
         };
-        // Before anybody asks for anything. If the catalogue does not answer,
-        // nothing can be performed either, and each pass asks it again.
+        // Before anybody asks for anything. If the catalogue does not say, it is
+        // held until a pass is told.
         if let Err(error) = core.look_whether_restored() {
-            log::warn!("nobody knows whether the catalogue was restored: {error}");
+            core.hold_unasked(&error);
         }
         core
     }

@@ -8,8 +8,8 @@ back to a point in time. The server makes no copies.
 What the server does is know that its catalogue was restored. The keys are in a
 backend that went on living after the copy was made, and a server that went on
 as if nothing had happened could destroy keys that are in use. So it performs
-nothing until you compare the two and say yes. The reasons are in
-[decision 0068](decisions/0068-a-catalogue-that-was-restored.md).
+nothing until you compare the two and say yes. The reasons are in [decision
+0068](decisions/0068-a-catalogue-that-was-restored.md).
 
 ## What to copy
 
@@ -53,8 +53,8 @@ pg_dump --format=custom --schema=kmipkit --file=kmipkit.dump \
 ## Restoring it
 
 1. **Stop every server of the catalogue that was lost, and keep them stopped.**
-   If you cannot reach one, take from it the way into the backend. See
-   [two servers alive](#two-servers-alive).
+   If you cannot reach one, take from it the way into the backend. See [two
+   servers alive](#two-servers-alive).
 2. **Move the file of `audit.send_to`** to another name, and keep it. The new
    lines have places that the old ones had.
 3. **Restore**, in a database where the schema is not:
@@ -67,9 +67,9 @@ pg_dump --format=custom --schema=kmipkit --file=kmipkit.dump \
 
    With `--single-transaction`, one that is cut leaves nothing, and is done
    again. Without it, what is left lacks tables or their keys, and the server
-   does not open it: remove the schema and begin again. **Look that it ended with 0
-   before you start the server**, which makes an empty catalogue where there is
-   none.
+   does not open it: remove the schema and begin again. **Look that it ended
+   with 0 before you start the server**, which makes an empty catalogue where
+   there is none.
 4. **If you did not use `pg_restore`, say that it was restored:**
 
    ```bash
@@ -79,7 +79,8 @@ pg_dump --format=custom --schema=kmipkit --file=kmipkit.dump \
    The server sees by itself what `pg_restore` made, a database that was
    copied, and a PostgreSQL that went back to a point in time. **It cannot see
    a disk, a volume or a virtual machine that was put back**: nothing in the
-   database shows it. The command is never wrong after a restore, so use it if in doubt.
+   database shows it. The command is never wrong after a restore, so use it if
+   in doubt.
 5. **Let nobody but you in**: leave your own client alone in `clients`, for
    step 8.
 6. **Start the server.** It needs a
@@ -97,11 +98,12 @@ pg_dump --format=custom --schema=kmipkit --file=kmipkit.dump \
    below. The second command is refused if no comparison got to its end since
    the server started. It writes what the copy had half done.
 8. **Do again what was done since the copy and matters**: above all the
-   *Revoke* and the *Destroy*. The old file of the audit trail has them: `kmipkit-server
-   audit verify` with that file stops at the first line that the catalogue
-   does not have, and those from there on are what was done since.
-9. **Let the others in**: write the clients again, and
-   [have the file read](configuration.md#reading-the-file-again).
+   *Revoke* and the *Destroy*. The old file of the audit trail has them:
+   `kmipkit-server audit verify` with that file stops at the first line that
+   the catalogue does not have, and those from there on are what was done
+   since.
+9. **Let the others in**: write the clients again, and [have the file
+   read](configuration.md#reading-the-file-again).
 
 ## What the comparison says now
 
@@ -121,10 +123,10 @@ An identifier the server gave since is not given again: they are random.
 
 A copy of a server that is running may have operations open in its
 [journal](journal.md). They ended long ago, and the copy does not know how. To
-finish them as after a power cut would destroy a key that a client was told
-it has, or one whose *Destroy* was refused. So **the server never settles
-them**. When you say yes they are closed as failed, the backend is not called,
-and each is written in the answer of the command and in the audit trail:
+finish them as after a power cut would destroy a key that a client was told it
+has, or one whose *Destroy* was refused. So **the server never settles them**.
+When you say yes they are closed as failed, the backend is not called, and each
+is written in the answer of the command and in the audit trail:
 
 | Half done in the copy | What to look at |
 |---|---|
@@ -135,15 +137,16 @@ and each is written in the answer of the command and in the audit trail:
 ## The audit trail
 
 The chain of a restored catalogue fits: it ends where the copy did, and goes on
-with a line whose operation is `Restore`, and one for each thing that was half done.
+with a line whose operation is `Restore`, and one for each thing that was half
+done.
 
 `kmipkit-server audit verify` with the files from before **says that it is
 broken**, and ends with 3: they have lines that the catalogue lost. It names
-the line that says that a copy was restored, if there is one. **It cannot
-tell whether that is the whole reason**: somebody who took lines out and
-restored a copy to hide it leaves the same. The lines of the old files are the
-proof of what was done. With `audit.key_file`, the line `Restore` was written by who
-has the key; without it, whoever writes in the database can write one.
+the line that says that a copy was restored, if there is one. **It cannot tell
+whether that is the whole reason**: somebody who took lines out and restored a
+copy to hide it leaves the same. The lines of the old files are the proof of
+what was done. With `audit.key_file`, the line `Restore` was written by who has
+the key; without it, whoever writes in the database can write one.
 
 With the files from after, it fits.
 
@@ -158,12 +161,12 @@ Two servers on two copies of a catalogue, with one backend:
 - The keys of each are `unknown` to the other.
 
 The one that was not restored does not know of the other, and nothing in the
-backend says that there are two. So: the old one stopped, or without its way into
-the backend, before you say yes. Until then the restored one only
-asks the backend, and changes nothing in it.
+backend says that there are two. So: the old one stopped, or without its way
+into the backend, before you say yes. Until then the restored one only asks the
+backend, and changes nothing in it.
 
-Several servers on **one** catalogue are another thing: one yes is for all of them, and the
-others know in a few seconds.
+Several servers on **one** catalogue are another thing: one yes is for all of
+them, and the others know in a few seconds.
 
 ## A standby that takes over
 
@@ -175,32 +178,33 @@ catalogue, also if it was running, and waits for you.
   that is right: it is a catalogue from some moments before.
 - **If it has them all**, because its replication is synchronous, set
   [`catalogue.new_timeline_is_a_restore`](configuration.md#catalogue-postgresql)
-  to `false`. Then going back to a point in time is not seen either, and
-  step 4 is not optional.
+  to `false`. Then going back to a point in time is not seen either, and step 4
+  is not optional.
 
 `pg_upgrade` makes another PostgreSQL, and the server holds the catalogue after
 it too.
 
 ## Rehearse it
 
-A copy that was never restored is not one yet. In another database, with the first server working:
+A copy that was never restored is not one yet. In another database, with the
+first server working:
 
 1. Make a copy and restore it: `createdb rehearsal`, and steps 3 and 6 with a
    configuration file whose `catalogue.database`, `listen.address`,
    `status_socket` and `audit.send_to` are others.
-2. Compare. With the backend of the first server this changes nothing in it. What it says is what
-   was done since the copy.
-3. **Do not say yes with the backend of the first server.** Stop it and remove the
-   database. To go to the end, use a backend that is a copy too. The software plugin
-   has nothing outside the catalogue, so with it you can.
+2. Compare. With the backend of the first server this changes nothing in it.
+   What it says is what was done since the copy.
+3. **Do not say yes with the backend of the first server.** Stop it and remove
+   the database. To go to the end, use a backend that is a copy too. The
+   software plugin has nothing outside the catalogue, so with it you can.
 
 Write down how long it took.
 
-The tests do it on every change, with `pg_dump` and `pg_restore` of
-PostgreSQL 18: a server that is copied, lost, restored in another database, compared and accepted
-(`server/kmipkit-server/tests/server.rs`); each row of the tables above, with
-the fake backend (`server/kmipkit-server-core/tests/restored.rs`); and a
-restore that is cut (`server/kmipkit-server-postgres/tests/postgres.rs`).
-Going back to a point in time was tried by hand, to see what changes in PostgreSQL;
-the tests write that change themselves. A
-copy with a real HSM, and `pg_upgrade`, were not tried.
+The tests do it on every change, with `pg_dump` and `pg_restore` of PostgreSQL
+18: a server that is copied, lost, restored in another database, compared and
+accepted (`server/kmipkit-server/tests/server.rs`); each row of the tables
+above, with the fake backend (`server/kmipkit-server-core/tests/restored.rs`);
+and a restore that is cut (`server/kmipkit-server-postgres/tests/postgres.rs`).
+Going back to a point in time was tried by hand, to see what changes in
+PostgreSQL; the tests write that change themselves. A copy with a real HSM, and
+`pg_upgrade`, were not tried.

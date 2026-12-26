@@ -321,3 +321,20 @@ fn with_the_backend_away_a_restored_catalogue_waits() {
     lab.core.accept_restored().unwrap();
     lab.create().unwrap();
 }
+
+/// A catalogue that does not say whether it was restored is held until it does.
+#[test]
+fn a_catalogue_that_does_not_answer_is_held_until_it_does() {
+    let lab = lab();
+    let store = Arc::new(FailingStore::new(Box::new(
+        lab.catalogue.open("fake").unwrap(),
+    )));
+    store.away(true);
+    let backend = lab.plugin.open(&Config::new("{}")).unwrap();
+    let shared: Box<dyn Store> = Box::new(Arc::clone(&store));
+    let core = Core::new(shared, Gate::new(backend), lab.settings.clone());
+    assert!(core.held().is_some());
+    store.away(false);
+    core.pass();
+    assert_eq!(core.held(), None);
+}
