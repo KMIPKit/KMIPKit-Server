@@ -66,9 +66,10 @@ named.
 8. **Maximum Response Size** (section 9.12). The item that would make the
    response larger than the client asked fails with *Response Too Large*
    and keeps its operation, as the OASIS test cases MSGENC expect; the
-   batch then stops or goes on as for any failure. If not even that
-   failure fits, it is sent, being the least there is to say, and the
-   batch ends. An operation that changes something will have to know
+   batch then stops or goes on as for any failure. If that failure does
+   not fit, it goes without its *Result Message*, which KMIP does not
+   require; if not even so, it is sent, being the least there is to say,
+   and the batch ends. An operation that changes something will have to know
    before it does it; the four operations of today change nothing.
 9. **Every response has *Time Stamp* and *Server Correlation Value*.** The
    value is `<run>-<number>`: 64 random bits taken when the server starts,

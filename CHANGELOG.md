@@ -588,3 +588,6 @@ released yet.
   - It does not ask the token for a PSS signature with a salt of 0 bytes: the
     answer is *Unsupported Cryptographic Parameters*. One that somebody else
     made is verified as before.
+- A failure that does not fit in the *Maximum Response Size* of the client goes
+  without its *Result Message*. It was sent whole, over the size, though without
+  the message it could fit.
