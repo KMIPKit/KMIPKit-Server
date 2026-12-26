@@ -220,7 +220,7 @@ certificate.
 
 *Query* with *Query Profiles* says which profiles of OASIS the server fulfils as
 it is running ([decision 0069](decisions/0069-the-baseline-server.md)). With the
-settings above it says **none**, because each of them asks for this TLS and no
+default settings it says **none**, because each of them asks for this TLS and no
 other (Profiles 2.0 and 2.1, section 3.1):
 
 ```yaml
