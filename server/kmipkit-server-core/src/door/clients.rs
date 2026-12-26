@@ -2,26 +2,38 @@
 //!
 //! A client is a certificate that was enrolled. Nothing a certificate says
 //! about itself in words is trusted: a certificate is compared by its
-//! SHA-256 fingerprint, or by the bytes of its subject together with the
-//! key of the authority that signed it
-//! (`docs/decisions/0014-a-client-is-an-enrolled-certificate.md`).
+//! SHA-256 fingerprint, or by its serial number or the bytes of its subject
+//! together with the key of the authority that signed it
+//! (`docs/decisions/0014-a-client-is-an-enrolled-certificate.md` and
+//! `docs/decisions/0062-the-identity-of-the-clients.md`).
+
+use std::collections::HashMap;
 
 use kmipkit::s2c::Refusal;
-use kmipkit::spec::{Operation, ResultReason, State};
+use kmipkit::spec::{Enumeration, Operation, ResultReason, State};
 use kmipkit_plugin::Client;
-use openssl::hash::MessageDigest;
+use openssl::bn::BigNum;
 use openssl::pkey::{PKey, Public};
-use openssl::x509::{X509, X509NameRef};
+use openssl::x509::{X509, X509Name, X509NameRef};
+
+use super::passwords::{PasswordHash, User};
 
 /// What the audit trail says of a user the configuration does not have. The
 /// text the client sent is not written: people type passwords where their name
 /// goes.
 pub const UNKNOWN_USER: &str = "(unknown)";
 
-/// How a certificate was enrolled.
+/// How a certificate was enrolled, or denied.
 pub enum Enrolment {
     /// This certificate and no other: the SHA-256 of its DER encoding.
     Fingerprint([u8; 32]),
+    /// The certificate with this serial number that this authority signed.
+    IssuerAndSerial {
+        /// The public key of the authority.
+        issuer_key: PKey<Public>,
+        /// The serial number, which is in what the authority signed.
+        serial: BigNum,
+    },
     /// Any certificate with this subject that this authority signed, so
     /// that a renewed certificate needs no new enrolment.
     IssuerAndSubject {
@@ -75,9 +87,84 @@ impl Enrolment {
         })
     }
 
+    /// The enrolment of the certificate with this serial number, in
+    /// hexadecimal, with or without `:` between the bytes, that the
+    /// authority `issuer` signed: one certificate in PEM, and one of
+    /// `authorities`, those the listener accepts.
+    pub fn issuer_and_serial_number(
+        issuer: &[u8],
+        serial: &str,
+        authorities: &[u8],
+    ) -> Result<Enrolment, String> {
+        let unreadable = |_| "issuer_file cannot be read as a PEM certificate".to_owned();
+        let digits: String = serial.chars().filter(|digit| *digit != ':').collect();
+        // `from_hex_str` stops at the first thing that is no digit. RFC 5280
+        // has 20 bytes at most.
+        if !(1..=64).contains(&digits.len()) || !digits.bytes().all(|d| d.is_ascii_hexdigit()) {
+            return Err("serial_number must be hexadecimal, 64 digits at most".to_owned());
+        }
+        let serial = BigNum::from_hex_str(&digits).map_err(|error| error.to_string())?;
+        let issuer = X509::stack_from_pem(issuer).map_err(unreadable)?;
+        let [issuer] = issuer.as_slice() else {
+            return Err("issuer_file must have one certificate".to_owned());
+        };
+        let issuer_key = issuer.public_key().map_err(unreadable)?;
+        // Another file here, such as that of the client, would fit nothing,
+        // and what was to be denied would get in.
+        let accepted = X509::stack_from_pem(authorities).map_err(unreadable)?;
+        let is_it = |one: &X509| one.public_key().is_ok_and(|key| key.public_eq(&issuer_key));
+        if !accepted.iter().any(is_it) {
+            return Err("issuer_file is not an authority of the listener".to_owned());
+        }
+        Ok(Enrolment::IssuerAndSerial { issuer_key, serial })
+    }
+
+    /// The more exact, the lower.
+    fn rank(&self) -> u8 {
+        match self {
+            Enrolment::Fingerprint(_) => 0,
+            Enrolment::IssuerAndSerial { .. } => 1,
+            Enrolment::IssuerAndSubject { .. } => 2,
+        }
+    }
+
+    /// What it fits, for the log and the audit trail.
+    fn text(&self) -> String {
+        let of = |key: &PKey<Public>| {
+            let key = key.public_key_to_der().unwrap_or_default();
+            hex(&openssl::sha::sha256(&key))
+        };
+        match self {
+            Enrolment::Fingerprint(fingerprint) => {
+                format!("certificate SHA-256 {}", hex(fingerprint))
+            }
+            Enrolment::IssuerAndSerial { issuer_key, serial } => format!(
+                "serial number {} of the authority with the key SHA-256 {}",
+                hex(&serial.to_vec()),
+                of(issuer_key)
+            ),
+            Enrolment::IssuerAndSubject {
+                issuer_key,
+                subject,
+            } => {
+                let name = X509Name::from_der(subject).map(|name| text_of(&name));
+                format!(
+                    "subject {:?} (SHA-256 {}) of the authority with the key SHA-256 {}",
+                    name.unwrap_or_default(),
+                    hex(&openssl::sha::sha256(subject)),
+                    of(issuer_key)
+                )
+            }
+        }
+    }
+
     fn is_of(&self, certificate: &X509, fingerprint: &[u8]) -> bool {
         match self {
             Enrolment::Fingerprint(enrolled) => enrolled == fingerprint,
+            Enrolment::IssuerAndSerial { issuer_key, serial } => {
+                certificate.serial_number().to_bn().ok().as_ref() == Some(serial)
+                    && certificate.verify(issuer_key).unwrap_or(false)
+            }
             Enrolment::IssuerAndSubject {
                 issuer_key,
                 subject,
@@ -96,6 +183,13 @@ impl PartialEq for Enrolment {
         match (self, other) {
             (Enrolment::Fingerprint(one), Enrolment::Fingerprint(other)) => one == other,
             (
+                Enrolment::IssuerAndSerial { issuer_key, serial },
+                Enrolment::IssuerAndSerial {
+                    issuer_key: other_key,
+                    serial: other_serial,
+                },
+            ) => serial == other_serial && issuer_key.public_eq(other_key),
+            (
                 Enrolment::IssuerAndSubject {
                     issuer_key,
                     subject,
@@ -110,50 +204,139 @@ impl PartialEq for Enrolment {
     }
 }
 
-/// The certificates that were enrolled, each with the name of its client.
+/// The certificates that were enrolled, each with the name of its client;
+/// those that are denied; and the users of each client.
 #[derive(Default)]
-pub struct Clients(Vec<(Enrolment, String)>);
+pub struct Clients {
+    enrolled: Vec<(Enrolment, String)>,
+    denied: Vec<Enrolment>,
+    users: HashMap<String, Vec<User>>,
+}
 
 impl Clients {
     /// Enrols a certificate as the client `name`. A client may have
     /// several: its name is what the permissions are about.
     pub fn enrol(&mut self, name: impl Into<String>, enrolment: Enrolment) {
-        self.0.push((enrolment, name.into()));
+        self.enrolled.push((enrolment, name.into()));
+    }
+
+    /// Denies a certificate, whatever enrols it.
+    pub fn deny(&mut self, certificate: Enrolment) {
+        self.denied.push(certificate);
+    }
+
+    /// Adds a user of the client `client`. From the first one on, the client
+    /// is asked for a user and its password. It fails if the client has this
+    /// user already, or nobody can be called so.
+    pub fn add_user(
+        &mut self,
+        client: &str,
+        name: impl Into<String>,
+        password: PasswordHash,
+    ) -> Result<(), &'static str> {
+        let (name, users) = (
+            name.into(),
+            self.users.entry(client.to_owned()).or_default(),
+        );
+        if name == UNKNOWN_USER {
+            return Err("is what the audit trail says of a user that is not there");
+        }
+        if users.iter().any(|user| user.name == name) {
+            return Err("this user is written twice");
+        }
+        users.push(User { name, password });
+        Ok(())
     }
 
     /// Whether this name, or these certificates, are enrolled already.
     pub fn has(&self, name: &str, enrolment: &Enrolment) -> bool {
         let is = |(enrolled, client): &(Enrolment, String)| client == name || enrolled == enrolment;
-        self.0.iter().any(is)
+        self.enrolled.iter().any(is)
     }
 
-    /// The client the certificate `der` is of, and the fingerprint of the
-    /// certificate, for the log. A fingerprint wins over an issuer and
-    /// subject: it is the more exact of the two.
+    /// Whether a certificate that is denied may still get in, written in
+    /// another form with another fingerprint: one is denied by its
+    /// fingerprint, and a client is enrolled by its subject.
+    pub fn denies_what_can_be_rewritten(&self) -> bool {
+        self.denied.iter().any(|denied| denied.rank() == 0)
+            && self
+                .enrolled
+                .iter()
+                .any(|(enrolled, _)| enrolled.rank() == 2)
+    }
+
+    /// The users of a client: none if it is asked for no password.
+    pub(super) fn users_of(&self, client: &str) -> &[User] {
+        self.users.get(client).map_or(&[], Vec::as_slice)
+    }
+
+    /// Everything that is written of the clients, a text for each thing. With
+    /// it goes what makes two of the same text different, which is a secret:
+    /// the hash of a password.
+    pub fn written(&self, permissions: &WrittenPermissions) -> Vec<(String, String)> {
+        let mut all = Vec::new();
+        for (enrolment, client) in &self.enrolled {
+            let names = |of: Vec<String>| match of.is_empty() {
+                true => "nothing".to_owned(),
+                false => of.join(", "),
+            };
+            let may = permissions
+                .operations
+                .iter()
+                .filter(|(name, _)| name == client);
+            let may = may.flat_map(|(_, all)| all.iter().map(|one| one.wire_name().to_owned()));
+            let with = permissions.states.iter().filter(|(name, _)| name == client);
+            let with = with.flat_map(|(_, all)| all.iter().map(|one| one.wire_name().to_owned()));
+            let text = format!(
+                "client {client:?}, {}; it may ask for {}; it processes with keys that are not \
+                 Active: {}",
+                enrolment.text(),
+                names(may.collect()),
+                names(with.collect())
+            );
+            all.push((text, String::new()));
+            for user in self.users_of(client) {
+                let text = format!("user {:?} of client {client:?}", user.name);
+                all.push((text, user.password.text()));
+            }
+        }
+        let denied = self.denied.iter();
+        all.extend(denied.map(|denied| (format!("denied: {}", denied.text()), String::new())));
+        all
+    }
+
+    /// The client the certificate `der` is of, or why it is of none, and the
+    /// fingerprint of the certificate, for the log. One that is denied is of
+    /// none. A fingerprint wins over a serial number, and that over a
+    /// subject: the most exact of the three.
     ///
     /// The client is as a plugin is told of it (`kmipkit_plugin::Client`).
     /// Its subject and its issuer are texts for the log of a backend: the
     /// server compares neither (decision 0014).
-    pub(crate) fn of_certificate(&self, der: &[u8]) -> (Option<Client>, String) {
-        let digest = openssl::hash::hash(MessageDigest::sha256(), der);
-        let (Ok(certificate), Ok(digest)) = (X509::from_der(der), digest) else {
-            return (None, "unreadable".to_owned());
+    pub(crate) fn of_certificate(&self, der: &[u8]) -> (Result<Client, &'static str>, String) {
+        let digest = openssl::sha::sha256(der);
+        let Ok(certificate) = X509::from_der(der) else {
+            return (Err("cannot be read"), "unreadable".to_owned());
         };
-        let found = |exact: bool| {
-            self.0.iter().find(|(enrolment, _)| {
-                matches!(enrolment, Enrolment::Fingerprint(_)) == exact
-                    && enrolment.is_of(&certificate, &digest)
-            })
-        };
-        let hex = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        let client = found(true).or_else(|| found(false)).map(|(_, name)| {
-            let mut sha256 = [0; 32];
-            sha256.copy_from_slice(&digest);
+        let is_it = |enrolment: &Enrolment| enrolment.is_of(&certificate, &digest);
+        if self.denied.iter().any(is_it) {
+            return (Err("is denied"), hex(&digest));
+        }
+        let fits = self
+            .enrolled
+            .iter()
+            .filter(|(enrolment, _)| is_it(enrolment));
+        let found = fits.min_by_key(|(enrolment, _)| enrolment.rank());
+        let client = found.map(|(_, name)| {
             let (subject, issuer) = (certificate.subject_name(), certificate.issuer_name());
-            Client::new(name, sha256, text_of(subject), text_of(issuer))
+            Client::new(name, digest, text_of(subject), text_of(issuer))
         });
-        (client, hex)
+        (client.ok_or("is not enrolled"), hex(&digest))
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A name of a certificate as a text for people: `CN=lab, O=Example`.
@@ -251,7 +434,14 @@ pub fn seen<T>(
 
 #[cfg(test)]
 mod tests {
+    use openssl::bn::BigNumContext;
+    use openssl::ec::EcGroup;
+    use openssl::ecdsa::EcdsaSig;
+    use openssl::nid::Nid;
+    use openssl::sha::sha256;
+
     use super::*;
+    use crate::door::certificates::Identity;
 
     #[test]
     fn a_fingerprint_is_64_hexadecimal_digits_and_nothing_else() {
@@ -301,5 +491,167 @@ mod tests {
         let missing = seen::<i32>(&permissions, "lab", None).unwrap_err();
         assert_eq!(format!("{hidden:?}"), format!("{missing:?}"));
         assert_eq!(hidden.reason, ResultReason::ObjectNotFound);
+    }
+
+    /// Of `certificate`, whose client the clients are asked for.
+    fn client_of(clients: &Clients, certificate: &X509) -> Result<String, &'static str> {
+        let (found, _) = clients.of_certificate(&certificate.to_der().unwrap());
+        found.map(|client| client.name)
+    }
+
+    fn serial_of(certificate: &X509) -> String {
+        let serial = certificate.serial_number().to_bn().unwrap();
+        serial.to_hex_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_serial_number_is_of_one_certificate_of_one_authority() {
+        let authority = Identity::authority("the authority", (-1, 1)).unwrap();
+        // Another with the same name, that signs what it is told.
+        let twin = Identity::authority("the authority", (-1, 1)).unwrap();
+        let one = authority.issue("app", (-1, 1)).unwrap();
+        let another = authority.issue("app", (-1, 1)).unwrap();
+        let (pem, serial) = (
+            authority.certificate_pem().unwrap(),
+            serial_of(one.certificate()),
+        );
+        let mut both = pem.clone();
+        both.extend(twin.certificate_pem().unwrap());
+
+        let mut clients = Clients::default();
+        let of = |issuer: &[u8], serial: &str, all: &[u8]| {
+            Enrolment::issuer_and_serial_number(issuer, serial, all)
+        };
+        clients.enrol("app", of(&pem, &serial, &pem).unwrap());
+        assert_eq!(client_of(&clients, one.certificate()).as_deref(), Ok("app"));
+        let not_enrolled = Err("is not enrolled");
+        assert_eq!(client_of(&clients, another.certificate()), not_enrolled);
+        let mut of_twin = Clients::default();
+        let twin_pem = twin.certificate_pem().unwrap();
+        of_twin.enrol("app", of(&twin_pem, &serial, &both).unwrap());
+        assert_eq!(client_of(&of_twin, one.certificate()), not_enrolled);
+
+        // As OpenSSL and a page of an authority write it.
+        let pairs: Vec<&str> = serial
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| std::str::from_utf8(pair).unwrap())
+            .collect();
+        let written = format!("00:{}", pairs.join(":").to_lowercase());
+        assert!(clients.has("another", &of(&pem, &written, &pem).unwrap()));
+        for wrong in ["", "0x10", "-1", "12 34", &"1".repeat(65)] {
+            assert!(of(&pem, wrong, &pem).is_err(), "{wrong}");
+        }
+        // The file of the client, one of two authorities, and none.
+        let client = one.certificate_pem().unwrap();
+        for issuer in [&client[..], &both, &twin_pem, b""] {
+            assert!(of(issuer, &serial, &pem).is_err());
+        }
+    }
+
+    #[test]
+    fn what_is_denied_is_denied_however_it_is_enrolled() {
+        let authority = Identity::authority("the authority", (-1, 1)).unwrap();
+        let stolen = authority.issue("app", (-1, 1)).unwrap();
+        let renewed = authority.issue("app", (-1, 1)).unwrap();
+        let (stolen, renewed) = (stolen.certificate(), renewed.certificate());
+        let pem = authority.certificate_pem().unwrap();
+        let fingerprint = |of: &X509| Enrolment::Fingerprint(sha256(&of.to_der().unwrap()));
+        let serial =
+            |of: &X509| Enrolment::issuer_and_serial_number(&pem, &serial_of(of), &pem).unwrap();
+        let subject =
+            |of: &X509| Enrolment::issuer_and_subject_of(&of.to_pem().unwrap(), &pem).unwrap();
+        for denied in [fingerprint(stolen), serial(stolen)] {
+            let mut clients = Clients::default();
+            clients.enrol("by fingerprint", fingerprint(stolen));
+            clients.enrol("by serial number", serial(stolen));
+            clients.enrol("by subject", subject(stolen));
+            // The most exact one, wherever it is written.
+            let of = client_of(&clients, stolen);
+            assert_eq!(of.as_deref(), Ok("by fingerprint"));
+            clients.enrolled.reverse();
+            assert_eq!(client_of(&clients, stolen), of);
+            clients.enrolled.pop();
+            let of = client_of(&clients, stolen);
+            assert_eq!(of.as_deref(), Ok("by serial number"));
+
+            clients.deny(denied);
+            assert_eq!(client_of(&clients, stolen), Err("is denied"));
+            let of = client_of(&clients, renewed);
+            assert_eq!(of.as_deref(), Ok("by subject"));
+        }
+    }
+
+    /// The same certificate with its ECDSA signature (r, s) written as
+    /// (r, n - s), which anybody can do and is as valid (decision 0062).
+    fn twin_of(certificate: &X509) -> X509 {
+        let mut order = BigNum::new().unwrap();
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        group
+            .order(&mut order, &mut BigNumContext::new().unwrap())
+            .unwrap();
+        let before = certificate.signature().as_slice();
+        let signature = EcdsaSig::from_der(before).unwrap();
+        let r = signature.r().to_owned().unwrap();
+        let after = EcdsaSig::from_private_components(r, &order - signature.s()).unwrap();
+        let after = after.to_der().unwrap();
+        let der = certificate.to_der().unwrap();
+        // SEQUENCE, its length in two bytes, what is signed and its algorithm,
+        // and a BIT STRING of less than 128 bytes with the signature.
+        assert_eq!(der[..2], [0x30, 0x82]);
+        let mut inside = der[4..der.len() - before.len() - 3].to_vec();
+        inside.extend([0x03, after.len() as u8 + 1, 0]);
+        inside.extend(after);
+        let mut twin = vec![0x30, 0x82];
+        twin.extend((inside.len() as u16).to_be_bytes());
+        twin.extend(inside);
+        X509::from_der(&twin).unwrap()
+    }
+
+    #[test]
+    fn the_twin_of_a_certificate_escapes_a_fingerprint_and_not_a_serial_number() {
+        let authority = Identity::authority("the authority", (-1, 1)).unwrap();
+        let stolen = authority.issue("app", (-1, 1)).unwrap();
+        let stolen = stolen.certificate();
+        let (twin, pem) = (twin_of(stolen), authority.certificate_pem().unwrap());
+        let key = authority.certificate().public_key().unwrap();
+        assert!(twin.verify(&key).unwrap());
+
+        let mut clients = Clients::default();
+        let like = stolen.to_pem().unwrap();
+        clients.enrol(
+            "app",
+            Enrolment::issuer_and_subject_of(&like, &pem).unwrap(),
+        );
+        assert!(!clients.denies_what_can_be_rewritten());
+        clients.deny(Enrolment::Fingerprint(sha256(&stolen.to_der().unwrap())));
+        assert_eq!(client_of(&clients, stolen), Err("is denied"));
+        assert_eq!(client_of(&clients, &twin).as_deref(), Ok("app"));
+        assert!(clients.denies_what_can_be_rewritten());
+
+        let serial = serial_of(stolen);
+        clients.deny(Enrolment::issuer_and_serial_number(&pem, &serial, &pem).unwrap());
+        assert_eq!(client_of(&clients, &twin), Err("is denied"));
+    }
+
+    #[test]
+    fn what_is_written_of_a_client_has_no_secret_in_its_text() {
+        let mut clients = Clients::default();
+        let mut permissions = WrittenPermissions::default();
+        clients.enrol("app", Enrolment::Fingerprint([0xAB; 32]));
+        permissions.allow("app", vec![Operation::Create, Operation::Get]);
+        permissions.allow_processing_with("app", vec![State::Deactivated]);
+        let hash = PasswordHash::with("the password", 1).unwrap();
+        clients.add_user("app", "ana", hash.clone()).unwrap();
+        clients.deny(Enrolment::Fingerprint([0xCD; 32]));
+        let written = clients.written(&permissions);
+        let texts: Vec<&str> = written.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(texts[0].starts_with("client \"app\", certificate SHA-256 abab"));
+        assert!(texts[0].contains("may ask for Create, Get;"), "{texts:?}");
+        assert!(texts[0].ends_with("not Active: Deactivated"), "{texts:?}");
+        assert_eq!(texts[1], "user \"ana\" of client \"app\"");
+        assert!(texts[2].starts_with("denied: certificate SHA-256 cdcd"));
+        assert_eq!(written[1].1, hash.text());
+        assert!(texts.iter().all(|text| !text.contains("pbkdf2")));
     }
 }

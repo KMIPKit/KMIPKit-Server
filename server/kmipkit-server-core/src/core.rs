@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use kmipkit::s2c::Refusal;
@@ -149,6 +149,8 @@ pub struct Core {
     streams: Mutex<crypt::Streams>,
     /// The lines of the audit trail that wait to be written.
     trail: trail::Trail,
+    /// How the backend was when the task last asked it.
+    health: Mutex<Health>,
 }
 
 impl Core {
@@ -216,6 +218,7 @@ impl Core {
             working: Mutex::default(),
             streams: Mutex::default(),
             trail: trail::Trail::default(),
+            health: Mutex::new(Health::Ok),
         }
     }
 
@@ -230,6 +233,7 @@ impl Core {
         let mut before = Health::Ok;
         while !stop.load(Ordering::SeqCst) {
             let health = self.pass_until(stop);
+            *self.health() = health.clone();
             if health != before {
                 match &health {
                     Health::Ok => log::info!("the backend is well again"),
@@ -245,6 +249,16 @@ impl Core {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    /// How the backend was when the task of the server last asked it, which
+    /// it does every [`Settings::journal_interval`].
+    pub fn backend(&self) -> Health {
+        self.health().clone()
+    }
+
+    fn health(&self) -> MutexGuard<'_, Health> {
+        self.health.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// One pass of the task: forgets the long data that waited too long,
@@ -413,6 +427,29 @@ impl Core {
                 let why = "the audit trail cannot be written, so nothing is answered";
                 Refusal::new(ResultReason::GeneralFailure, why)
             })
+    }
+
+    /// Writes in the audit trail what is about to change in who may come in,
+    /// a line for each thing, all of them or none (decision 0062, point 14).
+    pub fn audit_configuration(&self, changes: &[String]) -> Result<(), String> {
+        let request = journal::own_request();
+        let line = |change: &String| AuditLine {
+            request,
+            client: None,
+            user: None,
+            operation: "Configuration".to_owned(),
+            object: None,
+            outcome: Some(change.clone()),
+        };
+        let lines: Vec<_> = changes.iter().map(line).collect();
+        self.transact(|tx| tx.audit(TENANT, &lines))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Whether the catalogue can be read and written now.
+    pub fn catalogue_attends(&self) -> Result<(), String> {
+        let attends = self.transact(|tx| tx.audit(TENANT, &[]));
+        attends.map_err(|error| error.to_string())
     }
 
     /// Answers `refused` after its line of the audit trail is written.

@@ -5,30 +5,34 @@
 //! `docs/decisions/0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md`.
 
 use std::cell::RefCell;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kmipkit::Secret;
 use kmipkit::Version;
+use kmipkit::protocol::credential::Credential;
 use kmipkit::protocol::message::{
     RequestBatchItem, RequestMessage, ResponseBatchItem, ResponseHeader, ResponseMessage,
 };
 use kmipkit::protocol::operations::{
-    CapabilityInformation, DiscoverVersionsRequest, DiscoverVersionsResponse, InteropRequest,
-    InteropResponse, LogRequest, LogResponse, Payload, ProtocolVersion, QueryRequest,
-    QueryResponse, ServerInformation,
+    CapabilityInformation, CredentialInformation, DiscoverVersionsRequest,
+    DiscoverVersionsResponse, InteropRequest, InteropResponse, LogRequest, LogResponse, Payload,
+    ProtocolVersion, QueryRequest, QueryResponse, ServerInformation,
 };
 use kmipkit::protocol::{Enumerated, Error as Unreadable};
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{
-    AsynchronousIndicator, BatchErrorContinuationOption, Enumeration, ObjectType, Operation,
-    QueryFunction, ResultReason, ResultStatus, Tag,
+    AsynchronousIndicator, BatchErrorContinuationOption, CredentialType, Enumeration, ObjectType,
+    Operation, QueryFunction, ResultReason, ResultStatus, Tag,
 };
 use kmipkit::ttlv::{self, DecodeError, DecodeErrorKind, Limits, Ttlv, Value};
 
 use kmipkit_plugin::{Client, RequestId};
 
-use super::clients::Permissions;
+use super::Known;
+use super::clients::{Permissions, UNKNOWN_USER};
+use super::passwords::{Guard, Proven};
 use crate::store::Object;
 
 /// The operations the door answers itself.
@@ -183,6 +187,8 @@ pub struct Call<'a> {
     /// Where an operation writes what it changed in the catalogue, when
     /// the batch is to be undone if an item fails.
     pub undo: Option<&'a RefCell<Vec<Step>>>,
+    /// Whether the client is asked for a user and its password.
+    has_users: bool,
     /// The header of the response, and the bytes the response may still
     /// have, the header and this item among them.
     header: &'a ResponseHeader,
@@ -228,7 +234,8 @@ pub(crate) struct Responder {
     pub max_batch_items: usize,
     /// The largest response, in bytes.
     pub max_response_bytes: usize,
-    pub permissions: Box<dyn Permissions>,
+    /// What checks the passwords.
+    pub guard: Guard,
     pub operations: Box<dyn Operations>,
     /// What tells the requests of this run of the server from those of
     /// another: the first half of each *Server Correlation Value*.
@@ -237,14 +244,40 @@ pub(crate) struct Responder {
     pub answered: AtomicU64,
 }
 
+/// What a connection remembers from one request to the next.
+#[derive(Default)]
+pub(crate) struct Session {
+    /// The [machine](super::machine) at the other end.
+    from: Option<IpAddr>,
+    proven: Proven,
+}
+
+impl Session {
+    pub(crate) fn new(from: Option<IpAddr>) -> Session {
+        Session {
+            from,
+            ..Session::default()
+        }
+    }
+}
+
 impl Responder {
-    /// The response to `request`, a message in TTLV, from `client`. There
-    /// is always one, whatever the bytes are.
-    pub(crate) fn respond(&self, identity: &Client, request: &[u8]) -> Secret<Vec<u8>> {
+    /// The response to `request`, a message in TTLV, from `client`, one of
+    /// `known`. There is always one, whatever the bytes are.
+    pub(crate) fn respond(
+        &self,
+        known: &Known,
+        identity: &Client,
+        session: &mut Session,
+        request: &[u8],
+    ) -> Secret<Vec<u8>> {
         let client = identity.name.as_str();
         let (correlation, number) = self.correlation();
         let response = match self.read(request) {
-            Ok(request) => self.answer(identity, &request, &correlation, number),
+            Ok(request) => {
+                let asked = self.authenticate(known, client, session, &request);
+                self.answer(known, identity, asked, &request, &correlation, number)
+            }
             Err((version, refusal)) => {
                 log::info!(
                     "request {correlation} of {client:?} refused: {}",
@@ -310,14 +343,75 @@ impl Responder {
         Ok(request)
     }
 
+    /// The user a request is of, or was refused as, and why it was
+    /// (decision 0062, point 7).
+    fn authenticate<'a>(
+        &self,
+        known: &'a Known,
+        client: &str,
+        session: &mut Session,
+        request: &RequestMessage,
+    ) -> (Option<&'a str>, Option<Refusal>) {
+        let users = known.clients.users_of(client);
+        let refused = |why: &str| {
+            let refusal = Refusal::new(ResultReason::AuthenticationNotSuccessful, why);
+            (None, Some(refusal))
+        };
+        match request.header.credentials.as_slice() {
+            [] if users.is_empty() => (None, None),
+            // Checking none of them and going on would accept a wrong
+            // password.
+            _ if users.is_empty() => {
+                refused("this server takes no credentials from this client: it is its certificate")
+            }
+            [] => {
+                // "Query operations used to interrogate server features and
+                // functions SHOULD NOT require authentication" (KMIP 2.1,
+                // section 9.4).
+                let asks_about_the_server = request.batch_items.iter().all(|item| {
+                    let operation = item.operation.known();
+                    matches!(
+                        operation,
+                        Some(Operation::Query | Operation::DiscoverVersions)
+                    )
+                });
+                match asks_about_the_server {
+                    true => (None, None),
+                    false => refused("this client has to give a user name and its password"),
+                }
+            }
+            [Credential::UsernameAndPassword { username, password }] => {
+                let password = password.as_ref().map_or("", |password| password.as_str());
+                let user = users.iter().find(|user| user.name == *username);
+                let user = user.map_or(UNKNOWN_USER, |user| user.name.as_str());
+                let (from, given) = (session.from, (username.as_str(), password));
+                if self
+                    .guard
+                    .check(client, users, from, given, &mut session.proven)
+                {
+                    return (Some(user), None);
+                }
+                // The same words for a user that is not there, a password
+                // that is wrong and one that was not looked at.
+                let why = "the user name or the password is wrong, or it has to wait after too \
+                           many that were";
+                (Some(user), refused(why).1)
+            }
+            _ => refused("the one credential taken here is a user name and its password"),
+        }
+    }
+
     fn answer(
         &self,
+        known: &Known,
         identity: &Client,
+        (user, not_authenticated): (Option<&str>, Option<Refusal>),
         request: &RequestMessage,
         correlation: &str,
         number: RequestId,
     ) -> ResponseMessage {
         let client = identity.name.as_str();
+        let has_users = !known.clients.users_of(client).is_empty();
         let header = &request.header;
         let version = header.version;
         log::debug!(
@@ -348,15 +442,16 @@ impl Responder {
             for item in &request.batch_items {
                 let call = Call {
                     client,
-                    user: None,
+                    user,
                     identity,
-                    permissions: &*self.permissions,
+                    permissions: &*known.permissions,
                     version,
                     correlation,
                     request: number,
                     item,
                     placeholder: &mut None,
                     undo: None,
+                    has_users,
                     header: &header,
                     left: usize::MAX,
                 };
@@ -366,7 +461,7 @@ impl Responder {
             }
             response
         };
-        if let Some(refusal) = unsupported(request) {
+        if let Some(refusal) = not_authenticated.or_else(|| unsupported(request)) {
             return refuse_all(response, refusal);
         }
         // *Undo* (KMIP 2.1, section 9.6: "If any operation in the request
@@ -382,7 +477,7 @@ impl Responder {
         let cannot = request.batch_items[..last].iter().find(|item| {
             let operation = item.operation.known();
             operation.is_some_and(|operation| {
-                self.permissions.may(client, operation) && !self.undoes(operation)
+                known.permissions.may(client, operation) && !self.undoes(operation)
             })
         });
         if let Some(item) = cannot.filter(|_| undo) {
@@ -411,15 +506,16 @@ impl Responder {
         for item in &request.batch_items {
             let mut call = Call {
                 client,
-                user: None,
+                user,
                 identity,
-                permissions: &*self.permissions,
+                permissions: &*known.permissions,
                 version,
                 correlation,
                 request: number,
                 item,
                 placeholder: &mut placeholder,
                 undo: undo.then_some(&steps),
+                has_users,
                 header: &head,
                 left: most.saturating_sub(written),
             };
@@ -454,7 +550,7 @@ impl Responder {
             }
             written += whole.saturating_sub(alone);
             if !answered.is_success() && undo {
-                let undone = self.operations.undo(client, None, number, &steps.borrow());
+                let undone = self.operations.undo(client, user, number, &steps.borrow());
                 let earlier = response.batch_items.len() - 1;
                 match undone {
                     // The items before it say so, each with the payload
@@ -497,7 +593,7 @@ impl Responder {
     fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
         let operation = call.item.operation.known();
         let allowed =
-            operation.is_some_and(|operation| self.permissions.may(call.client, operation));
+            operation.is_some_and(|operation| call.permissions.may(call.client, operation));
         let of_the_core = |operation: Operation| {
             !OPERATIONS.contains(&operation) && self.operations.list().contains(&operation)
         };
@@ -534,7 +630,7 @@ impl Responder {
                 .map(|request| discover_versions(&request).encode(version)),
             Some(Operation::Query) => QueryRequest::decode(fields, version)
                 .map_err(invalid)
-                .and_then(|request| self.query(&request, version))
+                .and_then(|request| self.query(&request, version, call.has_users))
                 .map(|response| response.encode(version)),
             Some(Operation::Interop) => InteropRequest::decode(fields, version)
                 .map_err(invalid)
@@ -566,7 +662,13 @@ impl Responder {
     }
 
     /// *Query*: what this server does today, and nothing it does not.
-    fn query(&self, request: &QueryRequest, version: Version) -> Result<QueryResponse, Refusal> {
+    /// `users`: whether the client is asked for a user and its password.
+    fn query(
+        &self,
+        request: &QueryRequest,
+        version: Version,
+        users: bool,
+    ) -> Result<QueryResponse, Refusal> {
         let mut response = QueryResponse::default();
         for function in &request.query_functions {
             match function.known() {
@@ -619,10 +721,15 @@ impl Responder {
                         ..CapabilityInformation::default()
                     }];
                 }
+                Some(QueryFunction::QueryCredentialInformation) if users => {
+                    response.credential_information = Some(CredentialInformation {
+                        credential_types: vec![CredentialType::UsernameAndPassword.into()],
+                    });
+                }
                 // No namespaces, extensions, attestation,
                 // RNGs, validations, profiles, registration methods,
-                // defaults, storage masks or credentials: the answer to
-                // each is that there is none.
+                // defaults, storage masks or, for a client with no users,
+                // credentials: the answer to each is that there is none.
                 Some(_) => {}
                 None => {
                     return Err(Refusal::new(
@@ -676,14 +783,6 @@ fn unread(error: &DecodeError) -> Refusal {
 /// is refused, and not ignored.
 fn unsupported(request: &RequestMessage) -> Option<Refusal> {
     let header = &request.header;
-    if !header.credentials.is_empty() {
-        // Checking none of them and going on would accept a wrong
-        // password.
-        return Some(Refusal::new(
-            ResultReason::AuthenticationNotSuccessful,
-            "this server takes no credentials in a request: a client is its certificate",
-        ));
-    }
     // A value this server does not know is not taken for another
     // (decision 0013, point 5: refused, and never ignored).
     let unknown = |what: &str| {

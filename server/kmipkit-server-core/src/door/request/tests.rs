@@ -1,13 +1,15 @@
 //! What a request is answered, without a connection: every rule of the
 //! batch, in KMIP 2.0, 2.1 and 3.0.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use kmipkit::protocol::credential::Credential;
 use kmipkit::protocol::message::MessageExtension;
 
 use super::*;
-use crate::door::clients::WrittenPermissions;
+use crate::door::clients::{Clients, WrittenPermissions};
+use crate::door::passwords::PasswordHash;
 
 /// Operations that are not the door's, to try the batch with: `Create`
 /// leaves an identifier in the placeholder, `Get` says which one it finds
@@ -43,24 +45,40 @@ impl Operations for &'static Stub {
     }
 }
 
+/// A responder, and the clients it answers. Each request is of a connection
+/// of its own.
+struct Front(Responder, Known);
+
+impl Front {
+    fn respond(&self, client: &Client, request: &[u8]) -> Secret<Vec<u8>> {
+        let mut session = Session::default();
+        self.0.respond(&self.1, client, &mut session, request)
+    }
+}
+
 /// A responder whose client `lab` may ask for every operation KMIP has,
 /// and `nobody` for none.
-fn responder(operations: Box<dyn Operations>) -> Responder {
+fn responder(operations: Box<dyn Operations>) -> Front {
     let mut permissions = WrittenPermissions::default();
     let all = Operation::ENTRIES.iter().map(|entry| entry.item).collect();
     permissions.allow("lab", all);
     let mut limits = Limits::default();
     limits.max_message_size = 64 * 1024;
     limits.max_depth = 32;
-    Responder {
+    let responder = Responder {
         limits,
         max_batch_items: 8,
         max_response_bytes: 16 * 1024 * 1024,
-        permissions: Box::new(permissions),
+        guard: Guard::new(2, Duration::from_secs(60)).unwrap(),
         operations,
         run: 0xA5E8_3842,
         answered: AtomicU64::new(1),
-    }
+    };
+    let known = Known {
+        clients: Clients::default(),
+        permissions: Box::new(permissions),
+    };
+    Front(responder, known)
 }
 
 /// A client with this name, and a certificate nobody looks at here.
@@ -68,11 +86,11 @@ fn who(name: &str) -> Client {
     Client::new(name, [0; 32], "", "")
 }
 
-fn door() -> Responder {
+fn door() -> Front {
     responder(Box::new(NoOperations))
 }
 
-fn stubbed() -> (Responder, &'static Stub) {
+fn stubbed() -> (Front, &'static Stub) {
     let stub: &'static Stub = Box::leak(Box::default());
     (responder(Box::new(stub)), stub)
 }
@@ -111,14 +129,14 @@ fn bytes(request: &RequestMessage) -> Vec<u8> {
 
 /// The response to these bytes, which is always a response the library
 /// reads, with its *Time Stamp*.
-fn answer_to(responder: &Responder, client: &str, request: &[u8]) -> ResponseMessage {
+fn answer_to(responder: &Front, client: &str, request: &[u8]) -> ResponseMessage {
     let response = responder.respond(&who(client), request);
     let response = ResponseMessage::decode(&ttlv::decode(&response).unwrap()).unwrap();
     assert!(response.header.time_stamp > 1_700_000_000);
     response
 }
 
-fn send(responder: &Responder, request: &RequestMessage) -> ResponseMessage {
+fn send(responder: &Front, request: &RequestMessage) -> ResponseMessage {
     let response = answer_to(responder, "lab", &bytes(request));
     assert_eq!(response.header.version, request.header.version);
     response
@@ -479,8 +497,8 @@ fn the_limits_of_a_request_are_kept() {
     assert_eq!(refusal(&answer_to(&door, "lab", &large)), limit);
     let mut header = [0x42, 0x00, 0x78, 0x01, 0, 0, 0, 0];
     header[4..].copy_from_slice(&(64 * 1024_u32).to_be_bytes());
-    let error = ttlv::message_length(&header, &door.limits).unwrap_err();
-    let unread = door.refuse_unread(&error);
+    let error = ttlv::message_length(&header, &door.0.limits).unwrap_err();
+    let unread = door.0.refuse_unread(&error);
     let unread = ResponseMessage::decode(&ttlv::decode(&unread).unwrap()).unwrap();
     assert_eq!(refusal(&unread), limit);
     assert!(unread.header.server_correlation_value.is_some());
@@ -704,7 +722,7 @@ fn a_response_is_never_larger_than_the_client_asked() {
 
         // Nor than this server answers, whatever the client asks.
         let mut short = responder(Box::new(NoOperations));
-        short.max_response_bytes = two as usize - 1;
+        short.0.max_response_bytes = two as usize - 1;
         for size in [None, Some(i32::MAX)] {
             batch.header.maximum_response_size = size;
             assert_eq!(reasons(&send(&short, &batch)), [None, too_large, None]);
@@ -770,4 +788,159 @@ fn requests_damaged_at_random_are_always_answered() {
         let response = answer_to(&door, "lab", &damaged);
         assert!(!response.batch_items.is_empty());
     }
+}
+
+/// Keeps who each line of the audit trail is of.
+#[derive(Default)]
+struct Audited(Mutex<Vec<(Option<String>, bool)>>);
+
+impl Operations for &'static Audited {
+    fn list(&self) -> &[Operation] {
+        &[Operation::Create]
+    }
+
+    fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        self.audit(call, None).map(|()| Vec::new())
+    }
+
+    fn audit(&self, call: &Call<'_>, refused: Option<&Refusal>) -> Result<(), Refusal> {
+        let line = (call.user.map(str::to_owned), refused.is_none());
+        self.0.lock().unwrap().push(line);
+        Ok(())
+    }
+}
+
+fn with_user(version: Version, operation: Operation, user: &str, password: &str) -> RequestMessage {
+    let mut request = request(version, vec![item(operation)]);
+    request.header.credentials = vec![Credential::UsernameAndPassword {
+        username: user.to_owned(),
+        password: Some(password.into()),
+    }];
+    request
+}
+
+/// Every row of the table of decision 0062, point 7.
+#[test]
+fn a_client_with_users_is_asked_for_one_and_its_password() {
+    let audited: &'static Audited = Box::leak(Box::default());
+    let mut door = responder(Box::new(audited));
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let clock = Arc::clone(&now);
+    let clock = move || *clock.lock().unwrap();
+    door.0.guard = Guard::new(2, Duration::from_secs(60))
+        .unwrap()
+        .with_clock(clock);
+    let hash = |password: &str| PasswordHash::with(password, 2).unwrap();
+    let clients = &mut door.1.clients;
+    clients.add_user("lab", "ana", hash("that of ana")).unwrap();
+    clients.add_user("other", "bo", hash("that of bo")).unwrap();
+    assert!(clients.add_user("lab", "ana", hash("another")).is_err());
+    assert!(
+        clients
+            .add_user("lab", UNKNOWN_USER, hash("another"))
+            .is_err()
+    );
+
+    let last = || audited.0.lock().unwrap().pop().unwrap();
+    let not_authenticated = [Some(ResultReason::AuthenticationNotSuccessful)];
+    for version in Version::ALL {
+        let ask = |user: &str, password: &str| {
+            let response = send(
+                &door,
+                &with_user(version, Operation::Create, user, password),
+            );
+            let said = response.batch_items[0].result_message.clone();
+            (reasons(&response), said)
+        };
+        assert_eq!(ask("ana", "that of ana").0, [None]);
+        assert_eq!(last(), (Some("ana".to_owned()), true));
+        // A wrong password, one of another user, a user of another client, and
+        // one that is not there: the same answer, and what was sent for a name
+        // is not written.
+        let wrong = ask("ana", "wrong");
+        assert_eq!(wrong.0, not_authenticated);
+        assert_eq!(last(), (Some("ana".to_owned()), false));
+        for (user, password) in [("bo", "that of bo"), ("my password", "x"), ("", "")] {
+            assert_eq!(ask(user, password), wrong);
+            assert_eq!(last(), (Some(UNKNOWN_USER.to_owned()), false));
+        }
+        // After too many the right one gets the same, until the time passes.
+        ask("ana", "wrong");
+        assert_eq!(ask("ana", "wrong"), wrong);
+        assert_eq!(ask("ana", "that of ana"), wrong);
+        *now.lock().unwrap() += Duration::from_secs(1);
+        assert_eq!(ask("ana", "that of ana").0, [None]);
+
+        // No credential: only questions about the server are answered.
+        let none = |items: Vec<_>| reasons(&send(&door, &request(version, items)));
+        assert_eq!(none(vec![item(Operation::Query)]), [None]);
+        assert_eq!(none(vec![item(Operation::DiscoverVersions)]), [None]);
+        assert_eq!(none(vec![item(Operation::Create)]), not_authenticated);
+        assert_eq!(last(), (None, false));
+        let both = none(vec![item(Operation::Query), item(Operation::Create)]);
+        assert_eq!(both, [not_authenticated[0]; 2]);
+        // A question with a wrong password is refused all the same.
+        let query = with_user(version, Operation::Query, "ana", "wrong");
+        assert_eq!(reasons(&send(&door, &query)), not_authenticated);
+
+        // Another kind, with the right one or without it, and two at once.
+        let right = with_user(version, Operation::Create, "ana", "that of ana");
+        let device = Credential::Device {
+            device_serial_number: Some("1".to_owned()),
+            password: Some("that of ana".into()),
+            device_identifier: None,
+            network_identifier: None,
+            machine_identifier: None,
+            media_identifier: None,
+        };
+        let user = right.header.credentials[0].clone();
+        let several = [
+            vec![device.clone()],
+            vec![user.clone(), device],
+            vec![user.clone(), user],
+        ];
+        for credentials in several {
+            let mut asked = right.clone();
+            asked.header.credentials = credentials;
+            assert_eq!(reasons(&send(&door, &asked)), not_authenticated);
+        }
+        // A password that is not there is a wrong one.
+        let mut asked = right.clone();
+        asked.header.credentials = vec![Credential::UsernameAndPassword {
+            username: "ana".to_owned(),
+            password: None,
+        }];
+        assert_eq!(reasons(&send(&door, &asked)), not_authenticated);
+        assert_eq!(reasons(&send(&door, &right)), [None]);
+
+        // The client `other` may ask for nothing: its user does not change it.
+        let other = with_user(version, Operation::Create, "bo", "that of bo");
+        let other = answer_to(&door, "other", &bytes(&other));
+        assert_eq!(reasons(&other), [Some(ResultReason::PermissionDenied)]);
+    }
+}
+
+/// KMIP 3.0, section 7.9: a client that is asked for a password is told so.
+#[test]
+fn query_says_which_credential_is_taken() {
+    let mut door = door();
+    let mut asked = request(Version::V3_0, vec![item(Operation::Query)]);
+    let query = QueryRequest {
+        query_functions: vec![QueryFunction::QueryCredentialInformation.into()],
+        ..QueryRequest::default()
+    };
+    asked.batch_items[0].payload = query.encode(Version::V3_0).unwrap();
+    let said = |door: &Front| {
+        let payload = send(door, &asked).batch_items.remove(0).payload.unwrap();
+        let response = QueryResponse::decode(&payload, Version::V3_0).unwrap();
+        response.credential_information
+    };
+    assert!(said(&door).is_none());
+    let hash = PasswordHash::with("that of ana", 1).unwrap();
+    door.1.clients.add_user("lab", "ana", hash).unwrap();
+    let types = said(&door).unwrap().credential_types;
+    assert_eq!(
+        types,
+        [Enumerated::Known(CredentialType::UsernameAndPassword)]
+    );
 }

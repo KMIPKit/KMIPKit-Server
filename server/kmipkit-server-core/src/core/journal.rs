@@ -1005,7 +1005,7 @@ fn note_destroyed(
 
 /// The number of a request of the server itself: random, as nothing a
 /// client sent started it.
-fn own_request() -> RequestId {
+pub(super) fn own_request() -> RequestId {
     let mut number = [0; 16];
     // If OpenSSL gives none the number is zeros, and the line is written.
     let _ = openssl::rand::rand_bytes(&mut number);
