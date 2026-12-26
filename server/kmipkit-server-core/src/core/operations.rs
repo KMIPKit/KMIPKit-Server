@@ -22,7 +22,7 @@ use kmipkit_plugin::{CreateKey, Created, ImportKey, KeyClass, KeyRef, KeySpec, O
 use super::{Core, Settings, TENANT, attributes, backend_refusal, catalogue_refusal, outcome};
 use super::{journal, material};
 use crate::door::{Call, Step, seen};
-use crate::store::{Attribute, AuditLine, JournalKind, Object, StoreError, Stored};
+use crate::store::{Attribute, AuditLine, JournalKind, Object, StoreError, Stored, Transaction};
 
 pub(super) fn refusal(reason: ResultReason, why: impl Into<String>) -> Refusal {
     Refusal::new(reason, why)
@@ -191,7 +191,7 @@ pub(super) struct Body {
 }
 
 /// The three attributes a symmetric key cannot be made without.
-fn key_wanted(
+pub(super) fn key_wanted(
     given: &[Given],
 ) -> Result<(CryptographicAlgorithm, u32, CryptographicUsageMask), Refusal> {
     let missing = |name| missing("a symmetric key", name);
@@ -335,7 +335,7 @@ impl Core {
             self.names_free(call, &read.0.given)?;
             Ok(read)
         });
-        let (wanted, (algorithm, bits, usage)) = match read {
+        let (wanted, key) = match read {
             Ok(read) => read,
             Err(refused) => return self.refuse(call, refused),
         };
@@ -353,10 +353,26 @@ impl Core {
             Ok(_) => return self.refuse(call, too_large()),
             Err(refused) => return self.refuse(call, refused),
         };
+        let now = attributes::now();
+        self.make_key(call, &id, now, &wanted, key, |_| Ok(()))?;
+        *call.placeholder = Some(id.0);
+        Ok(payload)
+    }
 
+    /// Makes a symmetric key in the backend, and its object, whose *Initial
+    /// Date* is `now`: of a *Create*, and of a *Re-key*, which changes the
+    /// old key `beside` it ([`journal_create`](Core::journal_create)).
+    pub(super) fn make_key(
+        &self,
+        call: &Call<'_>,
+        id: &ObjectId,
+        now: i64,
+        wanted: &Wanted,
+        (algorithm, bits, usage): (CryptographicAlgorithm, u32, CryptographicUsageMask),
+        beside: impl Fn(&mut dyn Transaction) -> Result<(), StoreError>,
+    ) -> Result<(), Refusal> {
         let spec = KeySpec::new(KeyClass::Symmetric, Some(algorithm.into()), bits);
         let request = CreateKey::new(id.clone(), spec, usage, wanted.extractable);
-        let now = attributes::now();
         let object = |created: &Created| {
             // What the backend says it made, which the contract lets
             // differ from what it was asked for.
@@ -384,19 +400,18 @@ impl Core {
             };
             let leaves = facts.extractable;
             Ok(vec![
-                self.new_object(call, &id, now, &wanted, leaves, made, body),
+                self.new_object(call, id, now, wanted, leaves, made, body),
             ])
         };
         self.journal_create(
             &journal::Asked::of(call),
-            &id,
+            id,
             JournalKind::Create,
             wanted.active,
             |backend, context| backend.create_key(context, &request),
             object,
-        )?;
-        *call.placeholder = Some(id.0);
-        Ok(payload)
+            beside,
+        )
     }
 
     /// A new object of the client that asks, with the attributes it gave,
@@ -772,6 +787,7 @@ impl Core {
                         let key = Some(created.key.clone());
                         Ok(vec![object(key, created.facts.extractable)])
                     },
+                    |_| Ok(()),
                 )?;
             }
             None => self.keep(call, &object(None, true))?,

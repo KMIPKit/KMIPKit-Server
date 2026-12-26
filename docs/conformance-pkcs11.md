@@ -255,10 +255,10 @@ server does not have, and says so.
 
 | Configuration | Checks | Pass | Pass, flexible only | Server refuses | Library error | Wrong result | Not in this version | Transport error |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2.0 TTLV/TLS | 629 | 216 | 0 | 330 | 1 | 17 | 65 | 0 |
-| 2.1 TTLV/TLS | 629 | 216 | 0 | 358 | 1 | 17 | 37 | 0 |
-| 3.0 TTLV/TLS | 629 | 208 | 0 | 385 | 1 | 26 | 9 | 0 |
-| **Total** | 1887 | 640 | 0 | 1073 | 3 | 60 | 111 | 0 |
+| 2.0 TTLV/TLS | 629 | 221 | 0 | 325 | 1 | 17 | 65 | 0 |
+| 2.1 TTLV/TLS | 629 | 225 | 0 | 349 | 1 | 17 | 37 | 0 |
+| 3.0 TTLV/TLS | 629 | 217 | 0 | 376 | 1 | 26 | 9 | 0 |
+| **Total** | 1887 | 663 | 0 | 1050 | 3 | 60 | 111 | 0 |
 
 *Flexible only*: it passed with an option of the library for servers that
 depart from the standard. *Not in this version*: that version of KMIP does

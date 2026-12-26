@@ -18,7 +18,7 @@ The one exception is written below, under "The three kinds of plugin".
 The code is `kmipkit_server_core::core` (the journal) and
 `kmipkit_server_core::gate` (the calls to the plugin). The reasons are in
 [decision 0017](decisions/0017-the-journal-and-the-gate.md). Today the
-journal carries *Create* of a symmetric key, *Create Key Pair*, *Register*
+journal carries *Create* of a symmetric key, *Create Key Pair*, *Re-key*, *Re-key Key Pair*, *Register*
 of what has a secret, *Destroy* and *Obliterate*, and the changes of state of a key
 whose backend has states of its own: *Activate* and *Revoke*
 ([decision 0019](decisions/0019-a-change-of-state-and-the-backend.md)).
@@ -83,6 +83,22 @@ which cuts each write in turn, and
 `tests/pairs.rs`). It has one row more: **the backend makes the pair and
 does not say its public key, or says another.** The request destroys the key
 at once, ends the row "undone", and the client is told *General Failure*.
+
+**A *Re-key* and a *Re-key Key Pair* are creations too**, in a row of kind
+`create` that is of the new key ([decision 0061](decisions/0061-a-key-that-replaces-another.md)).
+Step 3 also changes the old key, or the two of the old pair, in the same
+transaction: its names go to the new one, it gets its link, and it has its own
+line in the audit trail. So the rows of this table hold, and where they say that
+nothing is left, the old key is as it was, with its names
+(`a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one`, in `tests/rekey.rs`,
+which cuts each write and each call in turn). It has two rows more:
+
+- **The old key changed while the backend made the new one**: it was destroyed,
+  replaced, or given another attribute. Nothing is saved, the request destroys
+  the new key at once, and the client is told *General Failure*, to ask again
+  (`a_key_that_changes_meanwhile_is_not_replaced`).
+- **Another operation has the old key** when step 3 comes. The request waits for
+  it until its deadline (`a_key_that_another_operation_has_is_waited_for`).
 
 | Where it is cut | The client is told | What is left | Who repairs it | Test |
 |---|---|---|---|---|

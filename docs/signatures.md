@@ -56,6 +56,9 @@ state does not matter until it is destroyed ([`objects.md`](objects.md)).
 **A pair is two objects.** Each is activated, revoked and destroyed by
 itself. To destroy the public one touches nothing in the backend.
 
+**To replace a pair** is *Re-key Key Pair*: see
+[`objects.md`](objects.md#a-key-that-replaces-another).
+
 **`ECDSA` and `EC`.** A key on a curve is of `EC`; `ECDSA` is what it does.
 *Register* and the *Cryptographic Parameters* take either name, because the
 key is there and says what it is: the object has `EC` as its *Cryptographic
@@ -174,7 +177,8 @@ Nothing of the data, its digest, the signature or the MAC, in the catalogue
 or in the log. The audit trail has one line for each request, and two for a
 *Sign* or a *MAC* that takes *Usage Limits*. **The line of a *Signature
 Verify* or a *MAC Verify* that answered *Invalid* says `success`**: it says
-how the operation went, and not what it found. A *Create Key Pair* has a line for each of its two objects.
+how the operation went, and not what it found. A *Create Key Pair* has a line for each of its two objects,
+and a *Re-key Key Pair* for those and for the two it replaces.
 
 ## What it does not do yet
 

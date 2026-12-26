@@ -1460,7 +1460,9 @@ fn query_offers_what_the_backend_declares() {
         offered(&Lab::new()),
         and_uses(&[
             Operation::Create,
+            Operation::ReKey,
             Operation::CreateKeyPair,
+            Operation::ReKeyKeyPair,
             Operation::Destroy,
             Operation::Obliterate
         ])
@@ -1497,7 +1499,12 @@ fn query_offers_what_the_backend_declares() {
     let later = Lab::declaring(|capabilities| {
         capabilities.destroy = kmipkit_plugin::DestroyKind::Scheduled;
     });
-    let made = [Operation::Create, Operation::CreateKeyPair];
+    let made = [
+        Operation::Create,
+        Operation::ReKey,
+        Operation::CreateKeyPair,
+        Operation::ReKeyKeyPair,
+    ];
     assert_eq!(offered(&later), and_uses(&made));
     // Each use is of one call: who signs may not verify.
     let only_signs = Lab::declaring(|capabilities| {

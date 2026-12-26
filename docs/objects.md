@@ -6,8 +6,9 @@ what state an object is in. The reasons are in decisions
 [0019](decisions/0019-a-change-of-state-and-the-backend.md),
 [0020](decisions/0020-an-object-in-two-parts-and-obliterate.md),
 [0022](decisions/0022-the-attributes-one-at-a-time.md),
-[0025](decisions/0025-the-formats-of-a-key.md) and
-[0033](decisions/0033-key-pairs-and-signatures.md).
+[0025](decisions/0025-the-formats-of-a-key.md),
+[0033](decisions/0033-key-pairs-and-signatures.md) and
+[0061](decisions/0061-a-key-that-replaces-another.md).
 Where the attributes are kept is in [`catalogue.md`](catalogue.md).
 
 Section numbers are those of the KMIP 2.1 specification unless another
@@ -20,6 +21,8 @@ attributes; where they differ, this page says so.
 |---|---|---|
 | *Create* | A new symmetric key in the backend, of a cipher or of a MAC, with the attributes the client gives | 2.0, 2.1, 3.0 |
 | *Create Key Pair* | A new private key in the backend, and its public key: two objects, linked. See [`signatures.md`](signatures.md) | 2.0, 2.1, 3.0 |
+| *Re-key* | A new symmetric key that takes the place of another: see "A key that replaces another" | 2.0, 2.1, 3.0 |
+| *Re-key Key Pair* | The same, of a pair | 2.0, 2.1, 3.0 |
 | *Register* | An object made elsewhere: a symmetric key, a private key, a public key, a secret datum, an opaque object, a certificate | 2.0, 2.1, 3.0 |
 | *Get* | The object, with its secret if it has one and it may leave, in the format it came in or in another the request asks for | 2.0, 2.1, 3.0 |
 | *Get Attributes* | The attributes a client names, or all of them when it names none | 2.0, 2.1, 3.0 |
@@ -39,8 +42,8 @@ attributes; where they differ, this page says so.
 - In KMIP 2.x a request that names no object means the *ID Placeholder*:
   the object an earlier item of the same batch left (section 6.1). In
   KMIP 2.0 and 2.1 that is the last object the batch made or found
-  (*Create*, *Create Key Pair*, *Register*, *Locate*), as their section
-  6.1 lists, and reading or changing another object in between does not
+  (*Create*, *Create Key Pair*, *Re-key*, *Re-key Key Pair*, *Register*,
+  *Locate*), as their section 6.1 lists, and reading or changing another object in between does not
   replace it. In KMIP 3.0 it is the object of the last item that answered
   a *Unique Identifier* (section 6.1: "any operations that successfully
   completes and returns a Unique Identifier"), except the operations that
@@ -452,6 +455,52 @@ that is cut, and
 reasons. A compromise is written in the catalogue first, and the client
 is answered, whatever the backend does.
 
+## A key that replaces another
+
+*Re-key* makes a new symmetric key from one the client has, and *Re-key Key
+Pair* a new pair from the private key of another. The new key has the names of
+the old one from the moment it exists: a client that finds its key by name
+starts to use the new one. The old one is still there, to decrypt.
+
+| | The new key | The old key |
+|---|---|---|
+| *Name* | All those of the old key, and those of the request | None |
+| Links | *Replaced Object Link* to the old one; in a pair, also from each to the other | *Replacement Object Link* to the new one is added |
+| State | Counted from its dates | **As it was.** To retire it, ask *Revoke* |
+| *Usage Limits* | The same total, and the count starts from it | The count it had |
+| *Rotate Generation*, *Rotate Latest* and *Rotate Date* (2.1 and 3.0) | One more than that of the old key, true, and now | The generation it had, or 0, and false |
+| *Initial Date*, *Original Creation Date*, *Last Change Date* | Now | *Last Change Date* is now |
+| The rest of what a client gives, with the vendor attributes | Copied | As it was |
+
+- **What the request says comes before what is copied.** So the new key may have
+  another length, or another algorithm.
+- **The dates are copied as they are**, unless there is an *Offset*. A key that
+  is *Deactivated* gives a new one that is *Deactivated* too: give it another
+  *Deactivation Date* in the request.
+- **With an *Offset***, in seconds, the *Activation Date* is now and the offset,
+  and the *Process Start Date*, the *Protect Stop Date* and the *Deactivation
+  Date* are as far from it as they were in the old key. If that one had no
+  *Activation Date*, they are copied as they are.
+- **With a backend that keeps states** ("The state", above) an *Offset* larger
+  than 0, and a key that has a *Deactivation Date* or a *Protect Stop Date*, are
+  answered *Feature Not Supported*.
+
+| What is wrong | The answer, in every version |
+|---|---|
+| The key is destroyed; or one of the two of the pair | *Key Value Not Present* |
+| It is not a symmetric key; or, for a pair, not a private key | *Invalid Object Type* |
+| It is not there, or it is of another client | *Object Not Found* |
+| It was replaced already. Replace the new one, or delete the *Replacement Object Link* first | *Invalid Field* |
+| A private key with no *Public Key Link* | *Invalid Field* |
+| An *Offset* and an *Activation Date*, both | *Invalid Field* |
+| An attribute *Create* would not take: a name that is taken, one that only the server sets | *Invalid Field* |
+| An attribute the server does not keep, and *Protection Storage Masks* | *Feature Not Supported* |
+| The old key was changed while the new one was made. Ask again | *General Failure* |
+
+The client needs the permission `ReKey` or `ReKeyKeyPair`
+([`configuration.md`](configuration.md)). A cut leaves the old key as it was or
+the change whole ([`journal.md`](journal.md)).
+
 ## A search
 
 *Locate* (KMIP 2.0, section 6.1.27; 2.1, section 6.1.28; 3.0, section
@@ -500,6 +549,8 @@ the request names, the most recently created first
 - No change of an attribute the backend keeps that has several values.
 - *Delete Attribute* of a link of KMIP 3.0 by a reference to its kind:
   it is deleted by its value.
+- No key is replaced by itself when a date comes: of the *Rotate*
+  attributes only the three that say what was done are kept.
 - No lease: *Obtain Lease* is not there, and *Lease Time* is only read.
 - No key on another curve than P-256, P-384 and P-521 is converted, nor
   registered if it is private. No private key but of RSA, of DSA and of EC

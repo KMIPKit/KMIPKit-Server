@@ -25,7 +25,7 @@ use super::operations::{
 };
 use super::{Core, attributes, catalogue_refusal, journal, material};
 use crate::door::Call;
-use crate::store::{JournalKind, Object};
+use crate::store::{JournalKind, Object, StoreError, Transaction};
 
 /// What a pair is made of.
 struct Pair {
@@ -39,10 +39,12 @@ struct Pair {
 }
 
 /// What a request asks of each half, and of both.
-struct Asked {
+pub(super) struct Asked {
     private: Wanted,
     public: Wanted,
     pair: Pair,
+    /// When it was read: the *Initial Date* of both.
+    now: i64,
 }
 
 fn value(why: impl Into<String>) -> Refusal {
@@ -157,6 +159,43 @@ fn same_parameters(private: &mut Wanted, public: &mut Wanted) -> Result<(), Refu
     Ok(())
 }
 
+/// Refuses the links of these kinds, which the server alone makes.
+pub(super) fn no_links(given: &[Given], kinds: &[LinkType]) -> Result<(), Refusal> {
+    let mut links = given.iter().filter_map(Given::as_link);
+    match links.any(|link| link.link_type.known().is_some_and(|of| kinds.contains(&of))) {
+        true => {
+            let why = "the server makes the links between the keys of a pair, and between a key \
+                       and the one that replaces it";
+            Err(refusal(ResultReason::AttributeReadOnly, why))
+        }
+        false => Ok(()),
+    }
+}
+
+/// The identifiers of a new pair, the private key first, and the answer
+/// that says them, which *Create Key Pair* and *Re-key Key Pair* write
+/// alike. Refused if it does not fit: asked before anything changes
+/// (decision 0013, point 8).
+pub(super) fn pair_ids(call: &Call<'_>) -> Result<((ObjectId, ObjectId), Vec<Ttlv>), Refusal> {
+    let ids = (new_id()?, new_id()?);
+    let response = CreateKeyPairResponse {
+        private_key_unique_identifier: Identifier::Id(ids.0.0.clone()),
+        public_key_unique_identifier: Identifier::Id(ids.1.0.clone()),
+        raw_ttlv: Raw::default(),
+        raw_json: Raw::default(),
+        raw_xml: Raw::default(),
+        extensions: Vec::new(),
+        unread_attributes: Vec::new(),
+    };
+    let payload = response
+        .encode(call.version)
+        .map_err(|_| catalogue_refusal("the server failed"))?;
+    match call.fits(&payload) {
+        true => Ok((ids, payload)),
+        false => Err(too_large()),
+    }
+}
+
 impl Core {
     fn pair_asked(&self, call: &Call<'_>) -> Result<Asked, Refusal> {
         let request =
@@ -176,24 +215,35 @@ impl Core {
         let half = |own: Option<Vec<Given>>| {
             let own = own.unwrap_or_default();
             few(own.len(), &self.settings)?;
-            let mut half = wanted(&attributes::merged(&common, &own), &self.settings)?;
-            made_here(&mut half)?;
-            let of_the_pair = |link: &Link| {
-                let known = link.link_type.known();
-                matches!(
-                    known,
-                    Some(LinkType::PublicKeyLink | LinkType::PrivateKeyLink)
-                )
-            };
-            let links = half.given.iter().filter_map(Given::as_link);
-            if links.into_iter().any(|link| of_the_pair(&link)) {
-                let why = "the server makes the links between the two keys of a pair";
-                return Err(refusal(ResultReason::AttributeReadOnly, why));
-            }
-            Ok(half)
+            self.half(&attributes::merged(&common, &own))
         };
-        let mut private = half(request.private_key_attributes)?;
-        let mut public = half(request.public_key_attributes)?;
+        let private = half(request.private_key_attributes)?;
+        let public = half(request.public_key_attributes)?;
+        let asked = self.pair_of(private, public, attributes::now())?;
+        // Together: a Name in the Common Attributes would be of two objects.
+        let given = [&asked.private.given[..], &asked.public.given[..]].concat();
+        self.names_free(call, &given)?;
+        Ok(asked)
+    }
+
+    /// What the attributes of one key of a pair say of it.
+    pub(super) fn half(&self, attributes: &[Given]) -> Result<Wanted, Refusal> {
+        let mut half = wanted(attributes, &self.settings)?;
+        made_here(&mut half)?;
+        no_links(
+            &half.given,
+            &[LinkType::PublicKeyLink, LinkType::PrivateKeyLink],
+        )?;
+        Ok(half)
+    }
+
+    /// A pair of these two keys, if they can be one.
+    pub(super) fn pair_of(
+        &self,
+        mut private: Wanted,
+        mut public: Wanted,
+        now: i64,
+    ) -> Result<Asked, Refusal> {
         // The backend has the private key alone: the public one is of the
         // catalogue, which counts any date.
         if private.dated && self.keeps_state() {
@@ -201,42 +251,41 @@ impl Core {
         }
         let pair = pair_wanted(&private, &public, self.settings.rsa_most_bits)?;
         same_parameters(&mut private, &mut public)?;
-        // Together: a Name in the Common Attributes would be of two objects.
-        self.names_free(call, &[&private.given[..], &public.given[..]].concat())?;
         Ok(Asked {
             private,
             public,
             pair,
+            now,
         })
     }
 
     /// *Create Key Pair*.
     pub(super) fn create_key_pair(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
         let ready = self.pair_asked(call).and_then(|asked| {
-            let ids = (new_id()?, new_id()?);
-            let response = CreateKeyPairResponse {
-                private_key_unique_identifier: Identifier::Id(ids.0.0.clone()),
-                public_key_unique_identifier: Identifier::Id(ids.1.0.clone()),
-                raw_ttlv: Raw::default(),
-                raw_json: Raw::default(),
-                raw_xml: Raw::default(),
-                extensions: Vec::new(),
-                unread_attributes: Vec::new(),
-            };
-            let payload = response
-                .encode(call.version)
-                .map_err(|_| catalogue_refusal("the server failed"))?;
-            // Asked before anything changes (decision 0013, point 8).
-            match call.fits(&payload) {
-                true => Ok((asked, ids, payload)),
-                false => Err(too_large()),
-            }
+            let (ids, payload) = pair_ids(call)?;
+            Ok((asked, ids, payload))
         });
-        let (asked, (id, public_id), payload) = match ready {
+        let (asked, ids, payload) = match ready {
             Ok(ready) => ready,
             Err(refused) => return self.refuse(call, refused),
         };
+        self.make_pair(call, &asked, (&ids.0, &ids.1), |_| Ok(()))?;
+        // "The ID Placeholder value SHALL be set to the Unique Identifier
+        // of the Private Key."
+        *call.placeholder = Some(ids.0.0);
+        Ok(payload)
+    }
 
+    /// Makes a pair in the backend, and its two objects: of a *Create Key
+    /// Pair*, and of a *Re-key Key Pair*, which changes the old pair `beside`
+    /// it ([`journal_create`](Core::journal_create)).
+    pub(super) fn make_pair(
+        &self,
+        call: &Call<'_>,
+        asked: &Asked,
+        (id, public_id): (&ObjectId, &ObjectId),
+        beside: impl Fn(&mut dyn Transaction) -> Result<(), StoreError>,
+    ) -> Result<(), Refusal> {
         let pair = &asked.pair;
         let request = CreateKey::new(
             id.clone(),
@@ -246,11 +295,12 @@ impl Core {
         );
         self.journal_create(
             &journal::Asked::of(call),
-            &id,
+            id,
             JournalKind::Create,
             asked.private.active,
             |backend, context| backend.create_key_pair(context, &request),
-            |created| self.pair_made(call, &asked, (&id, &public_id), created),
+            |created| self.pair_made(call, asked, (id, public_id), created),
+            beside,
         )
         .map_err(|mut refused| {
             // The reason has a name for each key of a pair (KMIP 2.1, table
@@ -259,11 +309,7 @@ impl Core {
                 refused.reason = ResultReason::PrivateProtectionStorageUnavailable;
             }
             refused
-        })?;
-        // "The ID Placeholder value SHALL be set to the Unique Identifier
-        // of the Private Key."
-        *call.placeholder = Some(id.0);
-        Ok(payload)
+        })
     }
 
     /// The two objects of a pair the backend made. If it did not say a
@@ -297,7 +343,7 @@ impl Core {
             material::shell_of_a_new_key(KeyClass::Private, algorithm, pair.length)
                 .ok_or("the private key of the pair cannot be written")?;
 
-        let now = attributes::now();
+        let now = asked.now;
         let link = |link_type, id: &ObjectId| Given::Link(Link::new(link_type, id.0.as_str()));
         let mut of_private = vec![
             Given::CryptographicAlgorithm(algorithm),

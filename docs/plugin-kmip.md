@@ -30,8 +30,8 @@ that and nothing more:
 
 | What | Kinds | Operations of the other server |
 |---|---|---|
-| Creates symmetric keys | Any algorithm and length it takes | *Create* |
-| Makes pairs | RSA and the curves. With the profile of an ESKM, RSA alone | *Create Key Pair* |
+| Creates symmetric keys | Any algorithm and length it takes | *Create*, also for a *Re-key* |
+| Makes pairs | RSA and the curves. With the profile of an ESKM, RSA alone | *Create Key Pair*, also for a *Re-key Key Pair* |
 | Imports | Symmetric keys, private keys of RSA and of the curves, secret data, opaque objects: the types it lists | *Register* |
 | Gives a key that may leave | The same | *Get* |
 | Encrypts and decrypts, whole and in pieces | What it takes. Not to decrypt in pieces with a mode that has a tag | *Encrypt*, *Decrypt* |

@@ -32,6 +32,7 @@ mod locate;
 mod material;
 mod operations;
 mod pairs;
+mod rekey;
 mod signing;
 mod states;
 mod trail;
@@ -168,10 +169,10 @@ impl Core {
         let capabilities = gate.capabilities();
         let mut operations = Vec::new();
         if capabilities.declares(Declared::CreateKey) {
-            operations.push(Operation::Create);
+            operations.extend([Operation::Create, Operation::ReKey]);
         }
         if capabilities.declares(Declared::CreateKeyPair) {
-            operations.push(Operation::CreateKeyPair);
+            operations.extend([Operation::CreateKeyPair, Operation::ReKeyKeyPair]);
         }
         // A backend that erases a key some days later is accepted "only if
         // the configuration allows it" (the contract), and no setting
@@ -534,6 +535,8 @@ impl Operations for Core {
         match call.item.operation.known() {
             Some(Operation::Create) => self.create(call),
             Some(Operation::CreateKeyPair) => self.create_key_pair(call),
+            Some(Operation::ReKey) => self.re_key(call),
+            Some(Operation::ReKeyKeyPair) => self.re_key_key_pair(call),
             Some(Operation::Destroy) => self.destroy(call),
             Some(Operation::Register) => self.register(call),
             Some(Operation::Get) => self.get(call),

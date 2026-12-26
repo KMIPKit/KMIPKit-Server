@@ -106,6 +106,13 @@ fn a_destruction_that_is_cut_is_finished() {
     makings::a_destruction_that_is_cut_is_finished(&lab);
 }
 
+#[test]
+#[ignore = "needs a real plugin: KMIPKIT_TEST_PLUGIN and KMIPKIT_TEST_PLUGIN_SETTINGS"]
+fn a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one() {
+    let (lab, _program) = real(Settings::default());
+    makings::a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(&lab);
+}
+
 /// Clients that do not stop, and the process of the plugin killed again and
 /// again under them, whatever it was doing.
 #[test]
