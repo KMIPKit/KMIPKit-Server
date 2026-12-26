@@ -79,7 +79,8 @@ be sent out, and for a command that checks both. Two things pull apart:
   promises no more: the plain chain finds mistakes and clumsy hands, the key
   finds who has the database, and the lines sent out find who has the server,
   if they are where that person is not.
-- What it costs is measured in [`performance.md`](../performance.md).
+- It costs a request about a third of a millisecond
+  ([`performance.md`](../performance.md)).
 - **Several servers with one catalogue** may each have a chain, which is what the
   design wants later: a row of `audit_chain` for each, a column in `audit`
   with whose the line is, places that are unique for each, and whose it is
