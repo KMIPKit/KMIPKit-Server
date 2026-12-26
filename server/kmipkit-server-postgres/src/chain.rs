@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use kmipkit_server_core::store::chain::{AuditHead, AuditKey, Chained};
 use kmipkit_server_core::store::{AuditLine, Audited, ObjectId, RequestId, StoreError};
+use postgres::types::Type;
 use postgres::{Client, GenericClient, Row};
 
 use crate::config::unavailable;
@@ -22,9 +23,10 @@ pub(crate) fn add(
     lines: &[AuditLine],
 ) -> Result<(), StoreError> {
     // The number and the time of each are in its hash, so they are asked for
-    // before it is written.
+    // before it is written. With the type of the parameter said, it is one
+    // question to PostgreSQL and not two: every request waits for it.
     let count = i64::try_from(lines.len()).map_err(|_| shape())?;
-    let stamps = client.query(sql::AUDIT_STAMPS_ALL_TENANTS, &[&count]);
+    let stamps = client.query_typed(sql::AUDIT_STAMPS_ALL_TENANTS, &[(&count, Type::INT8)]);
     let (mut numbers, mut times, mut hashes) = (Vec::new(), Vec::new(), Vec::new());
     for (row, line) in stamps.map_err(error)?.iter().zip(lines) {
         let (number, at) = (get::<i64>(row, 0)?, get::<SystemTime>(row, 1)?);

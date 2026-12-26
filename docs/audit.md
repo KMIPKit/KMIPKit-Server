@@ -83,6 +83,11 @@ what was sent out fits: lines 1 to 48213, and the server sent up to 48213
 | `is not the one that was sent out` | The line was changed here or in the file |
 | `is not in the files, and … is` | A file is missing, or a line was taken out of one |
 
+**A database restored from a copy is broken too**, against the files: the lines
+written after the copy are in the files alone. The check cannot tell that from
+somebody who cut the end. The server sees it too if the copy has forgotten less
+than what was sent, and what it sends after has places that were used.
+
 A broken chain is not repaired: the server goes on after it, and the check
 goes on finding the same line. Keep a copy of the database and of the files
 before anything else.
