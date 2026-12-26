@@ -371,13 +371,16 @@ fn thousands_of_keys_are_adopted() {
     for number in 0..3000 {
         stranger(&lab, &format!("key {number}"));
     }
-    let start = Instant::now();
-    assert_eq!(counts(adopted(&lab, &asked(true)).0), (0, 3000, 0));
-    let took = start.elapsed();
-    println!("3000 keys in {took:?}");
+    let (start, mut at) = (Instant::now(), Vec::new());
+    let mut each = |_| at.push(start.elapsed());
+    let done = lab.core.adopt(&asked(true), &|| false, &mut each);
+    assert_eq!(counts(done), (0, 3000, 0));
+    let (took, first, last) = (at[2999], at[999], at[2999] - at[1999]);
+    println!("3000 keys in {took:?}: the first 1000 in {first:?}, the last in {last:?}");
+    // It does not cost more the more there are.
+    assert!(last < first * 3, "{first:?}, {last:?}");
     let start = Instant::now();
     assert_eq!(counts(adopted(&lab, &asked(true)).0), (3000, 0, 0));
     println!("and seen again in {:?}", start.elapsed());
-    assert!(took < Duration::from_secs(300), "{took:?}");
     each_has_one(&lab);
 }

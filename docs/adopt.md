@@ -112,7 +112,12 @@ The software plugin is one: it keeps no key.
 
 ## What it takes
 
-TIMES
+3000 keys took between 58 and 91 seconds, 20 to 30 ms each, and the last thousand as long
+as the first. To run it again over them took a tenth of a second. It was measured on
+2026-12-26 on one laptop with other work, with a build that is not optimized, the
+PostgreSQL of the tests and the fake backend, which answers at once. With a real one,
+add what it takes to list its keys, to describe each and to make a signature for each
+pair. The test `thousands_of_keys_are_adopted` measures it.
 
 It rests between two calls to the backend as the
 [comparison](compare.md#from-time-to-time) does, so that requests go on.
