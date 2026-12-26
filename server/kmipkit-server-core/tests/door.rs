@@ -763,6 +763,32 @@ fn a_connection_whose_roles_were_exchanged_ends_or_goes_back() {
     let denied = exchange(&mut connection, &request(Operation::SetEndpointRole)).unwrap();
     assert_eq!(reason(&denied), Some(ResultReason::PermissionDenied));
     assert!(exchange(&mut connection, &request(Operation::Query)).is_some());
+
+    // One that listens is asked for a password from now on: it has to come
+    // back with it.
+    let turn = SetEndpointRoleRequest {
+        endpoint_role: EndpointRole::Server.into(),
+    };
+    let turn = turn.encode(Version::V2_1).unwrap();
+    let item = RequestBatchItem::new(Operation::SetEndpointRole, turn);
+    let turn = RequestMessage::new(Version::V2_1, vec![item]);
+    let turn = ttlv::encode(&turn.encode().unwrap()).unwrap();
+    let mut connection = lab.connect(&lab.lab).unwrap();
+    exchange(&mut connection, &turn).unwrap();
+    let query = asked(&mut connection);
+    let mut clients = Clients::default();
+    let fingerprint = Enrolment::fingerprint(&lab.lab.fingerprint());
+    clients.enrol("lab", fingerprint.unwrap());
+    let hash = PasswordHash::of("that of ana").unwrap();
+    clients.add_user("lab", "ana", hash).unwrap();
+    lab.door
+        .replace(clients, Box::new(WrittenPermissions::default()));
+    let does = QueryResponse {
+        operations: vec![Operation::Notify.into()],
+        ..QueryResponse::default()
+    };
+    say(&mut connection, &query, does.encode(Version::V2_1).unwrap());
+    assert!(is_closed(&mut connection));
 }
 
 /// The profiles ask for one TLS and one port, and nothing beside them.

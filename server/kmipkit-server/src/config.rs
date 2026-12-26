@@ -161,8 +161,12 @@ fn with_lab(file: Node, lab: &Lab) -> Result<Node, String> {
         }
     };
     let mut address = lab::ADDRESS.to_owned();
+    let mut tls = Vec::new();
     if let Some(mut listen) = file.section("listen")? {
         address = listen.text("address")?.unwrap_or(address);
+        for key in ["minimum_tls_version", "tls13_cipher_suites"] {
+            tls.extend(listen.take(key).map(|node| (key, node)));
+        }
         listen.end()?;
     }
 
@@ -176,12 +180,13 @@ fn with_lab(file: Node, lab: &Lab) -> Result<Node, String> {
         Ok(path) => Ok(Node::Text(path, false)),
         Err(_) => Err("the folder of the lab: its path is not text in UTF-8"),
     };
-    let listen = map(vec![
+    tls.extend([
         ("address", text(&address)),
         ("certificate_file", path(lab.certificate())?),
         ("key_file", path(lab.key())?),
         ("client_ca_file", path(lab.authority())?),
     ]);
+    let listen = map(tls);
     let mut clients = Vec::new();
     for name in lab::CLIENTS {
         let operations = Operation::ENTRIES.iter().map(|entry| text(entry.wire_name));

@@ -633,6 +633,10 @@ answers ([decision 0069](decisions/0069-the-baseline-server.md)). It is what
 3. When there is nothing to say for a third of `limits.idle_timeout_seconds` it
    sends *Discover Versions*. A client that does not answer is let go.
 
+A client that is asked for a user and its password gives them with the *Set
+Endpoint Role*. It is let go when the file is read again and that user is not there,
+or has another password.
+
 The connection does not get its role back but in the first case: a client that
 wants to ask opens another. **Nothing is kept for a client that is not
 listening**: one that connects again reads what it wants to know. The server

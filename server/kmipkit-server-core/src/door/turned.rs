@@ -25,15 +25,16 @@ use kmipkit::{Secret, Version};
 use kmipkit_plugin::Client;
 
 use super::Known;
+use super::passwords::User;
 use super::request::{Call, Responder, response_header};
 use crate::store::Changes;
 
 /// An exchange of roles the client was answered *Success*.
-pub(crate) struct Turned {
+pub(super) struct Turned {
     /// The version of its request, which is that of the server's.
     pub version: Version,
     /// The user it was of.
-    pub user: Option<String>,
+    pub user: Option<User>,
     pub changes: Receiver<Changes>,
 }
 
@@ -72,7 +73,7 @@ impl Turned {
     /// Asks the client until it has its role back, or an error says why the
     /// connection ends. `beat` is the longest the server says nothing.
     /// `known` is who may do what now, or `None` when the connection is over.
-    pub(crate) fn serve(
+    pub(super) fn serve(
         self,
         responder: &Responder,
         connection: &mut dyn transport::Responder,
@@ -118,6 +119,17 @@ impl Turned {
                 }
             };
             let known = known().ok_or("closed here")?;
+            // Its password was looked at when it asked to listen, and it is
+            // asked no other: it stands while it is the one it has.
+            let client = identity.name.as_str();
+            let users = known.clients.users_of(client);
+            let stands = match &self.user {
+                Some(user) => users.contains(user),
+                None => users.is_empty(),
+            };
+            if !stands {
+                return Err("its user is another now, or is gone".to_owned());
+            }
             let Some(changes) = changes else {
                 let any = written(DiscoverVersionsRequest::default().encode(version))?;
                 ask(connection, version, Operation::DiscoverVersions, any)?;
@@ -125,7 +137,6 @@ impl Turned {
             };
             for change in changes.iter() {
                 for (tell, asks) in &tells {
-                    let client = identity.name.as_str();
                     if !known.permissions.may(client, *asks) {
                         continue;
                     }
@@ -137,7 +148,7 @@ impl Turned {
                     let (correlation, request) = responder.correlation();
                     let mut call = Call {
                         client,
-                        user: self.user.as_deref(),
+                        user: self.user.as_ref().map(|user| user.name.as_str()),
                         identity,
                         permissions: &*known.permissions,
                         version,

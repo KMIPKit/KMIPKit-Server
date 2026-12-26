@@ -118,7 +118,9 @@ impl Folder {
         let served = self.served(catalogue);
         let (_, catalogue) = served.split_once("catalogue:\n").unwrap();
         let (catalogue, _) = catalogue.split_once("plugin:\n").unwrap();
-        let file = format!("listen:\n  address: 127.0.0.1:0\ncatalogue:\n{catalogue}{more}");
+        let file = format!(
+            "listen:\n  address: 127.0.0.1:0\n  minimum_tls_version: 1.3\ncatalogue:\n{catalogue}{more}"
+        );
         self.write("lab.yaml", &file, 0o644);
         let mut lab = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
         lab.arg("lab").arg(self.path.join("lab.yaml"));

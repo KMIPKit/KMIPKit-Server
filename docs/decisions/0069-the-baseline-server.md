@@ -5,8 +5,7 @@
 ## Context
 
 Every server profile of KMIP asks for the *Baseline Server* (Profiles 2.0 and
-2.1, section 5.1.2). The server passed its mandatory cases, but those of the player
-in [`conformance.md`](../conformance.md), and did not do all of it. What was
+2.1, section 5.1.2). The server passed its mandatory cases, and did not do all of it. What was
 missing:
 
 - **Attributes of a certificate.** Section 4 of the specification says of each
@@ -58,7 +57,8 @@ missing:
    another in a *Re-key*, to who may *Get*, and through the same code as a *Get*: what
    is *Sensitive* does not leave, and there is a line in the audit trail before
    anything is sent. In both, of the objects the client sees. The permissions are looked at each time, so
-   that a client that was taken out, or that lost one, hears nothing more.
+   that a client that was taken out, or that lost one, hears nothing more. So is the
+   user that asked, with its password: the connection ends when it has another.
    A new key is not sent if it does not replace another: who made it has its
    identifier, and nobody else sees it.
 7. **The changes are taken where they are saved**, in a layer over the catalogue that
@@ -89,6 +89,12 @@ missing:
     let the operator choose. `docs/configuration.md` says which values.
 13. ***Query RNGs* answers *Unspecified***, which the specification asks of a server
     that cannot say more. The contract of the plugins does not ask a backend for it.
+
+The cases that are not mandatory, played by hand: TC-IMPEXP-5, TC-CREG-1 and
+TC-Q-RNGS-1 of KMIP 3.0 pass, and TC-IMPEXP-5 and TC-CERTATTR-1 of 2.1 and TC-CERTATTR-1 of
+3.0 with the date of today. (TC-CERTATTR-1 also names a use of keys, *Content
+Commitment*, that the library does not read, and was played with another.) The two of 2.0 say *Raw* in the *Digest*, where
+the table of 2.0 has *X.509*: they pass with the table's.
 
 ### Other clients
 

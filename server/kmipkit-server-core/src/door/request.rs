@@ -303,7 +303,7 @@ pub(crate) struct Session {
     from: Option<IpAddr>,
     proven: Proven,
     /// Set when the last response exchanged the roles.
-    pub(crate) turned: Option<Turned>,
+    pub(super) turned: Option<Turned>,
 }
 
 impl Session {
@@ -330,7 +330,10 @@ impl Responder {
         let response = match self.read(request) {
             Ok(request) => {
                 let asked = self.authenticate(known, client, session, &request);
-                let user = asked.0.map(str::to_owned);
+                let mut users = known.clients.users_of(client).iter();
+                let user = users
+                    .find(|user| Some(user.name.as_str()) == asked.0)
+                    .cloned();
                 let response = self.answer(known, identity, asked, &request, &correlation, number);
                 let turns = |item: &ResponseBatchItem| {
                     item.is_success() && item.operation == Some(Operation::SetEndpointRole.into())
