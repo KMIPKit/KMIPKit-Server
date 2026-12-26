@@ -2,10 +2,10 @@
 //! it is: each way it has to make a key, cut at each step.
 
 use kmipkit::protocol::attributes::CryptographicDomainParameters;
-use kmipkit::protocol::objects::KeyBlock;
+use kmipkit::protocol::objects::{KeyBlock, KeyMaterial, KeyValue};
 use kmipkit::protocol::operations::{
-    CreateKeyPairRequest, CreateKeyPairResponse, ReKeyKeyPairRequest, ReKeyKeyPairResponse,
-    ReKeyRequest, ReKeyResponse,
+    CreateKeyPairRequest, CreateKeyPairResponse, ExportRequest, ExportResponse, ImportRequest,
+    ImportResponse, ReKeyKeyPairRequest, ReKeyKeyPairResponse, ReKeyRequest, ReKeyResponse,
 };
 use kmipkit::spec::RecommendedCurve;
 use kmipkit_server_core::core::compare::Difference;
@@ -285,6 +285,179 @@ impl Lab {
 }
 
 /// The *Re-key* of this key, with nothing more.
+/// An *Import* of `object` as `id`.
+pub fn importing(
+    id: &str,
+    object: &ManagedObject,
+    attributes: Vec<Attribute>,
+    replace: Option<bool>,
+) -> ImportRequest {
+    ImportRequest {
+        unique_identifier: Identifier::Id(id.to_owned()),
+        object_type: object.object_type().into(),
+        replace_existing: replace,
+        key_wrap_type: None,
+        attributes,
+        object: object.clone(),
+    }
+}
+
+/// An AES key of 256 bits, all of this byte.
+pub fn aes(byte: u8) -> ManagedObject {
+    ManagedObject::SymmetricKey(
+        KeyBlock::new(KeyFormatType::Raw, vec![byte; 32])
+            .cryptographic_algorithm(CryptographicAlgorithm::Aes)
+            .cryptographic_length(256),
+    )
+}
+
+impl Lab {
+    pub fn import_as(&self, client: &str, version: Version, request: &ImportRequest) -> Answer<()> {
+        let item = RequestBatchItem::new(Operation::Import, request.encode(version).unwrap());
+        let fields = self.one(client, version, item)?;
+        let response = ImportResponse::decode(&fields, version).unwrap();
+        assert_eq!(response.unique_identifier, request.unique_identifier);
+        Ok(())
+    }
+
+    pub fn import(&self, version: Version, request: &ImportRequest) -> Answer<()> {
+        self.import_as("lab", version, request)
+    }
+
+    pub fn export_as(&self, client: &str, version: Version, id: &str) -> Answer<ExportResponse> {
+        let request = ExportRequest {
+            unique_identifier: Some(Identifier::Id(id.to_owned())),
+            ..ExportRequest::default()
+        };
+        let item = RequestBatchItem::new(Operation::Export, request.encode(version).unwrap());
+        let fields = self.one(client, version, item)?;
+        Ok(ExportResponse::decode(&fields, version).unwrap())
+    }
+
+    pub fn export(&self, version: Version, id: &str) -> Answer<ExportResponse> {
+        self.export_as("lab", version, id)
+    }
+}
+
+/// An *Import* is made whole, or what was there is as it was: cut at each
+/// step, with nothing under the identifier and with a key in use to replace.
+pub fn an_import_that_is_cut_leaves_what_there_was_or_the_new_object(lab: &Lab) {
+    let capabilities = lab.truth.capabilities();
+    if !capabilities.declares(Call::ImportKey) {
+        return;
+    }
+    let keeps = capabilities.keeps.contains(&Tag::State);
+    let attributes = |name: &str| {
+        let mut attributes = key_attributes();
+        attributes.push(Attribute::ActivationDate(COME));
+        attributes.push(Attribute::Name(Name::new(name)));
+        attributes
+    };
+    let has = |name: &str| lab.locate(V, vec![Attribute::Name(Name::new(name))]);
+    let mut round = 0;
+    // One try with something cut: whether the client was told that it was done.
+    let mut tried = |replaces: bool, cut: Box<dyn FnOnce() + '_>| -> bool {
+        round += 1;
+        let (id, name) = (format!("import {round}"), format!("name {round}"));
+        let import = |byte, replace| {
+            let request = importing(&id, &aes(byte), attributes(&name), Some(replace));
+            lab.import(V, &request)
+        };
+        if replaces {
+            import(1, false).unwrap();
+        }
+        let before = replaces.then(|| lab.stored(&id));
+        let (objects, keys) = (lab.objects().len(), lab.keys().len());
+        cut();
+        let made = import(2, true);
+        lab.store.fail_at(0);
+        let said = format!("round {round}: {made:?}");
+        // Before the task has a pass, and after it.
+        for passed in [false, true] {
+            if passed {
+                // A key that is not found is looked for again, later.
+                for _ in 0..4 {
+                    lab.later(1000);
+                    lab.core.pass();
+                }
+                let more = usize::from(made.is_ok() && !replaces);
+                assert_eq!(lab.keys().len(), keys + more, "{said}");
+                assert_eq!(open(&lab.phases()), 0, "{said}");
+            }
+            let byte = match (&before, &made) {
+                (None, Err(_)) => {
+                    assert_eq!(lab.objects().len(), objects, "{said}");
+                    assert!(has(&name).is_empty(), "{said}");
+                    continue;
+                }
+                (Some(before), Err(_)) => {
+                    assert_eq!(lab.stored(&id), *before, "{said}");
+                    1
+                }
+                (_, Ok(())) => 2,
+            };
+            assert_eq!(has(&name), [id.as_str()], "{said}");
+            assert_eq!(lab.state(&id), State::Active, "{said}");
+            if keeps {
+                assert_eq!(lab.backend_state(&id), State::Active, "{said}");
+            }
+            let whole = lab.export(V, &id).unwrap().object;
+            assert_eq!(bytes_of(&whole), [byte; 32], "{said}");
+        }
+        made.is_ok()
+    };
+    for replaces in [false, true] {
+        // Each write of the catalogue in turn, the commits too, and some
+        // more than there are.
+        let writes = 1..=12_u64;
+        let done = writes.map(|write| tried(replaces, Box::new(move || lab.store.fail_at(write))));
+        let done: Vec<bool> = done.collect();
+        let first = done.iter().position(|done| *done).unwrap();
+        // The row, its line and the commit; the object, its line, the end of
+        // the row and the commit; and the row of the key that goes.
+        assert!(first >= 7 + usize::from(replaces), "{done:?}");
+        assert!(done[first..].iter().all(|done| *done), "{done:?}");
+
+        let mut calls = vec!["import_key"];
+        calls.extend(keeps.then_some("set_state"));
+        for call in calls {
+            let refused = Cut::Refused(ErrorKind::Denied);
+            for cut in [Cut::AnswerLost, Cut::RequestLost, Cut::Panic, refused] {
+                let cut = Box::new(move || lab.cuts.next(call, cut));
+                assert!(!tried(replaces, cut), "{call}");
+            }
+        }
+    }
+    // The new object is there, and the old key is what is not gone yet.
+    for cut in [Cut::AnswerLost, Cut::RequestLost, Cut::Panic] {
+        assert!(tried(
+            true,
+            Box::new(move || lab.cuts.next("destroy_key", cut))
+        ));
+    }
+    let left = lab.objects().into_iter().filter(|(_, _, has_key)| *has_key);
+    for (id, ..) in left.filter(|(id, ..)| id.starts_with("import ")) {
+        let why = Some(RevocationReasonCode::Superseded);
+        lab.revoke(V, &id, why, None).unwrap();
+        lab.destroy(&id).unwrap();
+    }
+    lab.settled();
+}
+
+/// The bytes of a symmetric key.
+pub fn bytes_of(object: &ManagedObject) -> Vec<u8> {
+    let ManagedObject::SymmetricKey(block) = object else {
+        panic!("not a symmetric key: {object:?}");
+    };
+    match &block.key_value {
+        Some(KeyValue::Plain {
+            key_material: KeyMaterial::Bytes(bytes),
+            ..
+        }) => bytes.to_vec(),
+        other => panic!("not its bytes: {other:?}"),
+    }
+}
+
 pub fn of_key(id: &str) -> ReKeyRequest {
     ReKeyRequest {
         unique_identifier: Some(Identifier::Id(id.to_owned())),

@@ -220,7 +220,7 @@ impl Drop for Folder {
 /// What the client of the tests may ask for: every operation the server
 /// performs.
 const OPERATIONS: &str = "[DiscoverVersions, Query, Interop, Log, Create, Register, Get, \
-    GetAttributes, GetAttributeList, AddAttribute, ModifyAttribute, SetAttribute, \
+    Import, Export, GetAttributes, GetAttributeList, AddAttribute, ModifyAttribute, SetAttribute, \
     AdjustAttribute, DeleteAttribute, Check, Locate, Activate, Revoke, Destroy, Obliterate, \
     Encrypt, Decrypt, CreateKeyPair, Sign, SignatureVerify, MAC, MACVerify]";
 

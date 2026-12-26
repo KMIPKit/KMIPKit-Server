@@ -85,6 +85,7 @@ fn key(name: &str) -> Object {
         class: Some(KeyClass::Symmetric),
         format: None,
         public: None,
+        label: None,
         attributes: Vec::new(),
     }
 }
@@ -215,6 +216,7 @@ pub fn an_object_comes_back_as_it_went(opener: &Opener<'_>) {
         class: None,
         format: None,
         public: Some(vec![0x30, 0x82]),
+        label: Some(id("another name")),
         attributes: Vec::new(),
     };
     insert(store.as_ref(), TENANT, &certificate);
@@ -256,6 +258,7 @@ pub fn a_change_names_the_version_it_read(opener: &Opener<'_>) {
     let mut changed = object.clone();
     changed.state = Enumerated::Known(State::Active);
     changed.key = Some(KeyRef(vec![2, 9, 9]));
+    changed.label = Some(id("another key"));
     changed.attributes = vec![text("Name", "after")];
     change(store.as_ref(), |t| t.replace_object(TENANT, 1, &changed)).expect("the first change");
     assert_eq!(
@@ -562,7 +565,13 @@ pub fn tenants_are_apart(opener: &Opener<'_>) {
     let entry = change(store.as_ref(), |t| {
         t.insert_object(TENANT, &object)?;
         t.audit(TENANT, &[line(&object.id, None)])?;
-        t.journal_open(TENANT, &object.id, JournalKind::Create, Duration::ZERO)
+        t.journal_open(
+            TENANT,
+            &object.id,
+            None,
+            JournalKind::Create,
+            Duration::ZERO,
+        )
     })
     .expect("the object of one tenant");
 
@@ -990,8 +999,13 @@ pub fn text_from_outside_is_never_a_statement(opener: &Opener<'_>) {
                     outcome: Some((*text_value).to_owned()),
                 }],
             )?;
-            let entry =
-                t.journal_open(text_value, &object.id, JournalKind::Import, Duration::ZERO)?;
+            let entry = t.journal_open(
+                text_value,
+                &object.id,
+                None,
+                JournalKind::Import,
+                Duration::ZERO,
+            )?;
             t.journal_retry(text_value, entry, text_value, Duration::ZERO)
         })
         .expect("hostile text is only text");
@@ -1072,6 +1086,9 @@ pub fn a_value_is_stored_whole_or_refused(opener: &Opener<'_>) {
         o.id = id("SECRET-MARK\0id")
     });
     check("an empty identifier", &|o| o.id = id(""));
+    check("a zero byte in the label", &|o| {
+        o.label = Some(id("SECRET-MARK\0"))
+    });
     check("an empty owner", &|o| o.owner = String::new());
     check("an attribute with no name", &|o| {
         o.attributes = vec![text("", "v")]
@@ -1123,7 +1140,7 @@ pub fn a_value_is_stored_whole_or_refused(opener: &Opener<'_>) {
         outcome.is_ok()
     };
     let far = change(store.as_ref(), |t| {
-        t.journal_open(TENANT, &object, JournalKind::Create, Duration::MAX)
+        t.journal_open(TENANT, &object, None, JournalKind::Create, Duration::MAX)
             .map(|_| ())
     });
     if whole_or_refused("a deadline beyond any date", far) {
@@ -1161,7 +1178,13 @@ pub fn object_audit_and_journal_are_saved_together_or_not_at_all(opener: &Opener
 
     // Transaction 1 of a creation: the intention.
     let entry = change(&store, |t| {
-        let entry = t.journal_open(TENANT, &object.id, JournalKind::Create, Duration::ZERO)?;
+        let entry = t.journal_open(
+            TENANT,
+            &object.id,
+            None,
+            JournalKind::Create,
+            Duration::ZERO,
+        )?;
         t.audit(TENANT, &[line(&object.id, None)])?;
         Ok(entry)
     })
@@ -1286,7 +1309,7 @@ pub fn the_journal_has_one_operation_open_per_object(opener: &Opener<'_>) {
     let object = id("journal");
     let open_one = |tenant: &str, kind: JournalKind| {
         change(store.as_ref(), |t| {
-            t.journal_open(tenant, &object, kind, Duration::from_secs(3600))
+            t.journal_open(tenant, &object, None, kind, Duration::from_secs(3600))
         })
     };
     let first = open_one(TENANT, JournalKind::Create).expect("the first operation");
@@ -1306,7 +1329,8 @@ pub fn the_journal_has_one_operation_open_per_object(opener: &Opener<'_>) {
     assert_eq!(entry.tenant, TENANT);
     assert_eq!(entry.object, object);
     assert_eq!(entry.kind, JournalKind::Create);
-    assert_eq!((entry.attempts, entry.last_error), (0, None));
+    assert_eq!((entry.attempts, &entry.last_error), (0, &None));
+    assert_eq!(entry.label(), &object);
 
     change(store.as_ref(), |t| {
         t.journal_close(TENANT, first, JournalEnd::Done, None)
@@ -1316,6 +1340,22 @@ pub fn the_journal_has_one_operation_open_per_object(opener: &Opener<'_>) {
         change(store.as_ref(), |t| t.journal_open_on(TENANT, &object)),
         Ok(None)
     );
+    // One about a key that has another label than the object. It is ended and
+    // the next is begun in one transaction, as an *Import* that replaces does.
+    let (label, hour) = (id("a label"), Duration::from_secs(3600));
+    let next = change(store.as_ref(), |t| {
+        let one = t.journal_open(TENANT, &object, None, JournalKind::Import, hour)?;
+        t.journal_close(TENANT, one, JournalEnd::Done, None)?;
+        t.journal_open(TENANT, &object, Some(&label), JournalKind::Replace, hour)
+    });
+    let entry = change(store.as_ref(), |t| t.journal_open_on(TENANT, &object));
+    let entry = entry.expect("the journal").expect("open");
+    assert_eq!(Ok(entry.id), next);
+    assert_eq!((entry.kind, entry.label()), (JournalKind::Replace, &label));
+    change(store.as_ref(), |t| {
+        t.journal_close(TENANT, entry.id, JournalEnd::Done, None)
+    })
+    .expect("ending it too");
     // Ended once: whoever comes second is told.
     for end in [JournalEnd::Done, JournalEnd::Failed, JournalEnd::Undone] {
         assert_eq!(
@@ -1371,10 +1411,11 @@ pub fn the_journal_waits_and_looks_again(opener: &Opener<'_>) {
     };
     let (in_flight, lost) = change(store.as_ref(), |t| {
         Ok((
-            t.journal_open(TENANT, &id("in flight"), JournalKind::Create, hour)?,
+            t.journal_open(TENANT, &id("in flight"), None, JournalKind::Create, hour)?,
             t.journal_open(
                 OTHER_TENANT,
                 &id("lost"),
+                None,
                 JournalKind::Create,
                 Duration::ZERO,
             )?,
