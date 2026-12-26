@@ -207,6 +207,31 @@ fn a_registered_object_has_what_it_says_of_itself_and_what_the_server_sets() {
     let said = lab.attributes(V21, &id);
     assert!(said.contains(&Attribute::CertificateSubjectCn("a test".to_owned())));
     assert!(said.contains(&Attribute::CertificateType(CertificateType::X509.into())));
+    // Its format is Raw in KMIP 3.0 and X.509 before (tables 117 and 81),
+    // and that of its digest.
+    for (version, format) in [
+        (Version::V2_0, KeyFormatType::X509),
+        (V21, KeyFormatType::X509),
+        (V30, KeyFormatType::Raw),
+    ] {
+        let said = lab.attributes(version, &id);
+        assert!(said.contains(&Attribute::KeyFormatType(format.into())));
+        let digest = first(&said, |attribute| match attribute {
+            Attribute::Digest(digest) => digest.key_format_type,
+            _ => None,
+        });
+        assert_eq!(digest, Some(format.into()));
+        for tag in [
+            Tag::CryptographicAlgorithm,
+            Tag::CryptographicLength,
+            Tag::X509CertificateIdentifier,
+            Tag::X509CertificateIssuer,
+            Tag::X509CertificateSubject,
+        ] {
+            let has = said.iter().any(|attribute| attribute.tag() == tag);
+            assert!(has, "{version} {tag:?}");
+        }
+    }
     lab.settled();
 }
 
