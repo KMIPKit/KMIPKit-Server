@@ -43,7 +43,7 @@ guide, with Docker and without it.
 
 | | Today |
 |---|---|
-| Operations | *Create* of a symmetric key, *Create Key Pair*, *Register*, *Get*, *Locate*, *Check*, *Activate*, *Revoke*, *Destroy*, *Obliterate* (3.0), those that read and change attributes, *Encrypt*, *Decrypt*, *Sign*, *Signature Verify*, *MAC*, *MAC Verify*, *Query*, *Discover Versions*, *Interop* and *Log* |
+| Operations | *Create* of a symmetric key, *Create Key Pair*, *Re-key*, *Re-key Key Pair*, *Register*, *Get*, *Locate*, *Check*, *Activate*, *Revoke*, *Destroy*, *Obliterate* (3.0), those that read and change attributes, *Encrypt*, *Decrypt*, *Sign*, *Signature Verify*, *MAC*, *MAC Verify*, *Query*, *Discover Versions*, *Interop* and *Log* |
 | Objects | Symmetric keys (AES, 3DES, ChaCha20, and those of a MAC), secret data, opaque objects, certificates, public keys, and RSA, DSA and EC private keys |
 | Ciphers, with the software plugin | AES in ECB, CBC and GCM; 3DES in ECB and CBC; ChaCha20 and ChaCha20-Poly1305 |
 | Signatures, with the software plugin | RSA with *PKCS1 v1.5* and *PSS*; ECDSA on P-256, P-384 and P-521; with SHA-2 |
@@ -53,8 +53,8 @@ guide, with Docker and without it.
 | Transport | TTLV over TLS 1.2 or later |
 
 **What it does not do**, among others: it does not encrypt with RSA, does
-not wrap keys and does not make a key again (*Re-key*); it has no users nor
-passwords, no JSON, XML nor HTTPS; it runs as one node,
+not wrap keys and does not replace a key by itself when a date comes; it has no
+users nor passwords, no JSON, XML nor HTTPS; it runs as one node,
 with no other to take its place; and nobody has tried it with an HSM: its
 PKCS#11 plugin was tried with SoftHSM, which is a program. It claims no KMIP
 profile yet.

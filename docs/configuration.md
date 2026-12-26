@@ -22,8 +22,8 @@ yourself.
 What works today, in KMIP 2.0, 2.1 and 3.0:
 
 - *Discover Versions*, *Query*, *Interop* and *Log*;
-- *Create* of a symmetric key, *Create Key Pair*, *Register*, *Get*,
-  *Activate*, *Revoke* and *Destroy*, and in KMIP 3.0 *Obliterate*;
+- *Create* of a symmetric key, *Create Key Pair*, *Re-key*, *Re-key Key Pair*,
+  *Register*, *Get*, *Activate*, *Revoke* and *Destroy*, and in KMIP 3.0 *Obliterate*;
 - *Locate*, *Check*, and *Get Attributes*, *Get Attribute List*, *Add*,
   *Modify*, *Set*, *Adjust* and *Delete Attribute*;
 - *Encrypt* and *Decrypt* with a symmetric key ([`crypt.md`](crypt.md));
@@ -257,8 +257,8 @@ the answer says nothing about the server. A client with no `operations`
 gets in and may do nothing.
 
 **To use a key a client needs `Encrypt` and `Decrypt`**, `Sign` and
-`SignatureVerify`, or `MAC` and `MACVerify`; to make one `Create`, `CreateKeyPair` or `Register`; and
-`Activate`: each is given by its name, and none brings another.
+`SignatureVerify`, or `MAC` and `MACVerify`; to make one `Create`, `CreateKeyPair` or `Register`; to
+replace one `ReKey` or `ReKeyKeyPair`; and `Activate`: each is given by its name, and none brings another.
 
 **`process_with_keys` is for the extraordinary case**
 ([decision 0028](decisions/0028-a-key-that-is-not-active.md)). Leave it out,
