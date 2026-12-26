@@ -19,7 +19,7 @@ record supersedes the old one and both stay.
 | [0011](0011-how-the-schema-changes.md) | How the schema of the catalogue changes | Accepted |
 | [0012](0012-serializable-transactions-and-a-version-per-object.md) | Serializable transactions, and a version on each object | Accepted |
 | [0013](0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md) | What the door answers when it cannot do what it is asked | Accepted |
-| [0014](0014-a-client-is-an-enrolled-certificate.md) | A client is an enrolled certificate | Accepted |
+| [0014](0014-a-client-is-an-enrolled-certificate.md) | A client is an enrolled certificate | Accepted; goes on in 0062 |
 | [0015](0015-the-dependencies-of-the-door.md) | The dependencies of the door | Accepted |
 | [0016](0016-the-reference-and-the-master-key-of-the-software-plugin.md) | The reference and the master key of the software plugin | Accepted |
 | [0017](0017-the-journal-and-the-gate.md) | The journal and the gate | Accepted |

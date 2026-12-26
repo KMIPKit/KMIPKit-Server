@@ -48,13 +48,13 @@ guide, with Docker and without it.
 | Ciphers, with the software plugin | AES in ECB, CBC and GCM; 3DES in ECB and CBC; ChaCha20 and ChaCha20-Poly1305 |
 | Signatures, with the software plugin | RSA with *PKCS1 v1.5* and *PSS*; ECDSA on P-256, P-384 and P-521; with SHA-2 |
 | MACs, with the software plugin | HMAC with SHA-2 |
-| Clients | Each is a certificate, enrolled, with the operations it may ask for. What is not written is denied |
+| Clients | Each is a certificate, enrolled, with the operations it may ask for. What is not written is denied. A stolen one can be denied without a restart, and a client may be asked for a user and a password too |
 | Audit trail | A line for each operation. What cannot be written there is not done |
 | Transport | TTLV over TLS 1.2 or later |
 
 **What it does not do**, among others: it does not encrypt with RSA, does
-not wrap keys and does not make a key again (*Re-key*); it has no users nor
-passwords, no JSON, XML nor HTTPS; it runs as one node,
+not wrap keys and does not make a key again (*Re-key*); it asks for
+no list of revoked certificates; it has no operations to make users, no JSON, XML nor HTTPS; it runs as one node,
 with no other to take its place; and nobody has tried it with an HSM: its
 PKCS#11 plugin was tried with SoftHSM, which is a program. It claims no KMIP
 profile yet.

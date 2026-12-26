@@ -591,3 +591,18 @@ released yet.
 - A failure that does not fit in the *Maximum Response Size* of the client goes
   without its *Result Message*. It was sent whole, over the size, though without
   the message it could fit.
+- **Who a client is** (decision 0062).
+  - A client is enrolled by the serial number of its certificate too, with the
+    authority that signed it: `issuer_and_serial_number`.
+  - `denied_certificates`, a list that wins over every enrolment, by serial number or
+    by fingerprint. Deny by serial number: the page says why.
+  - `users` of a client: with them, each request has to bring the *Username and
+    Password* of KMIP besides its certificate. Off unless they are written. The file
+    has a PBKDF2 hash, which `kmipkit-server hash-password` makes. Whoever fails
+    several times waits, and each time more. The audit trail has the user, in a new
+    column, `user_name` (schema change 4, made when the server starts).
+  - `SIGHUP` reads the clients and the denied certificates again, and closes the
+    connections of those that left. It ended the server before. A file that is not
+    valid changes nothing, and the log says it every minute.
+  - `status_socket` and `kmipkit-server status`: whether the server can serve, and
+    what is degraded.

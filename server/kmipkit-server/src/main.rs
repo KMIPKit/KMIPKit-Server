@@ -69,8 +69,7 @@ fn main() -> ExitCode {
             config::load(file).and_then(|config| run(config, Some(file)))
         }
         ["lab", file, folder] => {
-            eprintln!("{NOTICE}\n{NOT_COVERED}");
-            eprintln!("{}", lab::NOTICE);
+            eprintln!("{NOTICE}\n{}\n{NOT_COVERED}", lab::NOTICE);
             lab(Path::new(file), Path::new(folder))
         }
         ["health", address] => health(address),

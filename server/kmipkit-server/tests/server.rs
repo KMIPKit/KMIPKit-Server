@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kmipkit::client::ClientBuilder;
 use kmipkit::protocol::attributes::{Attribute, WithAttributes};
+use kmipkit::protocol::credential::Credential;
 use kmipkit::protocol::objects::{KeyBlock, KeyMaterial, KeyValue, ManagedObject};
 use kmipkit::spec::{
     BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, KeyFormatType, QueryFunction,
@@ -19,6 +20,7 @@ use kmipkit::{Client, Error, Version};
 use kmipkit_server_core::door::testing::{Authority, Identity};
 use kmipkit_server_core::store::StoreError;
 use kmipkit_server_postgres::testing::TestCatalogue;
+use openssl::x509::X509;
 
 /// The password of the catalogue in these tests: what no output may hold.
 const SECRET: &str = "a-secret-of-the-catalogue";
@@ -333,7 +335,10 @@ fn what_a_setting_cannot_be_is_an_error_that_names_it() {
         let fingerprint = format!("    certificate_sha256: {}\n", folder.lab.fingerprint());
         valid.replace(&fingerprint, lines)
     };
-    folder.refused(&client(""), "clients[0].name: give certificate_sha256 or");
+    folder.refused(
+        &client(""),
+        "clients[0].name: give certificate_sha256, issuer",
+    );
     folder.refused(
         &client("    certificate_sha256: ABCD\n"),
         "64 hexadecimal digits",
@@ -344,7 +349,7 @@ fn what_a_setting_cannot_be_is_an_error_that_names_it() {
     );
     folder.refused(
         &client(&both),
-        "clients[0].name: give certificate_sha256 or",
+        "clients[0].name: give certificate_sha256, issuer",
     );
     assert_eq!(
         folder.validate(&client("    issuer_and_subject_of: clients/app.pem\n")),
@@ -567,8 +572,12 @@ fn builder(folder: &Folder, port: u16) -> ClientBuilder {
 }
 
 fn tell_to_stop(server: &Running) {
+    signal(server, "-TERM");
+}
+
+fn signal(server: &Running, signal: &str) {
     let kill = Command::new("kill")
-        .arg("-TERM")
+        .arg(signal)
         .arg(server.id().to_string())
         .status();
     assert!(kill.unwrap().success());
@@ -614,6 +623,11 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
 
     assert!(
         log.starts_with("KMIPKit-Server is NOT FOR PRODUCTION"),
+        "{log}"
+    );
+    let second = log.lines().nth(1).unwrap();
+    assert!(
+        second.contains("does not cover: a stolen certificate"),
         "{log}"
     );
     assert!(log.contains("the plugin software is open"), "{log}");
@@ -700,6 +714,336 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
     assert!(!log.contains(master.trim()), "{log}");
     assert!(!log.contains(&*catalogue.config().password), "{log}");
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
+}
+
+/// The hash of a password, made by the command of the server.
+fn hash_of(password: &str) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+    command.arg("hash-password").stdin(Stdio::piped());
+    let mut hashing = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = hashing.stdin.take().unwrap();
+    writeln!(input, "{password}").unwrap();
+    drop(input);
+    let output = hashing.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let hash = String::from_utf8(output.stdout).unwrap();
+    assert!(!hash.contains(password), "{hash}");
+    hash.trim_end().to_owned()
+}
+
+/// Reads what the server says until a line has `text`.
+fn until(said: &mut BufReader<ChildStderr>, log: &mut String, text: &str) {
+    loop {
+        let mut line = String::new();
+        assert_ne!(said.read_line(&mut line).unwrap(), 0, "it ended: {log}");
+        log.push_str(&line);
+        if line.contains(text) {
+            return;
+        }
+    }
+}
+
+#[test]
+fn a_password_too_short_or_not_given_has_no_hash() {
+    for given in ["", "\n", "1234567\n"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+        command.arg("hash-password").stdin(Stdio::piped());
+        let piped = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut hashing = piped.spawn().unwrap();
+        let mut input = hashing.stdin.take().unwrap();
+        input.write_all(given.as_bytes()).unwrap();
+        drop(input);
+        let output = hashing.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("1234567"));
+    }
+}
+
+/// The user is in every line of the audit trail of its requests, those of the
+/// journal too, in each version.
+#[test]
+fn a_user_is_in_the_audit_trail_and_its_password_nowhere() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let password = "the password of ana";
+    let users = format!(
+        "    users:\n      - name: ana\n        password_hash: {}\n",
+        hash_of(password)
+    );
+    let configuration = folder.served(&catalogue);
+    let configuration = configuration.replace("catalogue:\n", &format!("{users}catalogue:\n"));
+    let (server, said, mut log, port) = folder.start(&configuration);
+    let with = |user: &str, password: &str| Credential::UsernameAndPassword {
+        username: user.to_owned(),
+        password: Some(password.into()),
+    };
+    for version in Version::ALL {
+        let user = builder(&folder, port).version(version);
+        let mut client = user.credential(with("ana", password)).connect().unwrap();
+        let created = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
+        let key = created
+            .usage(CryptographicUsageMask::ENCRYPT)
+            .send()
+            .unwrap();
+        let key = key.unique_identifier;
+        client.activate(key.clone()).send().unwrap();
+        client.get_attributes(key).send().unwrap();
+        // A typed password where the name goes.
+        let wrong = builder(&folder, port).version(version);
+        let mut wrong = wrong.credential(with(password, "wrong")).connect().unwrap();
+        let refused_with = refused(
+            wrong
+                .create_symmetric_key(CryptographicAlgorithm::Aes, 256)
+                .send(),
+        );
+        assert_eq!(
+            refused_with,
+            Some(ResultReason::AuthenticationNotSuccessful)
+        );
+        let mut without = builder(&folder, port).version(version).connect().unwrap();
+        without
+            .query([QueryFunction::QueryOperations])
+            .send()
+            .unwrap();
+        let refused_with = refused(
+            without
+                .create_symmetric_key(CryptographicAlgorithm::Aes, 256)
+                .send(),
+        );
+        assert_eq!(
+            refused_with,
+            Some(ResultReason::AuthenticationNotSuccessful)
+        );
+    }
+    stop(server, said, &mut log);
+    assert!(!log.contains(password), "{log}");
+    assert!(!log.contains("pbkdf2"), "{log}");
+
+    let mut sql = catalogue.client();
+    let mut lines = |filter: &str| -> Vec<String> {
+        let sql_text = format!(
+            "SELECT DISTINCT operation || ' ' || coalesce(outcome, '-') FROM audit \
+             WHERE client = 'lab' AND {filter} ORDER BY 1"
+        );
+        let rows = sql.query(&sql_text, &[]).unwrap();
+        rows.iter().map(|row| row.get(0)).collect()
+    };
+    assert_eq!(
+        lines("user_name = 'ana'"),
+        [
+            "Activate success",
+            "Create -",
+            "Create success",
+            "Get Attributes success"
+        ]
+    );
+    assert_eq!(
+        lines("user_name = '(unknown)'"),
+        ["Create failed: AuthenticationNotSuccessful"]
+    );
+    assert_eq!(
+        lines("user_name IS NULL"),
+        [
+            "Create failed: AuthenticationNotSuccessful",
+            "Query success"
+        ]
+    );
+}
+
+/// `SIGHUP`: the clients of the file, with the change in the audit trail; and
+/// a file that is not valid, which changes nothing and is said.
+#[test]
+fn the_file_is_read_again_when_told_and_a_wrong_one_changes_nothing() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let app = folder.authority.issue("app");
+    let served = folder
+        .served(&catalogue)
+        .replace("log_level: trace", "log_level: info");
+    let first = served.replace(
+        "catalogue:\n",
+        "  - name: app\n    issuer_and_subject_of: clients/app.pem\n    operations: [Query]\n\
+         status_socket: status.sock\ncatalogue:\n",
+    );
+    let (server, mut said, mut log, port) = folder.start(&first);
+    let connect_as = |identity: &Identity| {
+        let tls = TlsConfig::new()
+            .ca_pem(folder.authority.pem())
+            .identity_pem(identity.certificate_pem(), identity.key_pem());
+        let client = Client::builder("127.0.0.1").port(port).tls(tls);
+        client.version(Version::V2_1).connect()
+    };
+    let asks = |client: &mut Client| client.query([QueryFunction::QueryOperations]).send();
+    let status = || {
+        let program = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+        let socket = folder.path.join("status.sock");
+        let output = { program }.arg("status").arg(socket).output().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    let well = "alive\ncan serve\nnothing is degraded\nbackend: ok\n".to_owned();
+    assert_eq!(status(), (Some(0), well.clone()));
+    let mode = std::fs::metadata(folder.path.join("status.sock")).unwrap();
+    assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+    let mut lab = connect_as(&folder.lab).unwrap();
+    let mut stolen = connect_as(&app).unwrap();
+    assert!(asks(&mut lab).is_ok() && asks(&mut stolen).is_ok());
+
+    // A file that is not valid, though it denies the certificate too.
+    let serial = X509::from_pem(&app.certificate_pem()).unwrap();
+    let serial = serial
+        .serial_number()
+        .to_bn()
+        .unwrap()
+        .to_hex_str()
+        .unwrap();
+    let denied = first.replace(
+        "status_socket",
+        &format!(
+            "denied_certificates:\n  - issuer_and_serial_number:\n      \
+             issuer_file: clients-ca.pem\n      serial_number: \"{serial}\"\nstatus_socket"
+        ),
+    );
+    let wrong = denied.replace("operations: [Query]", "operations: [Everything]");
+    folder.write("server.yaml", &wrong, 0o600);
+    signal(&server, "-HUP");
+    until(&mut said, &mut log, "THE CONFIGURATION WAS NOT READ AGAIN");
+    assert!(log.lines().last().unwrap().starts_with("ERROR"), "{log}");
+    assert!(log.contains("clients[1].operations: "), "{log}");
+    assert!(asks(&mut lab).is_ok() && asks(&mut stolen).is_ok());
+    let (code, text) = status();
+    assert_eq!(code, Some(0));
+    assert!(
+        text.contains("\ndegraded: the configuration was not read again: "),
+        "{text}"
+    );
+    assert!(text.contains("clients[1].operations: "), "{text}");
+
+    // The same, right, with no audit trail to write it in: it is not taken.
+    folder.write("server.yaml", &denied, 0o600);
+    let mut sql = catalogue.client();
+    sql.batch_execute("ALTER TABLE audit RENAME TO away")
+        .unwrap();
+    signal(&server, "-HUP");
+    until(&mut said, &mut log, "cannot be written in the audit trail");
+    assert!(status().1.contains("cannot be written in the audit trail"));
+    assert!(!log.contains("the configuration was read again"), "{log}");
+    sql.batch_execute("ALTER TABLE away RENAME TO audit")
+        .unwrap();
+    assert!(asks(&mut stolen).is_ok());
+
+    signal(&server, "-HUP");
+    until(&mut said, &mut log, "the configuration was read again");
+    assert!(log.contains("1 changes of clients, users and denied certificates, 1 connections"));
+    assert_eq!(status(), (Some(0), well));
+    assert!(asks(&mut stolen).is_err());
+    assert!(
+        connect_as(&app)
+            .and_then(|mut client| asks(&mut client))
+            .is_err()
+    );
+    assert!(asks(&mut lab).is_ok());
+    let mut renewed = connect_as(&folder.authority.issue("app")).unwrap();
+    assert!(asks(&mut renewed).is_ok());
+
+    stop(server, said, &mut log);
+    assert!(!folder.path.join("status.sock").exists());
+    assert_eq!(status().0, Some(1));
+    let lines = "SELECT client, outcome FROM audit WHERE operation = 'Configuration'";
+    let lines = sql.query(lines, &[]).unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].get::<_, Option<String>>(0), None);
+    let outcome: String = lines[0].get(1);
+    let serial = serial.to_lowercase();
+    let is = format!("in: denied: serial number {serial} of the authority");
+    assert!(outcome.starts_with(&is), "{outcome}");
+}
+
+#[test]
+fn the_socket_of_the_status_takes_nothing_that_is_there() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let configuration = folder.served(&catalogue) + "status_socket: status.sock\n";
+    folder.write("status.sock", "a file of somebody", 0o600);
+    let said = does_not_start(&folder, &configuration);
+    assert!(said.contains("status_socket: "), "{said}");
+    let file = std::fs::read_to_string(folder.path.join("status.sock")).unwrap();
+    assert_eq!(file, "a file of somebody");
+    // The socket of a server that was killed is taken away, and that of one
+    // that runs is not.
+    std::fs::remove_file(folder.path.join("status.sock")).unwrap();
+    let (mut killed, _said, _, _) = folder.start(&configuration);
+    signal(&killed, "-KILL");
+    killed.wait().unwrap();
+    assert!(folder.path.join("status.sock").exists());
+    let (server, rest, mut log, _) = folder.start(&configuration);
+    let said = does_not_start(&folder, &configuration);
+    assert!(said.contains("another process listens there"), "{said}");
+    stop(server, rest, &mut log);
+}
+
+/// What the file says of a user and of a certificate, and does not fit.
+#[test]
+fn a_user_or_a_certificate_that_is_wrong_is_an_error_that_names_it() {
+    let folder = Folder::new();
+    let valid = folder.configuration();
+    let hash = hash_of("a long password");
+    let user =
+        |name: &str, hash: &str| format!("      - name: {name}\n        password_hash: {hash}\n");
+    let with =
+        |users: &str| valid.replace("catalogue:\n", &format!("    users:\n{users}catalogue:\n"));
+    assert_eq!(folder.validate(&with(&user("ana", &hash))), None);
+    let twice = user("ana", &hash) + &user("ana", &hash);
+    folder.refused(&with(&twice), "clients[0].users[1].name: ");
+    folder.refused(
+        &with(&user("\"(unknown)\"", &hash)),
+        "clients[0].users[0].name: ",
+    );
+    // The password itself: refused, and in no error.
+    folder.refused(
+        &with(&user("ana", SECRET)),
+        "clients[0].users[0].password_hash: ",
+    );
+    let cheap = hash.replace("i=600000", "i=1000");
+    folder.refused(
+        &with(&user("ana", &cheap)),
+        "clients[0].users[0].password_hash: its cost",
+    );
+
+    let serial = |file: &str, serial: &str| {
+        format!("issuer_and_serial_number: {{issuer_file: {file}, serial_number: {serial}}}")
+    };
+    let fingerprint = format!("certificate_sha256: {}", folder.lab.fingerprint());
+    let enrolled = |how: &str| valid.replace(&fingerprint, how);
+    assert_eq!(
+        folder.validate(&enrolled(&serial("clients-ca.pem", "\"0A:1B\""))),
+        None
+    );
+    let key = "clients[0].issuer_and_serial_number: ";
+    folder.refused(&enrolled(&serial("clients-ca.pem", "xyz")), key);
+    folder.refused(&enrolled(&serial("clients/app.pem", "1")), key);
+    let both = format!("{fingerprint}\n    {}", serial("clients-ca.pem", "1"));
+    folder.refused(&enrolled(&both), "clients[0].certificate_sha256: ");
+
+    let denied = |what: &str| valid.clone() + "denied_certificates:\n  - " + what + "\n";
+    assert_eq!(folder.validate(&denied(&fingerprint)), None);
+    assert_eq!(
+        folder.validate(&denied(&serial("clients-ca.pem", "1"))),
+        None
+    );
+    folder.refused(
+        &denied("issuer_and_subject_of: clients/app.pem"),
+        "denied_certificates[0]: ",
+    );
+    // A denial that a thief may escape is said.
+    let escapes = denied(&fingerprint).replace(
+        "catalogue:\n",
+        "  - name: app\n    issuer_and_subject_of: clients/app.pem\ncatalogue:\n",
+    );
+    let output = folder.command("validate", &escapes).output().unwrap();
+    assert!(output.status.success());
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("deny it by its serial number"), "{said}");
 }
 
 /// A number of a key as a client may write it, with a zero byte before it.
@@ -1767,6 +2111,8 @@ fn anything_else_on_the_command_line_is_how_to_use_it() {
         vec!["create-master-key"],
         vec!["lab", "lab.yaml"],
         vec!["health"],
+        vec!["status"],
+        vec!["hash-password", "a password"],
         vec!["check-plugin"],
     ] {
         let server = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));

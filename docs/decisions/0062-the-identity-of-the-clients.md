@@ -26,8 +26,7 @@ were missing:
    fingerprint, or by issuer and serial number.
 3. **The page says to deny by serial number.** Anybody can write a certificate
    that was signed with ECDSA in a second form: its signature (r, s) is as
-   valid as (r, n − s). The TLS handshake accepts it, and its fingerprint is
-   another. So a denied fingerprint does not stop a thief whose client is
+   valid as (r, n − s). OpenSSL verifies it, and its fingerprint is another. So a denied fingerprint does not stop a thief whose client is
    enrolled by issuer and subject. The serial number is in what the authority
    signed. The server warns at each start and at each reload if the file has
    both. (Test:
