@@ -514,6 +514,8 @@ version = "0.1.0"
 dependencies = [
  "kmipkit-plugin",
  "openssl",
+ "rustix",
+ "zeroize",
 ]
 
 [[package]]
