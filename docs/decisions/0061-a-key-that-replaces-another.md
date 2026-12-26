@@ -64,7 +64,6 @@ No mandatory case of the OASIS profiles uses these operations.
 10. **These are not copied:** the links, *Fresh*, the *Original Creation Date*,
     the *Random Number Generator*, the state and what a revocation left. The new
     key has its own. Vendor attributes are copied.
-
 11. **The server sets three attributes of KMIP 2.1 and 3.0** "when object is
     rotated", and no client may give them: *Rotate Generation*, one more than
     that of the old key, *Rotate Latest*, true, and *Rotate Date*, now. The old
@@ -128,3 +127,7 @@ No mandatory case of the OASIS profiles uses these operations.
 - `tests/rekey.rs` has all of this in the three versions, with each write of
   the catalogue and each call to the backend cut in turn. `tests/bridge.rs`
   repeats the cuts with a KMIP server behind.
+- The test cases of OASIS for these operations that need nothing else pass:
+  TC-REKEY-1 in the three versions, and TC-REKEY-2 in 2.1 and 3.0. They were
+  played by hand. The other ten need the *Rotate* attributes of a client, *Certify*
+  or *Re-certify*.
