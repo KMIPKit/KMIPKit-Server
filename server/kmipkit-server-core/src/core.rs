@@ -26,6 +26,7 @@ use crate::store::{
 };
 use kmipkit_plugin::RequestId;
 
+pub mod adopt;
 // For the battery of the store, which holds a search to `state_at`.
 pub(crate) mod attributes;
 mod change;

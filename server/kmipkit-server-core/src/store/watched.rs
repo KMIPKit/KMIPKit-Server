@@ -211,6 +211,14 @@ impl Transaction for WatchedTransaction<'_> {
         self.inner.labelled(tenant, label)
     }
 
+    fn object_of_key(
+        &mut self,
+        tenant: &str,
+        key: &KeyRef,
+    ) -> Result<Option<ObjectId>, StoreError> {
+        self.inner.object_of_key(tenant, key)
+    }
+
     fn journal_due_all_tenants(&mut self, limit: u32) -> Result<Vec<JournalEntry>, StoreError> {
         self.inner.journal_due_all_tenants(limit)
     }
