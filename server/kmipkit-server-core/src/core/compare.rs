@@ -204,20 +204,17 @@ pub struct LastComparison {
     pub failed: Option<String>,
 }
 
-/// The name the key of an object has in the backend: what the plugin is
-/// given with its reference.
-fn label_of(object: &Object) -> &ObjectId {
-    &object.id
-}
-
 /// The object whose key has this label, and whether an operation is open on
 /// it, which may be the one that makes it.
 fn labelled(
     tx: &mut dyn Transaction,
     label: &ObjectId,
 ) -> Result<(Option<Stored>, bool), StoreError> {
-    let stored = tx.object(TENANT, label)?;
-    Ok((stored, tx.journal_open_on(TENANT, label)?.is_some()))
+    let Some(id) = tx.labelled(TENANT, label)? else {
+        return Ok((None, false));
+    };
+    let stored = tx.object(TENANT, &id)?;
+    Ok((stored, tx.journal_open_on(TENANT, &id)?.is_some()))
 }
 
 /// Whether the object says that its key is gone. The attribute has no other
@@ -313,7 +310,7 @@ impl Core {
             return Ok(None);
         };
         let object = id.clone();
-        let difference = match self.describe(label_of(&before.object), &key, stop)? {
+        let difference = match self.describe(before.object.label(), &key, stop)? {
             Err(error) if error.kind == ErrorKind::KeyNotFound => Some(Difference::Gone {
                 object,
                 noted: noted(&before.object),
@@ -658,7 +655,7 @@ impl Core {
             // Destroyed, or being changed: it is the journal's.
             return Ok(false);
         };
-        match self.describe(label_of(&stored.object), &key, stop)? {
+        match self.describe(stored.object.label(), &key, stop)? {
             Err(error) if error.kind == ErrorKind::KeyNotFound => {
                 self.note(id, true).map_err(catalogue)
             }
