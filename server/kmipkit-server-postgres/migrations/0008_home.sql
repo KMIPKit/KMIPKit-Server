@@ -1,4 +1,4 @@
--- Schema change 7: a catalogue knows where it is
+-- Schema change 8: a catalogue knows where it is
 -- (docs/decisions/0068-a-catalogue-that-was-restored.md).
 
 -- The place somebody last accepted the catalogue in: the PostgreSQL, the

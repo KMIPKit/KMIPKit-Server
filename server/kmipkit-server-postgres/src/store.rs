@@ -289,6 +289,7 @@ impl Transaction for PgTransaction<'_> {
                     &fields.beside[1],
                     &fields.beside[2],
                     &fields.beside[3],
+                    &fields.label,
                 ],
             );
             done.map_err(error)?;
@@ -321,6 +322,7 @@ impl Transaction for PgTransaction<'_> {
                     class: class.as_deref().map(class_of).transpose()?,
                     format: get::<Option<i64>>(&row, 6)?.map(enumerated).transpose()?,
                     public: get(&row, 7)?,
+                    label: get::<Option<String>>(&row, 8)?.map(ObjectId),
                     attributes,
                 },
             }))
@@ -352,6 +354,7 @@ impl Transaction for PgTransaction<'_> {
                     &fields.beside[1],
                     &fields.beside[2],
                     &fields.beside[3],
+                    &fields.label,
                 ],
             );
             if changed.map_err(error)? == 0 {
@@ -439,12 +442,17 @@ impl Transaction for PgTransaction<'_> {
         &mut self,
         tenant: &str,
         object: &ObjectId,
+        label: Option<&ObjectId>,
         kind: JournalKind,
         deadline: Duration,
     ) -> Result<JournalId, StoreError> {
         self.step(|client| {
             name("the tenant", tenant)?;
             name("the identifier of the object", &object.0)?;
+            let label = label.map(|label| label.0.as_str());
+            if let Some(label) = label {
+                name("the label of the key", label)?;
+            }
             let row = client.query_one(
                 sql::JOURNAL_OPEN,
                 &[
@@ -452,6 +460,7 @@ impl Transaction for PgTransaction<'_> {
                     &object.0,
                     &kind_text(kind)?,
                     &milliseconds(deadline)?,
+                    &label,
                 ],
             );
             Ok(JournalId(get(&row.map_err(error)?, 0)?))
@@ -514,6 +523,27 @@ impl Transaction for PgTransaction<'_> {
         self.step(|client| {
             let row = client.query_opt(sql::JOURNAL_OPEN_ON, &[&tenant, &object.0]);
             row.map_err(error)?.as_ref().map(journal_entry).transpose()
+        })
+    }
+
+    fn labelled(&mut self, tenant: &str, label: &ObjectId) -> Result<Option<ObjectId>, StoreError> {
+        self.step(|client| {
+            text("a label", &label.0)?;
+            let row = client.query_opt(sql::LABELLED, &[&tenant, &label.0]);
+            Ok(row.map_err(error)?.map(|row| ObjectId(row.get(0))))
+        })
+    }
+
+    fn object_of_key(
+        &mut self,
+        tenant: &str,
+        key: &KeyRef,
+    ) -> Result<Option<ObjectId>, StoreError> {
+        self.step(|client| {
+            let row = client.query_opt(sql::OBJECT_OF_KEY, &[&tenant, &key.0]);
+            row.map_err(error)?
+                .map(|row| get(&row, 0).map(ObjectId))
+                .transpose()
         })
     }
 
@@ -604,6 +634,7 @@ struct Fields<'a> {
     object_type: i64,
     state: i64,
     key: Option<&'a [u8]>,
+    label: Option<&'a str>,
     class: Option<&'static str>,
     format: Option<i64>,
     /// What a search asks of the object itself, in the order of
@@ -640,6 +671,9 @@ impl<'a> Fields<'a> {
                 KeyRef::MAX_BYTES
             )));
         }
+        if let Some(ObjectId(label)) = &object.label {
+            name("the label of the key", label)?;
+        }
         if let Some(public) = &object.public {
             bytes("the public part of the object", public)?;
         }
@@ -663,6 +697,7 @@ impl<'a> Fields<'a> {
             state: i64::from(object.state.value()),
             key: object.key.as_ref().map(|key| key.0.as_slice()),
             class,
+            label: object.label.as_ref().map(|label| label.0.as_str()),
             format: object.format.map(|format| i64::from(format.value())),
             beside: BESIDE.map(|kept| {
                 let of_it = object.attributes.iter().filter_map(|attribute| {
@@ -943,6 +978,7 @@ fn kind_text(kind: JournalKind) -> Result<&'static str, StoreError> {
         JournalKind::Destroy => "destroy",
         JournalKind::State => "state",
         JournalKind::Attributes => "attributes",
+        JournalKind::Replace => "replace",
         _ => return Err(unknown("kind of operation")),
     })
 }
@@ -1007,6 +1043,7 @@ fn journal_entry(row: &Row) -> Result<JournalEntry, StoreError> {
         "destroy" => JournalKind::Destroy,
         "state" => JournalKind::State,
         "attributes" => JournalKind::Attributes,
+        "replace" => JournalKind::Replace,
         _ => return Err(shape()),
     };
     let ago = |column| -> Result<Duration, StoreError> {
@@ -1023,6 +1060,7 @@ fn journal_entry(row: &Row) -> Result<JournalEntry, StoreError> {
         last_error: get(row, 5)?,
         open_for: ago(6)?,
         due_in: ago(7)?,
+        label: get::<Option<String>>(row, 8)?.map(ObjectId),
     })
 }
 

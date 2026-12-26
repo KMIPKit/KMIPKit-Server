@@ -103,7 +103,8 @@ impl Core {
         let accepted = self.transact(|tx| {
             let left = tx.accept_restored(NOTE)?;
             for entry in &left {
-                let line = own_line(request, entry, &format!("failed: {NOTE}"));
+                let key = &entry.label().0;
+                let line = own_line(request, entry, &format!("failed: {NOTE}. Its key: {key:?}"));
                 tx.audit(&entry.tenant, &[line])?;
             }
             let line = AuditLine {

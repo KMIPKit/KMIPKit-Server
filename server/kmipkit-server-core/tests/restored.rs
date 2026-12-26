@@ -5,10 +5,11 @@
 use std::sync::atomic::AtomicBool;
 
 use kmipkit_plugin::ErrorKind;
+use kmipkit_server_core::core::adopt::Adoption;
 use kmipkit_server_core::core::compare::Difference;
 
 mod lab;
-use lab::makings::of_key;
+use lab::makings::{aes, importing, of_key};
 use lab::*;
 
 const V: Version = Version::V2_1;
@@ -158,6 +159,71 @@ fn what_a_copy_has_half_done_is_never_settled() {
     let mut keys: Vec<_> = [new, told, made].map(Some).into();
     keys.sort();
     assert_eq!(lab.keys(), keys);
+}
+
+/// The copy has the new object of an *Import* whose old key was still to be
+/// destroyed. Nobody destroys it, and its label is told: no object says it.
+#[test]
+fn the_old_key_of_a_replacement_is_told_by_its_label() {
+    let mut lab = lab();
+    let import = |lab: &Lab, byte| {
+        let asked = importing("a", &aes(byte), key_attributes(), Some(true));
+        lab.import(V, &asked).unwrap();
+    };
+    import(&lab, 1);
+    let old = lab.keys().remove(0).unwrap();
+    lab.cuts.next("destroy_key", Cut::RequestLost);
+    import(&lab, 2);
+    assert!(lab.phases().contains(&"open".to_owned()));
+    let copy = lab.catalogue.copy();
+    let keys = lab.keys();
+    assert_eq!(keys.len(), 2);
+
+    restore(&mut lab, &copy);
+    time_passes(&lab);
+    let found = compare(&lab.core);
+    assert_eq!(unknown_and_gone(&found), (vec![old.clone()], vec![]));
+    let left = lab.core.accept_restored().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        (left[0].kind, &*left[0].object.0),
+        (JournalKind::Replace, "a")
+    );
+    assert_eq!(left[0].label().0, old);
+    time_passes(&lab);
+    assert_eq!(lab.keys(), keys);
+    lab.get(V, "a", None).unwrap();
+    let mut lines = lab.audit().into_iter();
+    assert!(lines.any(|line| line.3.contains(&old)));
+}
+
+/// A key made since the copy comes back with the identifier its client knows,
+/// and not before somebody says yes: what the copy has open is of another time.
+#[test]
+fn the_keys_made_since_the_copy_are_adopted_after_the_yes() {
+    let mut lab = lab();
+    let copy = lab.catalogue.copy();
+    let made = lab.create().unwrap();
+    restore(&mut lab, &copy);
+    compare(&lab.core);
+    let mut asked = Adoption {
+        owner: "lab".to_owned(),
+        state: None,
+        chosen: Vec::new(),
+        apply: false,
+    };
+    for apply in [false, true] {
+        asked.apply = apply;
+        let refused = lab.core.adopt(&asked, &|| false, &mut |_| ()).unwrap_err();
+        assert!(refused.contains("not accepted"), "{refused}");
+    }
+    lab.get(V, &made, None).unwrap_err();
+
+    lab.core.accept_restored().unwrap();
+    let done = lab.core.adopt(&asked, &|| false, &mut |_| ()).unwrap();
+    assert_eq!((done.adopted, done.left_out), (1, 0));
+    lab.get(V, &made, None).unwrap();
+    assert!(compare(&lab.core).is_empty());
 }
 
 /// What moved since the copy was made: it is said, and none of it is guessed.
@@ -317,7 +383,7 @@ fn with_the_backend_away_a_restored_catalogue_waits() {
     lab.core.accept_restored().unwrap_err();
     lab.core.pass();
     assert!(lab.core.gate().is_open() && lab.core.held().is_some());
-    assert_eq!(compare(&lab.core), []);
+    assert!(compare(&lab.core).is_empty());
     lab.core.accept_restored().unwrap();
     lab.create().unwrap();
 }

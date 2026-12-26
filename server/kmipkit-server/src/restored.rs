@@ -11,8 +11,7 @@ use kmipkit_server_postgres::PgStore;
 
 use crate::config;
 
-/// What who accepts it writes in the socket: as long as
-/// [`compare::ASKED`](crate::compare::ASKED).
+/// What who accepts it writes in the socket.
 pub const ASKED: &str = "restore";
 
 const ACCEPTED: &str = "accepted: ";
@@ -32,16 +31,18 @@ pub fn mark(file: &Path) -> Result<(), String> {
 }
 
 /// Accepts the catalogue, and tells who asked for it what was open in it.
-pub fn tell(core: &Core, mut asks: UnixStream) {
+pub fn tell(core: &Core, mut asks: &UnixStream) {
     let said = match core.accept_restored() {
         Err(why) => format!("not accepted: {why}\n"),
         Ok(left) => {
             let mut said = String::new();
             for entry in &left {
                 said += &format!(
-                    "half done in the copy: {:?} of {}. It is not finished: look at its key\n",
+                    "half done in the copy: {:?} of {}. It is not finished: look at its key, {:?} in \
+                     the backend\n",
                     entry.kind,
-                    entry.object.0.replace(char::is_control, " ")
+                    entry.object.0.replace(char::is_control, " "),
+                    entry.label().0
                 );
             }
             said + &format!("{ACCEPTED}the server performs what it is asked\n")
@@ -56,7 +57,7 @@ pub fn accept(path: &str) -> Result<(), String> {
     let mut said = String::new();
     UnixStream::connect(path)
         .and_then(|mut server| {
-            server.write_all(ASKED.as_bytes())?;
+            server.write_all(format!("{ASKED}\n").as_bytes())?;
             server.read_to_string(&mut said)
         })
         .map_err(|error| format!("{path}: nobody knows whether it was accepted: {error}"))?;
@@ -68,13 +69,5 @@ pub fn accept(path: &str) -> Result<(), String> {
     {
         true => Ok(()),
         false => Err(format!("{path}: the catalogue was not accepted")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn what_is_asked_is_as_long_as_the_other() {
-        assert_eq!(super::ASKED.len(), crate::compare::ASKED.len());
     }
 }

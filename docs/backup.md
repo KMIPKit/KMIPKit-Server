@@ -109,7 +109,7 @@ pg_dump --format=custom --schema=kmipkit --file=kmipkit.dump \
 
 | Since the copy | The comparison | What the server does |
 |---|---|---|
-| A key was created, registered, or made by a *Re-key* | `unknown`, and its label is the identifier the clients know | Nothing: no object has it, and it is never destroyed. The clients are told *Object Not Found* |
+| A key was created, registered, or made by a *Re-key* | `unknown`, and its label is the identifier the clients know, unless it was imported | Nothing: no object has it, and it is never destroyed. The clients are told *Object Not Found* until [it is adopted](#the-keys-made-since-the-copy) |
 | A key was destroyed | `gone` | A minute after the yes the object gets *Key Value Present*, false ([`compare.md`](compare.md)) |
 | A key was activated, revoked or deactivated | `different`, **if the backend keeps states** | Nothing. A key is used if both allow it, so the stricter of the two holds |
 | The same, in a backend with no states: a PKCS#11 token, the software plugin | **Nothing shows it** | **It lets the key be used as yesterday.** *Revoke* it again |
@@ -118,6 +118,15 @@ pg_dump --format=custom --schema=kmipkit --file=kmipkit.dump \
 | With the software plugin, a key was destroyed | **Nothing**: the key was in the catalogue, and came back with it | *Destroy* it again |
 
 An identifier the server gave since is not given again: they are random.
+
+## The keys made since the copy
+
+After the yes, [`kmipkit-server key adopt`](adopt.md) makes an object of each key
+that is `unknown`, with the identifier its clients know. Before it, it is refused.
+Choose the keys with `--key`: those that a client destroyed in the catalogue alone, or
+replaced, are `unknown` too. It does not bring back what only the catalogue had, such
+as whose the key was: the old file of the audit trail says which client made it. A key
+that was imported has a label of the server's own, and gets that as its identifier.
 
 ## What was half done
 
@@ -131,6 +140,7 @@ is written in the answer of the command and in the audit trail:
 | Half done in the copy | What to look at |
 |---|---|
 | `Create`, `Import` | If the backend made the key it is `unknown` in the comparison |
+| `Replace`: an *Import* that put an object in the place of another | The object is the new one, and it is whole. The old key, by the label the line says, is `unknown` in the comparison if it is there: destroy it with the tools of the backend |
 | `Destroy` | The object is there. If its key is too, *Destroy* it again if it was to be destroyed |
 | `State`, `Attributes` | If the two do not say the same it is `different`. A compromise stops the key here in any case |
 
