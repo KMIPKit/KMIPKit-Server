@@ -197,7 +197,7 @@ fn a_catalogue_of_the_first_schema_is_brought_up_to_date_with_its_objects() {
                  DROP COLUMN deactivation_date, DROP COLUMN protect_stop_date, \
                  DROP COLUMN usage_mask; \
                  DROP TABLE audit_chain; ALTER TABLE audit DROP COLUMN line_hash, \
-                 DROP COLUMN place, DROP COLUMN hash, DROP COLUMN user_name; \
+                 DROP COLUMN place, DROP COLUMN hash; \
                  DELETE FROM schema_migrations WHERE version > 1";
     client.batch_execute(first).expect("the first schema");
 
