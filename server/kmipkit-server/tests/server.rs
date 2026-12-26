@@ -818,6 +818,8 @@ fn a_user_is_in_the_audit_trail_and_its_password_nowhere() {
     stop(server, said, &mut log);
     assert!(!log.contains(password), "{log}");
     assert!(!log.contains("pbkdf2"), "{log}");
+    let wrong = r#"WARN  127.0.0.1: "lab": a wrong password of the user "(unknown)""#;
+    assert!(log.contains(wrong), "{log}");
 
     let mut sql = catalogue.client();
     let mut lines = |filter: &str| -> Vec<String> {

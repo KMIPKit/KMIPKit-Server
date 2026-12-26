@@ -15,6 +15,7 @@ use openssl::pkcs5::pbkdf2_hmac;
 use openssl::rand::rand_bytes;
 use openssl::sha::Sha256;
 
+use super::clients::UNKNOWN_USER;
 use super::locked;
 
 /// What a hash is made with, and the least one is read with: what OWASP
@@ -225,6 +226,11 @@ impl Guard {
             locked(&self.failures).remove(&key);
             proven.0 = proof;
         } else {
+            // Never the name that was sent: it may be a password.
+            let user = user.map_or(UNKNOWN_USER, |user| &user.name);
+            let from =
+                from.map_or_else(|| "an unknown address".to_owned(), |from| from.to_string());
+            log::warn!("{from}: {client:?}: a wrong password of the user {user:?}");
             self.failed(key);
         }
         right

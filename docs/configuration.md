@@ -378,7 +378,7 @@ user that is not there takes as long as a wrong password, too. The log and the
 audit trail write such a user as `(unknown)`, and never what was sent: people
 type passwords where the name goes.
 
-**It costs time.** The first request of a connection takes some tenths of a second
+**It costs time.** The first request of a connection takes a tenth of a second or more
 of a processor more; the next ones do not. Keep connections open.
 
 ## `denied_certificates`: a stolen certificate
@@ -624,7 +624,7 @@ server stamps it.
 
 - `info`: the address, what was refused and why, what *Interop* and *Log*
   were told, and each operation the journal settles.
-- `warn`: a connection of a certificate that is not enrolled or is denied, with
+- `warn`: a wrong password, with its address, client and user; a connection of a certificate that is not enrolled or is denied, with
   its fingerprint, and one that is closed because the clients are others.
 - `error`: a file that could not be read again, a backend that is down, a catalogue that fails in the middle
   of an operation, and a key that may have been left in a backend with
