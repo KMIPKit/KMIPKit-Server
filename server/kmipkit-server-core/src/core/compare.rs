@@ -443,7 +443,8 @@ impl Core {
                 // Another reference of the same key, or another key.
                 Some(Some(key)) => {
                     let theirs = self.describe(label, &key, stop)?;
-                    if theirs.is_ok_and(|facts| facts.backend_id == found.facts.backend_id) {
+                    let name = &found.facts.backend_id;
+                    if name.is_some() && theirs.is_ok_and(|facts| facts.backend_id == *name) {
                         return Ok(None);
                     }
                     note = ", of an object that has another key";
