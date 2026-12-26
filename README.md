@@ -56,9 +56,8 @@ guide, with Docker and without it.
 not wrap keys and does not make a key again (*Re-key*); it has no users nor
 passwords, no JSON, XML nor HTTPS; it runs as one node,
 with no other to take its place; and nobody has tried it with an HSM: its
-PKCS#11 plugin was tried with SoftHSM, which is a program. With the KMIP
-bridge a client cannot create a key that is already *Active* yet. It claims no
-KMIP profile yet.
+PKCS#11 plugin was tried with SoftHSM, which is a program. It claims no KMIP
+profile yet.
 
 **What it was tried with** is in
 [`docs/conformance.md`](docs/conformance.md), which a program writes on

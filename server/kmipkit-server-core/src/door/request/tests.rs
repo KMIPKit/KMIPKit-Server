@@ -685,11 +685,21 @@ fn a_response_is_never_larger_than_the_client_asked() {
             Some(BatchErrorContinuationOption::Continue.into());
         assert_eq!(reasons(&send(&door, &batch)), [None, too_large, None]);
         assert!(door.respond(&who("lab"), &bytes(&batch)).len() < two as usize);
-        // A size not even the failure fits in: the failure is all there is
-        // to say, and the batch ends with it, told to continue or not.
+        // A failure that does not fit with its message goes without it.
+        asked.header.maximum_response_size = Some(whole as i32 - 1);
+        let with = door.respond(&who("lab"), &bytes(&asked)).len();
+        asked.header.maximum_response_size = Some(with as i32 - 1);
+        let response = send(&door, &asked);
+        assert_eq!(reasons(&response), [too_large]);
+        assert_eq!(response.batch_items[0].result_message, None);
+        assert!(door.respond(&who("lab"), &bytes(&asked)).len() < with);
+        // A size not even that fits in: the failure is all there is to say,
+        // and the batch ends with it, told to continue or not.
         for size in [0, -1, i32::MIN, 64] {
             batch.header.maximum_response_size = Some(size);
-            assert_eq!(reasons(&send(&door, &batch)), [too_large]);
+            let response = send(&door, &batch);
+            assert_eq!(reasons(&response), [too_large]);
+            assert_eq!(response.batch_items[0].result_message, None);
         }
 
         // Nor than this server answers, whatever the client asks.

@@ -37,7 +37,7 @@ that and nothing more:
 | Encrypts and decrypts, whole and in pieces | What it takes. Not to decrypt in pieces with a mode that has a tag | *Encrypt*, *Decrypt* |
 | Signs | RSA with *PKCS1 v1.5* and *PSS*, and ECDSA, with SHA-2. Each signature is verified here before it is given | *Sign* |
 | Verifies signatures | With OpenSSL, as [the software plugin](plugin-software.md#what-it-signs-with) | None |
-| Makes and verifies MACs | HMAC with SHA-1 and SHA-2 | *MAC*, *MAC Verify* |
+| Makes and verifies MACs | HMAC with SHA-1 and SHA-2. A client can ask for SHA-2 alone: the server refuses SHA-1 ([decision 0034](decisions/0034-macs.md)) | *MAC*, *MAC Verify* |
 | Keeps the state | [See below](#two-servers-with-one-key) | *Activate*, *Revoke* |
 | Gives random bytes. No operation of this server asks a plugin for them yet | | *RNG Retrieve* |
 

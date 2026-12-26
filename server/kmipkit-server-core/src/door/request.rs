@@ -415,18 +415,23 @@ impl Responder {
             response.batch_items.push(answered.clone());
             // The item that makes the response too large fails with
             // *Response Too Large*, as the test cases MSGENC expect, and
-            // the batch goes on or stops as for any failure. If not even
-            // the failure fits, it is sent, being the least there is to
-            // say, and the batch ends.
+            // the batch goes on or stops as for any failure. If the failure
+            // does not fit, it goes without its message; and if not even so,
+            // it is sent, being the least there is to say, and the batch
+            // ends.
             let size = |item: &ResponseBatchItem| length(&head, item.clone());
             let mut whole = size(&answered).unwrap_or_default();
             let mut ends = false;
             if whole > most.saturating_sub(written) {
                 answered = failure(item, too_large_refusal());
+                whole = size(&answered).unwrap_or_default();
+                if whole > most.saturating_sub(written) {
+                    answered.result_message = None;
+                    whole = size(&answered).unwrap_or_default();
+                }
                 response.batch_items.pop();
                 response.batch_items.push(answered.clone());
                 // After what a failure undoes: it is a failure too.
-                whole = size(&answered).unwrap_or_default();
                 ends = whole > most.saturating_sub(written);
             }
             written += whole.saturating_sub(alone);
