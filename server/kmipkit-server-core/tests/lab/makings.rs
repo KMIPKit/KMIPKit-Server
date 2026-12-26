@@ -1,16 +1,18 @@
 //! What the journal does with a backend that is not the fake one, whichever
 //! it is: each way it has to make a key, cut at each step.
 
-use kmipkit::protocol::attributes::CryptographicDomainParameters;
+use kmipkit::protocol::attributes::{CryptographicDomainParameters, CryptographicParameters};
 use kmipkit::protocol::objects::{KeyBlock, KeyMaterial, KeyValue};
 use kmipkit::protocol::operations::{
-    CreateKeyPairRequest, CreateKeyPairResponse, ExportRequest, ExportResponse, ImportRequest,
-    ImportResponse, ReKeyKeyPairRequest, ReKeyKeyPairResponse, ReKeyRequest, ReKeyResponse,
+    CreateKeyPairRequest, CreateKeyPairResponse, EncryptRequest, EncryptResponse, ExportRequest,
+    ExportResponse, ImportRequest, ImportResponse, ReKeyKeyPairRequest, ReKeyKeyPairResponse,
+    ReKeyRequest, ReKeyResponse,
 };
-use kmipkit::spec::RecommendedCurve;
+use kmipkit::spec::{BlockCipherMode, PaddingMethod, RecommendedCurve};
 use kmipkit_plugin::{CreateKey, KeyClass, KeySpec};
 use kmipkit_server_core::core::adopt::Adoption;
 use kmipkit_server_core::core::compare::{Compared, Difference};
+use openssl::symm::{self, Cipher};
 
 use super::*;
 
@@ -338,6 +340,25 @@ impl Lab {
     pub fn export(&self, version: Version, id: &str) -> Answer<ExportResponse> {
         self.export_as("lab", version, id)
     }
+
+    /// A block of zeros encrypted with this AES key.
+    fn one_block(&self, id: &str) -> Vec<u8> {
+        let mode = CryptographicParameters {
+            block_cipher_mode: Some(BlockCipherMode::Ecb.into()),
+            padding_method: Some(PaddingMethod::None.into()),
+            ..CryptographicParameters::default()
+        };
+        let request = EncryptRequest {
+            unique_identifier: Some(Identifier::Id(id.to_owned())),
+            cryptographic_parameters: Some(mode),
+            data: Some(vec![0; 16].into()),
+            ..EncryptRequest::default()
+        };
+        let item = RequestBatchItem::new(Operation::Encrypt, request.encode(V).unwrap());
+        let fields = self.one("lab", V, item).unwrap();
+        let response = EncryptResponse::decode(&fields, V).unwrap();
+        response.data.unwrap().to_vec()
+    }
 }
 
 /// An *Import* is made whole, or what was there is as it was: cut at each
@@ -404,8 +425,14 @@ pub fn an_import_that_is_cut_leaves_what_there_was_or_the_new_object(lab: &Lab) 
             if keeps {
                 assert_eq!(lab.backend_state(&id), State::Active, "{said}");
             }
-            let whole = lab.export(V, &id).unwrap().object;
-            assert_eq!(bytes_of(&whole), [byte; 32], "{said}");
+            match lab.export(V, &id) {
+                Ok(whole) => assert_eq!(bytes_of(&whole.object), [byte; 32], "{said}"),
+                // A key that does not leave its backend is known by what it does.
+                Err(why) => {
+                    assert_eq!(why, ResultReason::PermissionDenied, "{said}");
+                    assert_eq!(lab.one_block(&id), one_block([byte; 32]), "{said}");
+                }
+            }
         }
         made.is_ok()
     };
@@ -445,6 +472,14 @@ pub fn an_import_that_is_cut_leaves_what_there_was_or_the_new_object(lab: &Lab) 
         lab.destroy(&id).unwrap();
     }
     lab.settled();
+}
+
+/// What [`Lab::one_block`] is with a key of these bytes.
+fn one_block(key: [u8; 32]) -> Vec<u8> {
+    let mut sealed = symm::encrypt(Cipher::aes_256_ecb(), &key, None, &[0; 16]).unwrap();
+    // The other block is the padding.
+    sealed.truncate(16);
+    sealed
 }
 
 /// The bytes of a symmetric key.
