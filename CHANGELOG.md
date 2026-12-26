@@ -337,6 +337,14 @@ released yet.
   its *Client Correlation Value*. **It was tried with Cosmian KMS 5.30.0.**
   [`docs/conformance-kmip.md`](docs/conformance-kmip.md) has the OASIS cases. A
   lab takes `name: kmip` too.
+- **The ESKM plugin** (`plugins/kmipkit-plugin-eskm`, decision 0061,
+  [`docs/plugin-eskm.md`](docs/plugin-eskm.md)): the keys are made in a Utimaco
+  ESKM through its REST interface. **It is a demonstration, and nobody has tried
+  it with a real ESKM**: for one that matters there is the KMIP bridge. AES keys,
+  RSA pairs, signatures and random numbers. It does not encrypt: the interface
+  takes no IV. It runs in a process of its own, with a systemd unit. An RSA pair
+  is made only with a private key that may leave the ESKM, which is what a client
+  asks for if it says nothing.
 - **A key with an *Activation Date* that has come, in a backend that keeps the
   state of its keys** (decision 0037): *Create*, *Create Key Pair* and *Register*
   make it and activate it there. The client gets a key that is *Active*, or none.

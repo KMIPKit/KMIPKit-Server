@@ -334,7 +334,8 @@ The two speak over a Unix socket.
 
 [`installation.md`](installation.md#with-systemd) says how to install one,
 and [`plugin-author.md`](plugin-author.md) how to write it. The
-[PKCS#11 plugin](plugin-pkcs11.md), for an HSM, runs only so. The software
+[PKCS#11 plugin](plugin-pkcs11.md), for an HSM, runs only so, and so does the
+[ESKM plugin](plugin-eskm.md), a demonstration. The software
 plugin can run so too ([`plugin-software.md`](plugin-software.md#in-a-process-of-its-own)).
 
 ```yaml

@@ -113,9 +113,13 @@ impl Lab {
     /// A real backend, open: it is asked what it holds through the same
     /// connection the core has, because it may have no other. It does not
     /// [`restart`](Lab::restart).
+    /// One that lists nothing has no [`keys`](Lab::keys) to ask for.
     pub fn real(plugin: Arc<dyn Plugin>, backend: Box<dyn Backend>, settings: Settings) -> Lab {
         let truth: Arc<dyn Backend> = Arc::from(backend);
-        let others = labels(&*truth);
+        let others = match truth.capabilities().declares(Call::ListKeys) {
+            true => labels(&*truth),
+            false => Vec::new(),
+        };
         let mut lab = Lab::on(plugin, Arc::clone(&truth), truth, settings, None);
         lab.others = others;
         lab

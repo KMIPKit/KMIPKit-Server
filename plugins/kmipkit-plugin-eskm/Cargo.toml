@@ -1,0 +1,35 @@
+[package]
+name = "kmipkit-plugin-eskm"
+description = "A demonstration plugin of KMIPKit-Server: keys that live in a Utimaco ESKM, through its REST interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "kmipkit-plugin-eskm"
+path = "src/main.rs"
+# Its page would have the name of the page of the library.
+doc = false
+
+# docs/decisions/0061-the-eskm-rest-plugin.md: none is new in the build.
+[dependencies]
+kmipkit-plugin = { path = "../../contract/kmipkit-plugin" }
+kmipkit-plugin-common = { path = "../kmipkit-plugin-common" }
+kmipkit-plugin-process = { path = "../../contract/kmipkit-plugin-process" }
+# TLS, base64 and public keys.
+openssl = "0.10"
+# Who the process runs as: the owner the file of the password must have.
+rustix = { version = "1.1", features = ["process"] }
+# The settings, and what the ESKM is asked and answers.
+serde_json = "1"
+# Erases the password and the material of a key.
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+kmipkit-plugin-check = { path = "../../contract/kmipkit-plugin-check" }
+
+[lints]
+workspace = true

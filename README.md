@@ -143,6 +143,11 @@ a client. It was tried with Cosmian KMS:
 [`docs/plugin-kmip.md`](docs/plugin-kmip.md) says what was tried, what
 happens when the two do not agree, and what is lost when the other is away.
 
+The ESKM plugin keeps the keys in a Utimaco ESKM through its REST interface.
+It is a demonstration of a plugin over an interface that is not KMIP, and
+nobody has tried it with a real ESKM: [`docs/plugin-eskm.md`](docs/plugin-eskm.md).
+For an ESKM that matters, use the KMIP bridge.
+
 The software plugin keeps the keys in the server itself, sealed with a
 master key that lives in a file. It is not an HSM:
 [`docs/plugin-software.md`](docs/plugin-software.md) says what it does

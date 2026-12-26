@@ -517,6 +517,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmipkit-plugin-eskm"
+version = "0.1.0"
+dependencies = [
+ "kmipkit-plugin",
+ "kmipkit-plugin-check",
+ "kmipkit-plugin-common",
+ "kmipkit-plugin-process",
+ "openssl",
+ "rustix",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "kmipkit-plugin-example"
 version = "0.1.0"
 dependencies = [
@@ -640,6 +654,7 @@ dependencies = [
  "kmipkit",
  "kmipkit-plugin",
  "kmipkit-plugin-check",
+ "kmipkit-plugin-eskm",
  "kmipkit-plugin-fake",
  "kmipkit-plugin-kmip",
  "kmipkit-server-core",
@@ -648,6 +663,7 @@ dependencies = [
  "log",
  "openssl",
  "rustix",
+ "serde_json",
 ]
 
 [[package]]

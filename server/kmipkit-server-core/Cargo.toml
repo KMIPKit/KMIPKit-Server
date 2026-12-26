@@ -33,11 +33,15 @@ kmipkit-server-postgres = { path = "../kmipkit-server-postgres", features = ["te
 kmipkit-plugin-fake = { path = "../../contract/kmipkit-plugin-fake" }
 # The bridge, whose other server is this one too (`tests/bridge.rs`).
 kmipkit-plugin-kmip = { path = "../../plugins/kmipkit-plugin-kmip" }
+# Against its fake ESKM (`tests/eskm.rs`).
+kmipkit-plugin-eskm = { path = "../../plugins/kmipkit-plugin-eskm" }
 kmipkit-plugin-check = { path = "../../contract/kmipkit-plugin-check" }
 # The fake backend at the other end of a socket, which can be cut.
 kmipkit-server-grpc = { path = "../kmipkit-server-grpc", features = ["testing"] }
 # The user of this process, for a plugin that is one (`tests/real.rs`).
 rustix = { version = "1", features = ["process"] }
+# What the fake ESKM is asked and answers.
+serde_json = "1"
 
 [lints]
 workspace = true
