@@ -353,7 +353,6 @@ struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.shared.connections.fetch_sub(1, Ordering::SeqCst);
         self.handshake_is_over();
         if let Some(open) = self.open {
             locked(&self.shared.inside).open.remove(&open);
@@ -364,6 +363,8 @@ impl Drop for Place {
                 *count -= 1;
             }
         }
+        // The last: what is not counted has nothing left here.
+        self.shared.connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

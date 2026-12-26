@@ -596,7 +596,8 @@ fn a_certificate_that_is_denied_loses_its_connections() {
     assert_eq!(lab.door.replace(clients("another"), same), 1);
     assert!(read(&mut stays).is_none());
     assert!(lab.answers(&lab.lab));
-    // And one that is no longer enrolled.
+    // And one that is no longer enrolled, once the one above has gone.
+    lab.has_connections(1);
     let nobody = Box::new(WrittenPermissions::default());
     assert_eq!(lab.door.replace(Clients::default(), nobody), 1);
     assert!(is_closed(&mut kept));
