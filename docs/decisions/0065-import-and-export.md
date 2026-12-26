@@ -38,7 +38,9 @@ No mandatory case of the OASIS profiles this server is played with uses them.
    before the new one came: a cut between the two would leave neither.
 2. **Everything that says something of a key to the backend uses that label**:
    the uses of the key, *Get*, *Destroy* and *Obliterate*, the changes of state and
-   of attributes, and the task that settles the journal. The row of the journal has
+   of attributes, the task that settles the journal, and the comparison with the
+   backend ([decision 0064](0064-the-catalogue-and-the-backend-compared.md)), which
+   looks for the object of a key it does not know by that label. The row of the journal has
    both, the identifier and the label. A *Re-key* tells the backend nothing of the
    old key, and its new one has its identifier as its label. The audit trail says
    the identifier alone, which is the name a client knows.
@@ -145,7 +147,7 @@ No mandatory case of the OASIS profiles this server is played with uses them.
 
 ## Consequences
 
-- Schema change 6. An older server does not open the catalogue after it.
+- Schema change 7. An older server does not open the catalogue after it.
 - Who looks for an imported key in the backend by hand needs its label, which is
   in the catalogue ([`catalogue.md`](../catalogue.md)).
 - `tests/import.rs` has all of this in the three versions, with each write of the

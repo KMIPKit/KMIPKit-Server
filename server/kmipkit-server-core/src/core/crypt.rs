@@ -797,6 +797,7 @@ impl Core {
             backend.crypt(&context, label, key, &request)
         });
         let crypted = crypted.map_err(|error| {
+            self.heard(&asked.id, &error);
             // The kind, and not the detail: a plugin that quoted the data
             // in it would write the data in the log.
             log::debug!(

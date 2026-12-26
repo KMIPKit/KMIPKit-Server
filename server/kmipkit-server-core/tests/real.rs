@@ -115,6 +115,13 @@ fn a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one() {
 
 #[test]
 #[ignore = "needs a real plugin: KMIPKIT_TEST_PLUGIN and KMIPKIT_TEST_PLUGIN_SETTINGS"]
+fn the_comparison_is_right_about_every_key() {
+    let (lab, _program) = real(Settings::default());
+    makings::the_comparison_is_right_about_every_key(&lab);
+}
+
+#[test]
+#[ignore = "needs a real plugin: KMIPKIT_TEST_PLUGIN and KMIPKIT_TEST_PLUGIN_SETTINGS"]
 fn an_import_that_is_cut_leaves_what_there_was_or_the_new_object() {
     let (lab, _program) = real(Settings::default());
     makings::an_import_that_is_cut_leaves_what_there_was_or_the_new_object(&lab);

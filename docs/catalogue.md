@@ -69,7 +69,10 @@ audit trail: `chain_audit` gives their places to the lines that have none,
 `audit_head` and `audit_chained` read it, and `audit_sent` notes up to where it
 was sent out ([`audit.md`](audit.md),
 [decision 0063](decisions/0063-the-chain-of-the-audit-trail.md)). Their
-transactions are not serializable, so no request loses to them.
+transactions are not serializable, so no request loses to them. Nor are those of
+two more, for the comparison with the backend ([`compare.md`](compare.md)):
+`objects_with_key`, a page of the objects that have a key, and `known_keys`,
+which of some references are of an object.
 
 ## The tables
 
@@ -83,8 +86,10 @@ the names,
 [`0004_audit_user.sql`](../server/kmipkit-server-postgres/migrations/0004_audit_user.sql)
 the user of an audit line,
 [`0005_audit_chain.sql`](../server/kmipkit-server-postgres/migrations/0005_audit_chain.sql)
-the chain of the audit trail, and
-[`0006_import.sql`](../server/kmipkit-server-postgres/migrations/0006_import.sql)
+the chain of the audit trail,
+[`0006_compare.sql`](../server/kmipkit-server-postgres/migrations/0006_compare.sql)
+an index of the references, to compare with the backend, and
+[`0007_import.sql`](../server/kmipkit-server-postgres/migrations/0007_import.sql)
 the label of a key that was imported.
 
 | Table | What it holds |

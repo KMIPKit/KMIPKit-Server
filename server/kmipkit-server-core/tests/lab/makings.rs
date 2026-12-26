@@ -8,6 +8,7 @@ use kmipkit::protocol::operations::{
     ImportResponse, ReKeyKeyPairRequest, ReKeyKeyPairResponse, ReKeyRequest, ReKeyResponse,
 };
 use kmipkit::spec::RecommendedCurve;
+use kmipkit_server_core::core::compare::{Compared, Difference};
 
 use super::*;
 
@@ -382,6 +383,8 @@ pub fn an_import_that_is_cut_leaves_what_there_was_or_the_new_object(lab: &Lab) 
                 assert_eq!(lab.keys().len(), keys + more, "{said}");
                 assert_eq!(open(&lab.phases()), 0, "{said}");
             }
+            // The key of an open row is no key that nobody knows.
+            assert_eq!(compared(lab).1, [], "{said}");
             let byte = match (&before, &made) {
                 (None, Err(_)) => {
                     assert_eq!(lab.objects().len(), objects, "{said}");
@@ -609,5 +612,52 @@ pub fn a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(lab: &Lab) {
         assert!(lab.keys().is_empty());
     }
     assert!(tried > 0, "the plugin makes no keys");
+    lab.settled();
+}
+
+/// The comparison, and what is different but the keys that were there before
+/// the lab.
+fn compared(lab: &Lab) -> (Compared, Vec<Difference>) {
+    let mut found = Vec::new();
+    let ended = lab
+        .core
+        .compare(&|| false, &mut |difference| found.push(difference.clone()));
+    let strange = |found: &Difference| !matches!(found, Difference::Unknown { .. });
+    let unknown = found.iter().filter(|found| !strange(found)).count();
+    assert!(unknown <= lab.others.len(), "{found:?}");
+    found.retain(strange);
+    (ended.unwrap(), found)
+}
+
+/// What the backend says of the keys it has just made is what the catalogue
+/// says, each is known in its list, and one that somebody destroys is gone.
+pub fn the_comparison_is_right_about_every_key(lab: &Lab) {
+    let mut made = Vec::new();
+    for (_, make) in makings(lab).into_iter().chain(active(lab)) {
+        made.push(make(lab).unwrap());
+    }
+    let compared = || compared(lab);
+    let (ended, found) = compared();
+    assert_eq!(found, []);
+    assert_eq!(ended.objects, made.len() as u64);
+
+    let object = ObjectId(made[0].clone());
+    let key = lab.stored(&made[0]).key.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let context = Context::new(RequestId([0; 16]), deadline);
+    lab.truth.destroy_key(&context, &object, &key).unwrap();
+    let gone = Difference::Gone {
+        object,
+        noted: false,
+    };
+    assert_eq!(compared().1, [gone]);
+    for id in &made {
+        if lab.state(id) == State::Active {
+            let reason = Some(RevocationReasonCode::CessationOfOperation);
+            lab.revoke(V, id, reason, None).unwrap();
+        }
+        lab.destroy(id).unwrap();
+    }
+    assert_eq!(compared().1, []);
     lab.settled();
 }

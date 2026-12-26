@@ -131,7 +131,8 @@ impl PgStore {
         }
     }
 
-    /// One step on the chain of the audit trail, in a transaction of its own.
+    /// One step of the server's own task, on the chain of the audit trail or
+    /// of the comparison with the backend, in a transaction of its own.
     fn chain<T>(
         &self,
         work: impl FnOnce(&mut Client) -> Result<T, StoreError>,
@@ -163,10 +164,33 @@ impl Store for PgStore {
     fn audit_sent(&self, place: u64) -> Result<(), StoreError> {
         self.chain(|client| chain::sent(client, place))
     }
+
+    fn objects_with_key(
+        &self,
+        tenant: &str,
+        after: Option<&ObjectId>,
+        most: u32,
+    ) -> Result<Vec<ObjectId>, StoreError> {
+        let after = after.map_or("", |after| &after.0);
+        self.chain(|client| {
+            let rows = client.query(sql::OBJECTS_WITH_KEY, &[&tenant, &after, &i64::from(most)]);
+            let rows = rows.map_err(error)?;
+            Ok(rows.iter().map(|row| ObjectId(row.get(0))).collect())
+        })
+    }
+
+    fn known_keys(&self, tenant: &str, keys: &[KeyRef]) -> Result<Vec<KeyRef>, StoreError> {
+        let keys: Vec<&[u8]> = keys.iter().map(|key| &key.0[..]).collect();
+        self.chain(|client| {
+            let rows = client.query(sql::KNOWN_KEYS, &[&tenant, &keys]);
+            let rows = rows.map_err(error)?;
+            Ok(rows.iter().map(|row| KeyRef(row.get(0))).collect())
+        })
+    }
 }
 
 /// One transaction of PostgreSQL, at the level `SERIALIZABLE` unless it is of
-/// the chain of the audit trail.
+/// the server's own task ([`PgStore::chain`]).
 struct PgTransaction<'a> {
     store: &'a PgStore,
     /// `None` once committed.
@@ -458,6 +482,14 @@ impl Transaction for PgTransaction<'_> {
         self.step(|client| {
             let row = client.query_opt(sql::JOURNAL_OPEN_ON, &[&tenant, &object.0]);
             row.map_err(error)?.as_ref().map(journal_entry).transpose()
+        })
+    }
+
+    fn labelled(&mut self, tenant: &str, label: &ObjectId) -> Result<Option<ObjectId>, StoreError> {
+        self.step(|client| {
+            text("a label", &label.0)?;
+            let row = client.query_opt(sql::LABELLED, &[&tenant, &label.0]);
+            Ok(row.map_err(error)?.map(|row| ObjectId(row.get(0))))
         })
     }
 

@@ -504,6 +504,8 @@ fn the_journal_leaves_nothing_in_the_other_server() {
     makings::a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(&near);
     makings::an_import_that_is_cut_leaves_what_there_was_or_the_new_object(&near);
     assert_eq!(other.there(), 0);
+    makings::the_comparison_is_right_about_every_key(&near);
+    assert_eq!(other.there(), 0);
 }
 
 /// And cut on the way to the other server, not on the way to the plugin.
@@ -896,5 +898,6 @@ fn the_journal_leaves_nothing_in_a_real_server() {
     makings::a_destruction_that_is_cut_is_finished(&lab);
     makings::a_key_is_born_active_or_is_not_left(&lab);
     makings::a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(&lab);
+    makings::the_comparison_is_right_about_every_key(&lab);
     makings::an_import_that_is_cut_leaves_what_there_was_or_the_new_object(&lab);
 }
