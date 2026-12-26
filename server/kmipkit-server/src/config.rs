@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kmipkit::spec::{Enumeration, Operation, State};
+use kmipkit::transport::tls::TlsVersion;
 use kmipkit_server_core::core;
 use kmipkit_server_core::door::{
     Clients, Enrolment, Limits, PasswordHash, Settings, WrittenPermissions,
@@ -340,11 +341,24 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
     let mut listen = file.section("listen")?.ok_or("listen: is missing")?;
     let key_file = listen.file("key_file", folder)?;
     private(&key_file).map_err(|why| listen.wrong("key_file", &why))?;
+    let minimum_tls = match listen.text("minimum_tls_version")?.as_deref() {
+        None | Some("1.2") => TlsVersion::Tls12,
+        Some("1.3") => TlsVersion::Tls13,
+        Some(_) => return Err(listen.wrong("minimum_tls_version", "is 1.2 or 1.3")),
+    };
+    let suites = listen.list("tls13_cipher_suites")?.into_iter();
+    let suites = suites.map(|suite| match suite {
+        Node::Text(suite, _) => Ok(suite),
+        _ => Err(listen.wrong("tls13_cipher_suites", "must be a list of names")),
+    });
+    let tls13_suites = suites.collect::<Result<_, _>>()?;
     let mut door = Settings {
         address: listen.required("address")?,
         certificate_file: listen.file("certificate_file", folder)?,
         key_file,
         client_ca_file: listen.file("client_ca_file", folder)?,
+        minimum_tls,
+        tls13_suites,
         limits: Limits::default(),
     };
     listen.end()?;

@@ -5,25 +5,30 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kmipkit::protocol::credential::Credential;
-use kmipkit::protocol::message::{RequestBatchItem, RequestMessage, ResponseMessage};
-use kmipkit::spec::{
-    BatchErrorContinuationOption, Enumeration, InteropFunction, Operation, QueryFunction,
-    ResultReason,
+use kmipkit::protocol::message::{
+    RequestBatchItem, RequestMessage, ResponseBatchItem, ResponseHeader, ResponseMessage,
 };
-use kmipkit::transport::tls::TlsConfig;
+use kmipkit::protocol::operations::{Payload, QueryResponse, SetEndpointRoleRequest};
+use kmipkit::spec::{
+    BatchErrorContinuationOption, EndpointRole, Enumeration, InteropFunction, Operation,
+    QueryFunction, ResultReason,
+};
+use kmipkit::transport::tls::{TlsConfig, TlsVersion};
 use kmipkit::ttlv::{self, Ttlv};
 use kmipkit::{Client, Error, Version};
 use kmipkit_server_core::door::testing::{Authority, Identity};
 use kmipkit_server_core::door::{
     Call, Clients, Door, Enrolment, Limits, NoOperations, Operations, PasswordHash, Refusal,
-    Settings, WrittenPermissions,
+    SUITES, Settings, WrittenPermissions,
 };
+use kmipkit_server_core::store::Changes;
 use openssl::ssl::{SslConnector, SslMethod, SslStream};
 use openssl::x509::X509;
 
@@ -109,6 +114,8 @@ impl Lab {
             certificate_file,
             key_file,
             client_ca_file: folder.join("ca.pem"),
+            minimum_tls: TlsVersion::Tls12,
+            tls13_suites: Vec::new(),
             limits,
         };
         let door = Door::open(&settings, clients, Box::new(permissions), operations).unwrap();
@@ -268,7 +275,14 @@ fn a_client_of_the_library_is_answered_in_each_version() {
         let functions = [QueryFunction::QueryOperations, QueryFunction::QueryObjects];
         let answer = client.query(functions).send().unwrap();
         let names: Vec<_> = answer.operations.iter().map(ToString::to_string).collect();
-        assert_eq!(names, ["Discover Versions", "Query", "Interop", "Log"]);
+        let own = [
+            "Discover Versions",
+            "Query",
+            "Interop",
+            "Log",
+            "Set Endpoint Role",
+        ];
+        assert_eq!(names, own);
         assert!(answer.object_types.is_empty());
 
         let begin = client.interop(InteropFunction::Begin, "a test");
@@ -641,4 +655,143 @@ fn whoever_guesses_a_password_waits_at_its_address() {
     let mut elsewhere = lab.connect_from("::1", &lab.lab).unwrap();
     assert_eq!(ask(&mut elsewhere, "that of ana"), None);
     assert_eq!(ask(&mut proven, "that of ana"), None);
+}
+
+/// The request the server sends on a connection whose roles were exchanged.
+fn asked(connection: &mut SslStream<TcpStream>) -> RequestMessage {
+    let mut header = [0; 8];
+    connection.read_exact(&mut header).unwrap();
+    let length = ttlv::message_length(&header, &ttlv::Limits::default()).unwrap();
+    let mut request = header.to_vec();
+    request.resize(length, 0);
+    connection.read_exact(&mut request[8..]).unwrap();
+    RequestMessage::decode(&ttlv::decode(&request).unwrap()).unwrap()
+}
+
+/// Answers the operation it was asked, with this payload.
+fn say(connection: &mut SslStream<TcpStream>, request: &RequestMessage, payload: Vec<Ttlv>) {
+    let version = request.header.version;
+    let operation = request.batch_items[0].operation;
+    let response = ResponseMessage {
+        header: ResponseHeader::new(version, 0),
+        batch_items: vec![ResponseBatchItem::success(operation, payload)],
+    };
+    let response = ttlv::encode(&response.encode().unwrap()).unwrap();
+    connection.write_all(&response).unwrap();
+}
+
+/// Operations whose changes never end, and never come.
+struct Quiet(Mutex<Vec<Sender<Changes>>>);
+
+impl Operations for Quiet {
+    fn list(&self) -> &[Operation] {
+        &[]
+    }
+
+    fn perform(&self, _: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        Ok(Vec::new())
+    }
+
+    fn listen(&self) -> Receiver<Changes> {
+        let (tell, told) = channel();
+        self.0.lock().unwrap().push(tell);
+        told
+    }
+}
+
+#[test]
+fn a_connection_whose_roles_were_exchanged_ends_or_goes_back() {
+    let limits = Limits {
+        idle_timeout: Duration::from_millis(900),
+        ..Limits::default()
+    };
+    let lab = Lab::start_with(limits, Box::new(Quiet(Mutex::default())));
+    for role in [EndpointRole::Server, EndpointRole::Client] {
+        for version in Version::ALL {
+            let ask = |operation, payload| {
+                let item = RequestBatchItem::new(operation, payload);
+                let request = RequestMessage::new(version, vec![item]);
+                ttlv::encode(&request.encode().unwrap()).unwrap()
+            };
+            let turn = SetEndpointRoleRequest {
+                endpoint_role: role.into(),
+            };
+            let turn = turn.encode(version).unwrap();
+            let mut connection = lab.connect(&lab.lab).unwrap();
+            let done = exchange(
+                &mut connection,
+                &ask(Operation::SetEndpointRole, turn.clone()),
+            );
+            let done = done.unwrap();
+            assert_eq!(done.batch_items[0].payload.as_ref(), Some(&turn));
+
+            // It does neither Notify nor Put: it has its role back.
+            let query = asked(&mut connection);
+            assert_eq!(query.header.version, version);
+            assert_eq!(query.batch_items[0].operation, Operation::Query);
+            say(&mut connection, &query, Vec::new());
+            let back = asked(&mut connection);
+            assert_eq!(back.batch_items[0].operation, Operation::SetEndpointRole);
+            let payload = back.batch_items[0].payload.clone();
+            let role = SetEndpointRoleRequest::decode(&payload, version).unwrap();
+            assert_eq!(role.endpoint_role, EndpointRole::Client);
+            say(&mut connection, &back, payload);
+            let answer = exchange(&mut connection, &ask(Operation::Query, Vec::new()));
+            assert!(answer.unwrap().batch_items[0].is_success());
+
+            // It does Notify, and there is nothing to tell: it is asked
+            // whether it is there for as long as it answers.
+            exchange(&mut connection, &ask(Operation::SetEndpointRole, turn)).unwrap();
+            let query = asked(&mut connection);
+            let does = QueryResponse {
+                operations: vec![Operation::Notify.into()],
+                ..QueryResponse::default()
+            };
+            say(&mut connection, &query, does.encode(version).unwrap());
+            for _ in 0..4 {
+                let there = asked(&mut connection);
+                assert_eq!(there.batch_items[0].operation, Operation::DiscoverVersions);
+                say(&mut connection, &there, Vec::new());
+            }
+            // It stops answering, and is not waited for.
+            asked(&mut connection);
+            assert!(is_closed(&mut connection));
+        }
+    }
+    // Who may not ask for it does not turn the connection.
+    let mut connection = lab.connect(&lab.app).unwrap();
+    let denied = exchange(&mut connection, &request(Operation::SetEndpointRole)).unwrap();
+    assert_eq!(reason(&denied), Some(ResultReason::PermissionDenied));
+    assert!(exchange(&mut connection, &request(Operation::Query)).is_some());
+}
+
+/// The profiles ask for one TLS and one port, and nothing beside them.
+#[test]
+fn the_door_of_the_profiles_is_one() {
+    let settings = |suites: &[&str]| Settings {
+        address: "127.0.0.1:5696".to_owned(),
+        certificate_file: PathBuf::new(),
+        key_file: PathBuf::new(),
+        client_ca_file: PathBuf::new(),
+        minimum_tls: TlsVersion::Tls13,
+        tls13_suites: suites.iter().map(|suite| (*suite).to_owned()).collect(),
+        limits: Limits::default(),
+    };
+    let both = [SUITES[0], SUITES[1]];
+    assert!(settings(&both).basic_suite());
+    assert!(!settings(&SUITES).basic_suite());
+    assert!(!settings(&both[..1]).basic_suite());
+    assert!(!settings(&[]).basic_suite());
+    let older = Settings {
+        minimum_tls: TlsVersion::Tls12,
+        ..settings(&both)
+    };
+    assert!(!older.basic_suite());
+    let elsewhere = Settings {
+        address: "127.0.0.1:5697".to_owned(),
+        ..settings(&both)
+    };
+    assert!(!elsewhere.basic_suite());
+    let why = settings(&["TLS_NOTHING"]).check().unwrap_err();
+    assert!(why.starts_with("tls13_cipher_suites: "), "{why}");
 }

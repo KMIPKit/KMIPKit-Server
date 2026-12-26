@@ -10,17 +10,20 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use kmipkit::s2c::Refusal;
-use kmipkit::spec::{ObjectType, Operation, ResultReason};
+use kmipkit::spec::{ObjectType, Operation, ProfileName, ResultReason};
 use kmipkit::ttlv::Ttlv;
 use kmipkit_plugin::{BackendError, Call as Declared, Context, DestroyKind, ErrorKind, Health};
 
-use crate::door::{Call, Operations, Step};
+use crate::door::{self, Call, Operations, Step};
 use crate::gate::Gate;
-use crate::store::{AuditLine, ObjectId, Store, StoreError, Transaction};
+use crate::store::{
+    AuditLine, Change, Changes, ObjectId, Store, StoreError, Transaction, WatchedStore,
+};
 use kmipkit_plugin::RequestId;
 
 // For the battery of the store, which holds a search to `state_at`.
@@ -34,11 +37,23 @@ mod locate;
 mod material;
 mod operations;
 mod pairs;
+mod profiles;
 mod rekey;
 mod signing;
 mod states;
+mod tell;
 mod trail;
 mod undo;
+
+/// The objects a client may have.
+const OBJECT_TYPES: [ObjectType; 6] = [
+    ObjectType::Certificate,
+    ObjectType::SymmetricKey,
+    ObjectType::PublicKey,
+    ObjectType::PrivateKey,
+    ObjectType::SecretData,
+    ObjectType::OpaqueObject,
+];
 
 /// The one tenant, while the server has one.
 const TENANT: &str = Context::DEFAULT_TENANT;
@@ -150,11 +165,13 @@ impl Default for Settings {
 
 /// The catalogue and the plugin of a server, and what joins them.
 pub struct Core {
-    store: Box<dyn Store>,
+    store: WatchedStore,
     gate: Gate,
     settings: Settings,
     /// What [`Operations::list`] answers: what this backend can do.
     operations: Vec<Operation>,
+    /// The profiles it fulfils, if the door does.
+    profiles: Vec<ProfileName>,
     /// The objects a thread of this process is changing in the backend.
     /// The catalogue says the same to every node, by the time a row of the
     /// journal is due; this says it exactly, inside one process, so that
@@ -231,16 +248,19 @@ impl Core {
             Operation::Activate,
             Operation::Revoke,
         ]);
+        let all = [&door::OPERATIONS, operations.as_slice()].concat();
+        let profiles = profiles::fulfilled(&all, &OBJECT_TYPES, capabilities);
         // Until the task asks it: what whoever opened the gate was told.
         let health = match gate.is_down() {
             true => Health::Down("it was down when the server started".to_owned()),
             false => Health::Ok,
         };
         Core {
-            store,
+            store: WatchedStore::new(store),
             gate,
             settings,
             operations,
+            profiles,
             working: Mutex::default(),
             streams: Mutex::default(),
             trail: trail::Trail::default(),
@@ -544,14 +564,11 @@ impl Operations for Core {
 
     /// Those a client registers, whatever the backend makes.
     fn object_types(&self) -> &[ObjectType] {
-        &[
-            ObjectType::Certificate,
-            ObjectType::SymmetricKey,
-            ObjectType::PublicKey,
-            ObjectType::PrivateKey,
-            ObjectType::SecretData,
-            ObjectType::OpaqueObject,
-        ]
+        &OBJECT_TYPES
+    }
+
+    fn profiles(&self) -> &[ProfileName] {
+        &self.profiles
     }
 
     fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
@@ -604,6 +621,22 @@ impl Operations for Core {
             object: None,
             outcome: Some(outcome(refused)),
         })
+    }
+
+    fn listen(&self) -> Receiver<Changes> {
+        self.store.listen()
+    }
+
+    fn tell(
+        &self,
+        call: &mut Call<'_>,
+        changes: &[Change],
+        change: &Change,
+    ) -> Result<Option<Vec<Ttlv>>, Refusal> {
+        match self.audit_is_stuck() {
+            true => Err(catalogue_refusal("the audit trail is not being sent out")),
+            false => self.told(call, changes, change),
+        }
     }
 
     fn undoes(&self, operation: Operation) -> bool {

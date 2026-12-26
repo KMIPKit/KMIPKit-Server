@@ -6,20 +6,34 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use kmipkit::client::ClientBuilder;
+use kmipkit::protocol::Identifier;
 use kmipkit::protocol::attributes::{Attribute, WithAttributes};
 use kmipkit::protocol::credential::Credential;
 use kmipkit::protocol::objects::{KeyBlock, KeyMaterial, KeyValue, ManagedObject};
+use kmipkit::protocol::operations::{
+    AttributeReference, NotifyRequest, PutRequest, QueryRequest, QueryResponse,
+};
+use kmipkit::s2c;
 use kmipkit::spec::{
-    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, KeyFormatType, QueryFunction,
-    ResultReason, RevocationReasonCode,
+    BlockCipherMode, CryptographicAlgorithm, CryptographicUsageMask, KeyFormatType, ProfileName,
+    PutFunction, QueryFunction, ResultReason, RevocationReasonCode, State, Tag,
 };
 use kmipkit::transport::tls::TlsConfig;
 use kmipkit::{Client, Error, Version};
+use kmipkit_plugin::{Config, Plugin as _};
+use kmipkit_plugin_software::SoftwarePlugin;
+use kmipkit_server_core::core::Core;
+use kmipkit_server_core::door::Operations as _;
 use kmipkit_server_core::door::testing::{Authority, Identity};
+use kmipkit_server_core::gate::Gate;
 use kmipkit_server_core::store::StoreError;
+use kmipkit_server_postgres::PgStore;
 use kmipkit_server_postgres::testing::TestCatalogue;
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use openssl::x509::X509;
 
 /// The password of the catalogue in these tests: what no output may hold.
@@ -219,7 +233,7 @@ impl Drop for Folder {
 
 /// What the client of the tests may ask for: every operation the server
 /// performs.
-const OPERATIONS: &str = "[DiscoverVersions, Query, Interop, Log, Create, Register, Get, \
+const OPERATIONS: &str = "[DiscoverVersions, Query, Interop, Log, SetEndpointRole, Create, ReKey, Register, Get, \
     Import, Export, GetAttributes, GetAttributeList, AddAttribute, ModifyAttribute, SetAttribute, \
     AdjustAttribute, DeleteAttribute, Check, Locate, Activate, Revoke, Destroy, Obliterate, \
     Encrypt, Decrypt, CreateKeyPair, Sign, SignatureVerify, MAC, MACVerify]";
@@ -600,9 +614,9 @@ fn the_server_says_it_is_not_for_production_serves_and_stops_when_told() {
         .query([QueryFunction::QueryOperations])
         .send()
         .unwrap();
-    // Its own four, the eleven of the plugin and the sixteen of the
+    // Its own five, the eleven of the plugin and the sixteen of the
     // catalogue.
-    assert_eq!(answer.operations.len(), 31);
+    assert_eq!(answer.operations.len(), 32);
     client
         .log("a line\nERROR and a second, forged")
         .send()
@@ -714,6 +728,222 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
     assert!(!log.contains(master.trim()), "{log}");
     assert!(!log.contains(&*catalogue.config().password), "{log}");
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
+}
+
+/// The TLS of the file is the one spoken, and no other.
+#[test]
+fn the_tls_is_the_one_the_file_says() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let old_tls = |port: u16| {
+        let mut tls = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        tls.set_verify(SslVerifyMode::NONE);
+        let certificate = X509::from_pem(&folder.lab.certificate_pem()).unwrap();
+        tls.set_certificate(&certificate).unwrap();
+        let key = openssl::pkey::PKey::private_key_from_pem(&folder.lab.key_pem()).unwrap();
+        tls.set_private_key(&key).unwrap();
+        tls.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+        let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tls.build().connect("localhost", tcp).is_ok()
+    };
+    let suites = "TLS_CHACHA20_POLY1305_SHA256";
+    let told = format!("listen:\n  minimum_tls_version: 1.3\n  tls13_cipher_suites: [{suites}]\n");
+    let served = folder.served(&catalogue);
+    for (configuration, speaks_old) in [
+        (served.clone(), true),
+        (served.replacen("listen:\n", &told, 1), false),
+    ] {
+        let (server, said, mut log, port) = folder.start(&configuration);
+        assert_eq!(old_tls(port), speaks_old);
+        let details = connect(&folder, port).tls_details().unwrap();
+        assert_eq!(
+            details.cipher_suite.as_deref() == Some(suites),
+            !speaks_old,
+            "{details:?}"
+        );
+        stop(server, said, &mut log);
+    }
+}
+
+/// What `docs/configuration.md` says of the software plugin.
+#[test]
+fn the_software_plugin_fulfils_the_profiles_that_are_played() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let key = folder.path.join("a-master.key");
+    kmipkit_plugin_software::create_master_key_file(&key).unwrap();
+    let settings = serde_json::json!({
+        "master_keys": [{"number": 1, "file": key}],
+        "seal_with": 1,
+    });
+    let backend = SoftwarePlugin.open(&Config::new(settings.to_string()));
+    let store = PgStore::open(catalogue.config(), "software").unwrap();
+    let gate = Gate::new(backend.unwrap());
+    let core = Core::new(Box::new(store), gate, Default::default());
+    assert_eq!(
+        core.profiles(),
+        [
+            ProfileName::BaselineServer,
+            ProfileName::SymmetricKeyLifecycleServer,
+            ProfileName::SymmetricKeyFoundryServer,
+            ProfileName::AsymmetricKeyLifecycleServer,
+            ProfileName::BasicCryptographicServer,
+        ]
+    );
+}
+
+/// What the server asks of a client that listens.
+#[derive(Debug)]
+enum Heard {
+    Listens,
+    Put(Box<PutRequest>),
+    Notify(NotifyRequest),
+}
+
+struct Ear(Sender<Heard>);
+
+impl s2c::Handler for Ear {
+    fn on_put(&mut self, put: PutRequest) -> Result<(), s2c::Refusal> {
+        let _ = self.0.send(Heard::Put(Box::new(put)));
+        Ok(())
+    }
+
+    fn on_notify(&mut self, notify: NotifyRequest) -> Result<(), s2c::Refusal> {
+        let _ = self.0.send(Heard::Notify(notify));
+        // The server goes on whatever the client says of it.
+        Err(s2c::Refusal::new(ResultReason::GeneralFailure, "not now"))
+    }
+
+    fn on_query(
+        &mut self,
+        query: QueryRequest,
+        version: Version,
+    ) -> Result<QueryResponse, s2c::Refusal> {
+        let _ = self.0.send(Heard::Listens);
+        Ok(s2c::default_query(&query, version))
+    }
+}
+
+/// A client that listens, once it does.
+fn listens(client: ClientBuilder, version: Version) -> Receiver<Heard> {
+    let (tell, heard) = channel();
+    let mut client = client.version(version).connect().unwrap();
+    std::thread::spawn(move || client.serve(&mut Ear(tell)));
+    assert!(matches!(next(&heard), Heard::Listens));
+    heard
+}
+
+fn next(heard: &Receiver<Heard>) -> Heard {
+    heard.recv_timeout(Duration::from_secs(20)).unwrap()
+}
+
+fn notified(heard: &Receiver<Heard>) -> (Identifier, Vec<Attribute>, Vec<AttributeReference>) {
+    match next(heard) {
+        Heard::Notify(told) => (
+            told.unique_identifier,
+            told.attributes.unwrap_or_default(),
+            told.deleted_attributes,
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// *Set Endpoint Role*, *Notify* and *Put*: a client hears of its objects,
+/// and of what it could have asked, and of nothing else.
+#[test]
+fn a_client_that_listens_is_told_what_changes_in_its_objects() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let app = folder.authority.issue("app");
+    let clients = format!(
+        "clients:\n  - name: app\n    certificate_sha256: {}\n    operations: \
+         [DiscoverVersions, SetEndpointRole, Create, Activate, ReKey, GetAttributes]\n",
+        app.fingerprint()
+    );
+    let served = folder.served(&catalogue).replace("clients:\n", &clients);
+    let configuration = format!("{served}audit:\n  send_to: audit.jsonl\n");
+    let (server, said, mut log, port) = folder.start(&configuration);
+    let of_app = || {
+        let tls = TlsConfig::new()
+            .ca_pem(folder.authority.pem())
+            .identity_pem(app.certificate_pem(), app.key_pem());
+        Client::builder("127.0.0.1").port(port).tls(tls)
+    };
+    let usage = CryptographicUsageMask::ENCRYPT | CryptographicUsageMask::DECRYPT;
+    let create = |client: &mut Client| {
+        let key = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
+        let key = key.cryptographic_usage_mask(usage).send().unwrap();
+        key.unique_identifier
+    };
+    for version in Version::ALL {
+        let heard = listens(builder(&folder, port), version);
+        let heard_by_app = listens(of_app(), version);
+        let mut client = builder(&folder, port).version(version).connect().unwrap();
+
+        // Of a new key there is nothing to tell: its client has the answer.
+        let old = create(&mut client);
+        client.activate(old.clone()).send().unwrap();
+        let (id, told, gone) = notified(&heard);
+        assert_eq!((&id, gone.len()), (&old, 0));
+        assert!(told.contains(&Attribute::State(State::Active.into())));
+        let tags: Vec<_> = told.iter().filter_map(|one| one.tag().known()).collect();
+        assert!(tags.contains(&Tag::LastChangeDate), "{tags:?}");
+        assert!(tags.contains(&Tag::ActivationDate), "{tags:?}");
+        assert!(!tags.contains(&Tag::CryptographicLength), "{tags:?}");
+
+        let comment = Attribute::Comment("a note".to_owned());
+        client
+            .add_attribute(old.clone(), comment.clone())
+            .send()
+            .unwrap();
+        assert!(notified(&heard).1.contains(&comment));
+        client
+            .delete_attribute(old.clone(), Tag::Comment)
+            .send()
+            .unwrap();
+        let (_, told, gone) = notified(&heard);
+        assert_eq!(gone, [AttributeReference::from(Tag::Comment)]);
+        assert_eq!(told.len(), 1, "{told:?}");
+
+        // A key that replaces another is sent, with its material; and it is
+        // no longer Fresh, as after a Get.
+        let new = client.re_key(old.clone()).send().unwrap().unique_identifier;
+        let (mut put, mut told) = (None, Vec::new());
+        while put.is_none() || told.len() < 2 {
+            match next(&heard) {
+                Heard::Put(one) => put = Some(one),
+                Heard::Notify(one) => told.push(one.unique_identifier),
+                Heard::Listens => unreachable!(),
+            }
+        }
+        let put = put.unwrap();
+        assert_eq!(put.unique_identifier, new);
+        assert_eq!(put.put_function, PutFunction::Replace);
+        assert_eq!(put.replaced_unique_identifier, Some(old.clone()));
+        assert_eq!(put.object, client.get(new.clone()).send().unwrap().object);
+        assert!(told.contains(&old) && told.contains(&new), "{told:?}");
+
+        // The other client heard nothing of those keys; it hears of its own,
+        // and is sent no key, which it may not Get.
+        let mut client = of_app().version(version).connect().unwrap();
+        let its = create(&mut client);
+        client.activate(its.clone()).send().unwrap();
+        assert_eq!(notified(&heard_by_app).0, its);
+        client.re_key(its.clone()).send().unwrap();
+        assert_eq!(notified(&heard_by_app).0, its);
+        assert!(heard_by_app.try_recv().is_err());
+        assert!(heard.try_recv().is_err());
+    }
+    stop(server, said, &mut log);
+    assert!(log.contains(r#""app" listens"#), "{log}");
+    let sent = std::fs::read_to_string(folder.path.join("audit.jsonl")).unwrap();
+    let of = |operation: &str| {
+        let operation = format!(r#""operation":"{operation}""#);
+        let lines = sent.lines().filter(move |line| line.contains(&operation));
+        lines.collect::<Vec<_>>()
+    };
+    assert_eq!(of("Set Endpoint Role").len(), 6);
+    // One for each that listened by then, and none of who may not Get.
+    let puts = of("Put");
+    assert!(puts.len() >= 3, "{sent}");
+    assert!(puts.iter().all(|line| line.contains(r#""client":"lab""#)));
 }
 
 /// `audit verify`: what it ends with, and all it says.
