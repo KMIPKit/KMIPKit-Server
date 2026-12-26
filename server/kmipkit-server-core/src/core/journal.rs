@@ -36,7 +36,7 @@ use kmipkit_plugin::{
     StateChange, Storage,
 };
 
-use super::operations::name_taken;
+use super::operations::{changed, name_taken};
 use super::{
     Core, Saved, TENANT, Working, attributes, backend_refusal, catalogue_refusal, outcome, told,
 };
@@ -94,7 +94,7 @@ impl<'a> Asked<'a> {
 
     /// A line of the audit trail about `object`. With no outcome it is the
     /// line of the intention, written before the backend is called.
-    fn line(&self, object: &ObjectId, outcome: Option<String>) -> AuditLine {
+    pub(super) fn line(&self, object: &ObjectId, outcome: Option<String>) -> AuditLine {
         AuditLine {
             request: self.request,
             client: Some(self.identity.name.clone()),
@@ -193,6 +193,12 @@ impl Core {
     /// With `active` the key is born Active: a backend that keeps the state
     /// of its keys is told so once it has made it. The client gets a key
     /// that is Active, or none.
+    ///
+    /// `beside` writes what else changes with the new objects, before they
+    /// are written and in their transaction: the key that a *Re-key*
+    /// replaces. [`StoreError::Busy`] of it is an object that another
+    /// operation has, and is waited for; [`StoreError::NotFound`], one that
+    /// is no longer what the new key was made from, and the key is undone.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn journal_create(
         &self,
@@ -202,6 +208,7 @@ impl Core {
         active: bool,
         make: impl FnOnce(&dyn Backend, &Context<'_>) -> Result<Created, BackendError>,
         objects: impl FnOnce(&Created) -> Result<Vec<Object>, &'static str>,
+        beside: impl Fn(&mut dyn Transaction) -> Result<(), StoreError>,
     ) -> Result<(), Refusal> {
         let deadline = self.deadline();
         let _working = self.work_on(id);
@@ -254,18 +261,27 @@ impl Core {
             .iter()
             .map(|object| asked.line(&object.id, Some(outcome(None))))
             .collect();
-        let saved = self.save(
-            |tx| {
-                still_ours(tx, id, row, written)?;
-                for object in &objects {
-                    tx.insert_object(TENANT, object)?;
+        let saved = loop {
+            let saved = self.save(
+                |tx| {
+                    still_ours(tx, id, row, written)?;
+                    beside(tx)?;
+                    for object in &objects {
+                        tx.insert_object(TENANT, object)?;
+                    }
+                    tx.audit(TENANT, &lines)?;
+                    tx.journal_close(TENANT, row, JournalEnd::Done, None)
+                },
+                |tx, ()| self.hold(tx, row),
+                |tx, ()| Ok(tx.object(TENANT, id)?.is_some()),
+            );
+            match saved {
+                Saved::No(StoreError::Busy) if Instant::now() < deadline => {
+                    std::thread::sleep(BUSY_EVERY);
                 }
-                tx.audit(TENANT, &lines)?;
-                tx.journal_close(TENANT, row, JournalEnd::Done, None)
-            },
-            |tx, ()| self.hold(tx, row),
-            |tx, ()| Ok(tx.object(TENANT, id)?.is_some()),
-        );
+                saved => break saved,
+            }
+        };
         match saved {
             Saved::Yes(()) => Ok(()),
             Saved::No(StoreError::Conflict) => Err(taken(asked, id)),
@@ -282,6 +298,10 @@ impl Core {
                     // Another object took a name of this one since the
                     // request looked (`store`, rule 7).
                     StoreError::NameTaken => name_taken(),
+                    StoreError::NotFound => changed(),
+                    StoreError::Busy => {
+                        catalogue_refusal("another operation on this object is not finished")
+                    }
                     _ => catalogue_refusal("the catalogue failed: the key was not kept"),
                 })
             }

@@ -19,7 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kmipkit::Version;
 use kmipkit::protocol::Identifier;
-use kmipkit::protocol::attributes::{Attribute as Given, RngParameters, VendorAttribute};
+use kmipkit::protocol::attributes::{
+    Attribute as Given, RngParameters, UsageLimits, VendorAttribute,
+};
 use kmipkit::protocol::operations::AttributeReference;
 use kmipkit::s2c::Refusal;
 use kmipkit::spec::{
@@ -306,6 +308,30 @@ pub(super) fn merged(common: &[Given], own: &[Given]) -> Vec<Given> {
         }
     }
     merged
+}
+
+/// The attributes a replacement key takes from the key it replaces: all but
+/// what the server sets by itself and what the tables of *Re-key* and of
+/// *Re-key Key Pair* say is not copied (KMIP 2.1, sections 6.1.46 and
+/// 6.1.47; decision 0061).
+pub(super) fn copied(kept: &[Given]) -> Vec<Given> {
+    let taken = |attribute: &&Given| match as_kept(attribute).1 {
+        _ if matches!(attribute, Given::Vendor(_)) => true,
+        // Section 4.24: a new object is Fresh. 4.38: its Original Creation
+        // Date is its own. 4.46: the generator "SHALL NOT be copied".
+        Some(Tag::Link | Tag::Fresh | Tag::OriginalCreationDate | Tag::RandomNumberGenerator) => {
+            false
+        }
+        tag => tag.and_then(rule).is_some_and(|rule| rule.by != By::Server),
+    };
+    let whole = |attribute: &Given| match attribute {
+        Given::UsageLimits(limits) => Given::UsageLimits(UsageLimits {
+            count: Some(limits.total),
+            ..limits.clone()
+        }),
+        other => other.clone(),
+    };
+    kept.iter().filter(taken).map(whole).collect()
 }
 
 /// One attribute a client gives, in the form it is kept in, and its rule
@@ -805,7 +831,7 @@ pub(super) fn state_of(
 
 #[cfg(test)]
 mod tests {
-    use kmipkit::protocol::attributes::{Link, Name, UsageLimits};
+    use kmipkit::protocol::attributes::{Link, Name};
     use kmipkit::spec::{LinkType, NameType, ObjectType, UsageLimitsUnit};
     use kmipkit::ttlv::Ttlv;
     use kmipkit_plugin::ObjectId;
