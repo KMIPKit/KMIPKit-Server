@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::error::{Error, RvError};
+use cryptoki::object::Attribute;
 use cryptoki::session::{Session, SessionState, UserType};
 use cryptoki::slot::{Slot, TokenInfo};
 use cryptoki::types::AuthPin;
@@ -290,6 +291,24 @@ impl Token {
         }
         match session.login(UserType::User, Some(&AuthPin::from(pin.as_str()))) {
             Ok(()) | Err(Error::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {
+                // INTEROP 2026-12-26, no token in particular.
+                // Change:   a search that finds nothing, after the login.
+                // Reason:   a token may take a PIN the officer set for
+                //           C_Login, and answer CKR_PIN_TOO_WEAK to every
+                //           other function until its user changes it.
+                // Standard: PKCS#11 2.40 has CKR_PIN_EXPIRED, of C_Login.
+                let nothing = [Attribute::Label(b"kmipkit: no key has this label".to_vec())];
+                match session.find_objects(&nothing) {
+                    Err(Error::Pkcs11(RvError::PinTooWeak | RvError::PinExpired, _)) => {
+                        return Err(NoLogin::Pin(
+                            "the token wants its user to change the PIN before it is used: change \
+                             it with another tool, and in the file"
+                                .to_owned(),
+                        ));
+                    }
+                    Err(failed) => return Err(NoLogin::Other(read(failed))),
+                    Ok(_) => {}
+                }
                 *self.refused.lock() = None;
                 Ok(())
             }

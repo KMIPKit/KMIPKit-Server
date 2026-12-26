@@ -141,6 +141,16 @@ pub(crate) fn crypting(failed: Error) -> BackendError {
             | R::EncryptedDataLenRange
             | R::UnknownErrorCode(AEAD_DECRYPT_FAILED),
             _,
+        )
+        // INTEROP 2026-12-26, no token in particular.
+        // Change:   CKR_SIGNATURE_INVALID of a function that decrypts is a
+        //           failure of the cryptography.
+        // Reason:   a token may say that of a GCM tag that does not verify.
+        // Standard: PKCS#11 2.40 has it for C_Verify, and
+        //           CKR_ENCRYPTED_DATA_INVALID for this.
+        | Error::Pkcs11(
+            R::SignatureInvalid | R::SignatureLenRange,
+            Function::Decrypt | Function::DecryptUpdate | Function::DecryptFinal,
         ) => error(
             ErrorKind::CryptoFailure,
             "the token did not take the data: its tag, its padding or its length",
@@ -219,6 +229,8 @@ mod tests {
             of(RvError::EncryptedDataInvalid, Function::DecryptFinal),
             of(RvError::EncryptedDataLenRange, Function::Decrypt),
             of(RvError::DataLenRange, Function::EncryptFinal),
+            of(RvError::SignatureInvalid, Function::Decrypt),
+            of(RvError::SignatureInvalid, Function::DecryptFinal),
             // CKR_AEAD_DECRYPT_FAILED, as `pkcs11.h` of PKCS#11 3.0 has it.
             of(RvError::UnknownErrorCode(0x42), Function::DecryptFinal),
         ] {

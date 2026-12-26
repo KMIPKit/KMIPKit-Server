@@ -12,11 +12,24 @@
 //!     cargo test -p kmipkit-plugin-pkcs11 --test token -- --ignored --test-threads=1
 //! ```
 //!
+//! `KMIPKIT_PKCS11_SPARE_SLOT` is the number of a slot whose token the tests
+//! may initialize again and again, with the PIN of its officer being
+//! `the-officer-of-the-test`, where making a new token takes an administrator
+//! PKCS#11 knows nothing of.
+//!
+//! `KMIPKIT_PKCS11_SWITCH` is a program that takes the token away, called
+//! with `away`, and brings it back, with `there`, and returns when it is
+//! done: with it, the endurance part of the checker is tried with a token
+//! that really goes.
+//!
 //! One test at a time: a process initializes a PKCS#11 library once. They
 //! make tokens of their own in the library and do not remove them: run them
 //! where the tokens can be thrown away.
 
 mod common;
+
+use std::process::Command;
+use std::time::Duration;
 
 use common::*;
 use cryptoki::mechanism::Mechanism;
@@ -32,7 +45,7 @@ use kmipkit_plugin::{
     Backend, Call, Crypt, Direction, ErrorKind, KeyRef, KeySpec, Mac, ObjectId, Plugin, Sign, Step,
     ToSign, Verify, VerifyMac,
 };
-use kmipkit_plugin_check::check;
+use kmipkit_plugin_check::{Options, Switch, check, check_with};
 use kmipkit_plugin_pkcs11::Pkcs11Plugin;
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
@@ -48,6 +61,26 @@ use openssl::symm::{Cipher, Crypter, Mode};
 #[ignore = "needs a PKCS#11 token: its settings in KMIPKIT_PKCS11_SETTINGS"]
 fn the_token_passes_the_checker() {
     let report = check(&Pkcs11Plugin::default(), &config(&settings()));
+    println!("{report}");
+    assert!(report.passed(), "{report}");
+}
+
+#[test]
+#[ignore = "needs a PKCS#11 token: its settings in KMIPKIT_PKCS11_SETTINGS"]
+fn the_token_passes_the_endurance_part() {
+    let mut options = Options::default();
+    options.endurance = Some(Duration::from_secs(30));
+    options.switch = std::env::var_os("KMIPKIT_PKCS11_SWITCH").map(|program| {
+        Switch::new(move |there| {
+            let word = if there { "there" } else { "away" };
+            let status = Command::new(&program).arg(word).status();
+            match status.map_err(|failed| failed.to_string())? {
+                status if status.success() => Ok(()),
+                status => Err(status.to_string()),
+            }
+        })
+    });
+    let report = check_with(&Pkcs11Plugin::default(), &config(&settings()), &options);
     println!("{report}");
     assert!(report.passed(), "{report}");
 }
@@ -96,7 +129,7 @@ fn a_reference_is_good_after_another_token_is_made() {
     let name = id("second-token");
     let created = backend.create_key(&ctx(), &aes(&name)).unwrap();
     drop(backend);
-    let label = new_token(&settings, "1234");
+    let label = new_token(&settings, "12345678");
 
     let backend = open(&settings);
     let facts = backend.describe_key(&ctx(), &name, &created.key).unwrap();
@@ -106,7 +139,7 @@ fn a_reference_is_good_after_another_token_is_made() {
     // The other token does not take it for one of its own.
     let mut other = settings.clone();
     other["token"] = label.into();
-    other["pin_file"] = pin_file("second-token", "1234").into();
+    other["pin_file"] = pin_file("second-token", "12345678").into();
     let backend = open(&other);
     let refused = backend.describe_key(&ctx(), &name, &created.key);
     assert_eq!(kind(refused), Some(ErrorKind::KeyNotFound));
@@ -230,7 +263,15 @@ fn where_the_identifier_is_written() {
     let backend = open(&settings);
     for length in [255, 4096, 70_000] {
         let long = ObjectId(format!("{:x}-{}", now(), "i".repeat(length)));
-        let created = backend.create_key(&ctx(), &aes(&long)).unwrap();
+        let created = match backend.create_key(&ctx(), &aes(&long)) {
+            Ok(created) => created,
+            // PKCS#11 does not say how long a label may be.
+            Err(refused) if length > 4096 => {
+                println!("pkcs11: an identifier of {length} bytes: {refused}");
+                continue;
+            }
+            Err(refused) => panic!("{length}: {refused}"),
+        };
         let found = backend.find_key(&ctx(), &long).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id.as_ref(), Some(&long));
@@ -335,9 +376,16 @@ fn the_uses_of_a_key_and_a_token_that_says_no() {
     let refused = backend.crypt(&ctx(), &name, key, &decrypt);
     println!("pkcs11: a key that lost Decrypt: {}", said(&refused));
     assert_eq!(kind(refused), Some(ErrorKind::Denied));
-    set_uses(&*backend, &name, key, both()).unwrap();
-    let decrypted = backend.crypt(&ctx(), &name, key, &decrypt).unwrap();
-    assert_eq!(&decrypted.data[..], b"the data");
+    // A token may let a use be taken away and never given.
+    let widened = set_uses(&*backend, &name, key, both());
+    println!("pkcs11: Decrypt, given again: {}", said(&widened));
+    match widened {
+        Ok(()) => {
+            let decrypted = backend.crypt(&ctx(), &name, key, &decrypt).unwrap();
+            assert_eq!(&decrypted.data[..], b"the data");
+        }
+        refused => assert_eq!(kind(refused), Some(ErrorKind::Denied)),
+    }
     let no_place = set_uses(&*backend, &name, key, Mask::ENCRYPT | Mask::SIGN);
     assert_eq!(kind(no_place), Some(ErrorKind::UnsupportedParameters));
     backend.destroy_key(&ctx(), &name, key).unwrap();

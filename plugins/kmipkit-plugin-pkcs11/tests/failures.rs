@@ -19,7 +19,7 @@ use kmipkit_plugin::kmipkit::spec::{
     BlockCipherMode as B, CryptographicAlgorithm as A, CryptographicUsageMask as Mask,
     RecommendedCurve,
 };
-use kmipkit_plugin::{Backend, Crypt, Direction, ErrorKind, Health, Mac, Plugin, Step};
+use kmipkit_plugin::{Backend, Crypt, Direction, ErrorKind, Health, Mac, Plugin, Step, VerifyMac};
 use kmipkit_plugin_check::{Options, Switch, check, check_with};
 use kmipkit_plugin_pkcs11::Pkcs11Plugin;
 
@@ -339,6 +339,55 @@ fn a_wrong_pin_is_tried_once() {
     assert_eq!(orders.count("C_Login"), 3);
 }
 
+/// The length of a MAC is looked at here, and not left to the token.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_mac_that_is_not_whole_is_not_valid() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let name = id("short-mac");
+    let spec = symmetric(A::HmacSha256, 256);
+    let usage = Mask::MAC_GENERATE | Mask::MAC_VERIFY;
+    let key = import(&*backend, &name, spec, usage, &[7; 32]).unwrap().key;
+    let sha256 = CryptographicParameters::new().cryptographic_algorithm(A::HmacSha256);
+    let made = backend.mac(&ctx(), &name, &key, &Mac::new(&sha256, b"data"));
+    let mac = made.unwrap().mac.unwrap();
+    orders.are("short-mac");
+    for bytes in 0..=32 {
+        let valid = Some(bytes == 32);
+        let request = VerifyMac::new(&sha256, b"data", &mac[..bytes]);
+        let whole = backend.verify_mac(&ctx(), &name, &key, &request).unwrap();
+        assert_eq!(whole.valid, valid, "{bytes} bytes");
+        // In pieces too.
+        let mut request = VerifyMac::new(&sha256, b"da", &[]);
+        (request.step, request.mac) = (Step::Begin, None);
+        let begun = backend.verify_mac(&ctx(), &name, &key, &request).unwrap();
+        let mut request = VerifyMac::new(&sha256, b"ta", &mac[..bytes]);
+        request.step = Step::Finish(begun.stream.unwrap());
+        let ended = backend.verify_mac(&ctx(), &name, &key, &request).unwrap();
+        assert_eq!(ended.valid, valid, "{bytes} bytes, in pieces");
+    }
+    backend.destroy_key(&ctx(), &name, &key).unwrap();
+}
+
+/// A token that lets a use be taken away, and refuses to write one, even one
+/// the key has: the plugin writes what changes.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_token_whose_uses_are_only_taken_away() {
+    let orders = Orders::new();
+    let backend = open(&settings());
+    let name = id("uses-only-go");
+    let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
+    orders.are("uses-only-go");
+    set_uses(&*backend, &name, &key, both()).unwrap();
+    set_uses(&*backend, &name, &key, Mask::ENCRYPT).unwrap();
+    let refused = set_uses(&*backend, &name, &key, both());
+    assert_eq!(kind(refused), Some(ErrorKind::Denied));
+    orders.are("");
+    backend.destroy_key(&ctx(), &name, &key).unwrap();
+}
+
 /// The token does what it is asked, and its answer is lost: nobody knows,
 /// and the server finds what is there by the identifier.
 #[test]
@@ -398,16 +447,16 @@ fn a_change_whose_answer_is_lost_is_an_outcome_nobody_knows() {
     backend.destroy_key(&ctx(), &name, &left.key).unwrap();
     drop_and_look(&*backend, &name);
 
-    let name = id("lost-uses");
-    let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
     for code in [DEVICE_ERROR, SESSION_CLOSED] {
+        let name = id("lost-uses");
+        let key = backend.create_key(&ctx(), &aes(&name)).unwrap().key;
         orders.are(&format!("after C_SetAttributeValue {code}"));
         let changed = set_uses(&*backend, &name, &key, Mask::ENCRYPT);
         assert_eq!(kind(changed), Some(ErrorKind::OutcomeUnknown), "{code}");
+        orders.are("");
+        set_uses(&*backend, &name, &key, Mask::ENCRYPT).unwrap();
+        backend.destroy_key(&ctx(), &name, &key).unwrap();
     }
-    orders.are("");
-    set_uses(&*backend, &name, &key, Mask::ENCRYPT).unwrap();
-    backend.destroy_key(&ctx(), &name, &key).unwrap();
 }
 
 /// Nothing with this label is left in the token, of any class.
@@ -544,6 +593,24 @@ fn a_pair_with_no_public_key_is_not_kept() {
     assert_eq!(kind(refused), Some(ErrorKind::UnsupportedParameters));
     orders.are("");
     drop_and_look(&*backend, &name);
+}
+
+/// A PIN that logs in and is good for nothing else until its user changes
+/// it: `open` says it, and not every call after.
+#[test]
+#[ignore = "needs the library that fails on purpose: see the head of the file"]
+fn a_pin_that_has_to_be_changed() {
+    let orders = Orders::new();
+    // CKR_PIN_TOO_WEAK and CKR_PIN_EXPIRED.
+    for code in ["0x1b8", "0xa3"] {
+        orders.are(&format!("before C_FindObjectsInit {code}"));
+        let refused = Pkcs11Plugin::default().open(&config(&settings()));
+        let refused = refused.err().unwrap();
+        println!("pkcs11: a PIN to be changed: {refused}");
+        assert_eq!(refused.kind, ErrorKind::BadSettings, "{code}");
+    }
+    orders.are("");
+    drop(open(&settings()));
 }
 
 /// A token that has locked its PIN goes on while its login does, and says

@@ -576,3 +576,12 @@ released yet.
   plugin, which is right, and check 16 then asked for the key without asking
   `health`, which is what connects again. It asks it now, as the server does, and
   so does check 18.
+- **The PKCS#11 plugin counts on less from a token.**
+  - It looks at the length of a MAC to verify itself, and does not leave it to
+    the token.
+  - A change of the *Cryptographic Usage Mask* writes the uses that change and
+    no other: a token may refuse to write one the key already has.
+  - `CKR_SIGNATURE_INVALID` from a function that decrypts is a failure of the
+    cryptography, as a GCM tag that does not verify is. It was an internal error.
+  - A PIN its user has to change before it is good for anything stops the
+    server when it starts, with the reason. Every call failed instead.

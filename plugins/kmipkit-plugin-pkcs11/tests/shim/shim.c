@@ -22,6 +22,9 @@
  *     no-mechanism N         the token does not have this mechanism
  *     stays N                an object of this class (CKA_CLASS) is not
  *                            destroyed: the device fails
+ *     short-mac              the length of a MAC is not looked at
+ *     uses-only-go           a use of a key can be taken away and not written
+ *                            again, not even one the key has
  *     before NAME CODE       the function answers this, and does nothing
  *     after NAME CODE        the function does its work, and answers this
  *
@@ -42,6 +45,16 @@ static CK_FUNCTION_LIST *real;
 static CK_FUNCTION_LIST mine;
 static atomic_int inside;
 static atomic_int is_out;
+/* The sessions that are open, 0 where there is none: they are closed one by
+ * one too, and C_CloseAllSessions is not counted on. */
+static atomic_ulong open_[1024];
+
+static void swap(unsigned long from, unsigned long to) {
+    for (size_t i = 0; i < sizeof open_ / sizeof *open_; i++) {
+        unsigned long expected = from;
+        if (atomic_compare_exchange_strong(&open_[i], &expected, to)) return;
+    }
+}
 
 static void note(const char *what, unsigned long number) {
     char path[4096];
@@ -82,6 +95,10 @@ static int out(void) {
         CK_ULONG count = 64;
         if (real->C_GetSlotList(CK_TRUE, slots, &count) == CKR_OK)
             for (CK_ULONG i = 0; i < count; i++) real->C_CloseAllSessions(slots[i]);
+        for (size_t i = 0; i < sizeof open_ / sizeof *open_; i++) {
+            unsigned long session = atomic_exchange(&open_[i], 0);
+            if (session) real->C_CloseSession(session);
+        }
     }
     if (!now) atomic_store(&is_out, 0);
     return now;
@@ -122,7 +139,6 @@ static CK_RV leave(const char *name, CK_RV answer) {
 PASS(C_GetSessionInfo, GONE, (S, CK_SESSION_INFO_PTR i), (s, i))
 PASS(C_CreateObject, GONE, (S, CK_ATTRIBUTE_PTR t, CK_ULONG n, CK_OBJECT_HANDLE_PTR o),
      (s, t, n, o))
-PASS(C_SetAttributeValue, GONE, (S, O, CK_ATTRIBUTE_PTR t, CK_ULONG n), (s, o, t, n))
 PASS(C_FindObjectsInit, GONE, (S, CK_ATTRIBUTE_PTR t, CK_ULONG n), (s, t, n))
 PASS(C_Encrypt, GONE, (S, IN(a), OUT(b)), (s, a, a_len, b, b_len))
 PASS(C_EncryptUpdate, GONE, (S, IN(a), OUT(b)), (s, a, a_len, b, b_len))
@@ -137,7 +153,6 @@ PASS(C_SignUpdate, GONE, (S, IN(a)), (s, a, a_len))
 PASS(C_SignFinal, GONE, (S, OUT(b)), (s, b, b_len))
 PASS(C_VerifyInit, GONE, (S, M, O), (s, m, o))
 PASS(C_VerifyUpdate, GONE, (S, IN(a)), (s, a, a_len))
-PASS(C_VerifyFinal, GONE, (S, IN(a)), (s, a, a_len))
 PASS(C_GetSlotInfo, 0, (CK_SLOT_ID i, CK_SLOT_INFO_PTR p), (i, p))
 PASS(C_GenerateKey, GONE, (S, M, CK_ATTRIBUTE_PTR t, CK_ULONG n, CK_OBJECT_HANDLE_PTR o),
      (s, m, t, n, o))
@@ -147,11 +162,32 @@ PASS(C_GenerateKeyPair, GONE,
      (s, m, p, pn, t, n, po, o))
 PASS(C_GenerateRandom, GONE, (S, IN(a)), (s, a, a_len))
 
+CK_RV C_SetAttributeValue(S, O, CK_ATTRIBUTE_PTR t, CK_ULONG n) {
+    CK_RV answer;
+    if (!enter("C_SetAttributeValue", GONE, &answer)) return answer;
+    if (ordered("uses-only-go", NULL, NULL))
+        for (CK_ULONG i = 0; i < n; i++)
+            if (t[i].ulValueLen == sizeof(CK_BBOOL) && *(CK_BBOOL *)t[i].pValue)
+                return leave("C_SetAttributeValue", CKR_ATTRIBUTE_READ_ONLY);
+    return leave("C_SetAttributeValue", real->C_SetAttributeValue(s, o, t, n));
+}
+
+CK_RV C_VerifyFinal(S, IN(a)) {
+    CK_RV answer;
+    if (!enter("C_VerifyFinal", GONE, &answer)) return answer;
+    answer = real->C_VerifyFinal(s, a, a_len);
+    if (a_len < 32 && ordered("short-mac", NULL, NULL)) answer = CKR_OK;
+    return leave("C_VerifyFinal", answer);
+}
+
 CK_RV C_OpenSession(CK_SLOT_ID i, CK_FLAGS f, CK_VOID_PTR a, CK_NOTIFY n, CK_SESSION_HANDLE_PTR s) {
     CK_RV answer;
     if (!enter("C_OpenSession", CKR_TOKEN_NOT_PRESENT, &answer)) return answer;
     answer = real->C_OpenSession(i, f, a, n, s);
-    if (answer == CKR_OK) note("C_OpenSession", *s);
+    if (answer == CKR_OK) {
+        swap(0, *s);
+        note("C_OpenSession", *s);
+    }
     return leave("C_OpenSession", answer);
 }
 
@@ -159,6 +195,7 @@ CK_RV C_CloseSession(S) {
     CK_RV answer;
     note("C_CloseSession", s);
     if (!enter("C_CloseSession", GONE, &answer)) return answer;
+    swap(s, 0);
     return leave("C_CloseSession", real->C_CloseSession(s));
 }
 

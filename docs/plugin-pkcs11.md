@@ -6,9 +6,9 @@ token, are used in it, and never leave it.
 
 ## What was tried, and what was not
 
-**It was tried with SoftHSM 2.6.1 and with nothing else.** SoftHSM is a
-program: it protects no key as an HSM does. Nobody has tried this plugin with
-an HSM, and it claims none.
+**It is tried with SoftHSM 2.6.1, in every change.** SoftHSM is a program: it
+protects no key as an HSM does. Nobody has tried this plugin with an HSM, and
+it claims none.
 
 | | Tried with SoftHSM 2.6.1, in the continuous integration | Not tried |
 |---|---|---|
@@ -92,6 +92,8 @@ salt) it asks and refuses the same as the software plugin.
   which is what KMIP says.
 - **A signature of a curve** comes from the token as two numbers one after the
   other. The client gets the DER of the two, as from the software plugin.
+- **A MAC to verify** has to be whole: the plugin looks at its length, and the
+  token compares it.
 
 ## Where a key is, and how it is found
 
@@ -322,7 +324,7 @@ plugin:
 
 | Kind | When |
 |---|---|
-| `BadSettings` | The plugin does not open: settings that cannot be, a library that does not load or that others can write, a file of the PIN that is open to others, a PIN the token refuses, few sessions |
+| `BadSettings` | The plugin does not open: settings that cannot be, a library that does not load or that others can write, a file of the PIN that is open to others, a PIN the token refuses or wants changed, few sessions |
 | `Unavailable` | No token, no login, a device that fails while it reads. A key the token knew when the call looked for it and not when it used it: destroyed meanwhile, or the login ended, and the next call says which. Also, a call that arrives after its deadline |
 | `KeyNotFound` | The token has no key with that `CKA_ID`. Or the reference is of another token |
 | `Denied` | The label of the key is of another object, or the token says that the key is not for this use, cannot be changed or cannot be destroyed |

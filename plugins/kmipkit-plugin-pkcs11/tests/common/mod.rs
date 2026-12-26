@@ -206,6 +206,21 @@ pub fn labelled(session: &Session, id: &ObjectId) -> Vec<(ObjectClass, ObjectHan
 pub fn new_token(settings: &Value, pin: &str) -> String {
     let label = format!("kmipkit-{:x}", now() & 0xFFFF_FFFF);
     let officer = AuthPin::from("the-officer-of-the-test");
+    if let Ok(spare) = env::var("KMIPKIT_PKCS11_SPARE_SLOT") {
+        let direct = Direct::new(settings);
+        let slot = Slot::try_from(spare.parse::<u64>().unwrap()).unwrap();
+        direct.0.init_token(slot, &officer, &label).unwrap();
+        let session = direct.0.open_rw_session(slot).unwrap();
+        session.login(UserType::So, Some(&officer)).unwrap();
+        let first = AuthPin::from("the-pin-the-officer-gave");
+        session.init_pin(&first).unwrap();
+        session.logout().unwrap();
+        // The user changes it before it is good for anything.
+        session.login(UserType::User, Some(&first)).unwrap();
+        session.set_pin(&first, &AuthPin::from(pin)).unwrap();
+        // A token that is initialized again may keep the label it had.
+        return direct.0.get_token_info(slot).unwrap().label().to_owned();
+    }
     let direct = Direct::new(settings);
     let free = direct
         .tokens()
