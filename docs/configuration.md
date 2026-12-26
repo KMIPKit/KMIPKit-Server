@@ -7,8 +7,10 @@ catalogue is, and which plugin keeps the keys.
 ```bash
 kmipkit-server validate server.yaml          # reads the file and starts nothing
 kmipkit-server create-master-key master-1.key  # for the software plugin, once
+kmipkit-server hash-password                 # the hash of the password of a user
 kmipkit-server run server.yaml               # serves until SIGTERM or SIGINT
 kmipkit-server health 127.0.0.1:5696         # whether one attends there
+kmipkit-server status status.sock            # whether it can serve, and what is wrong
 ```
 
 **Not for production.** The server says so each time it starts.
@@ -76,6 +78,8 @@ limits:
   handshake_timeout_seconds: 10
   idle_timeout_seconds: 60
   shutdown_timeout_seconds: 10
+  password_failures: 5
+  password_longest_wait_seconds: 900
 
 clients:
   - name: backup
@@ -85,6 +89,20 @@ clients:
     issuer_and_subject_of: clients/app.pem
     operations: [DiscoverVersions, Query, Interop, Log]
     process_with_keys: []
+  - name: reports
+    issuer_and_serial_number:
+      issuer_file: clients-ca.pem
+      serial_number: "4C:01:9A:77:E2"
+    operations: [DiscoverVersions, Query, Get]
+    # Only for a client that has to give a password too:
+    users:
+      - name: ana
+        password_hash: $pbkdf2-sha256$i=600000$wMIia0SoV/cQuBiVHmW4Zw$SUI2vlMPiN0cUe2gLJpQNOlDfdgPte7fwPiAjE3hMGs
+
+denied_certificates:
+  - issuer_and_serial_number:
+      issuer_file: clients-ca.pem
+      serial_number: "4C:01:9A:77:D0"
 
 catalogue:
   host: db.example.com
@@ -136,6 +154,8 @@ key_pairs:
 signatures:
   verify_sha1: true
 
+status_socket: /run/kmipkit-server/status.sock
+
 log_level: info
 ```
 
@@ -156,8 +176,13 @@ log_level: info
   the file names the key that is wrong, and never quotes its value.
 - A path that does not start at the root is taken from the folder of the
   configuration file.
-- The file is read once, when the server starts. To change a setting,
-  stop the server and start it again.
+- **The hash of a password is not the password, and is not for everybody
+  either**: whoever has it can try to guess the password on a machine of
+  their own. Keep a file that has one from other users (`chmod 600`).
+- The file is read when the server starts. The clients, their permissions and
+  users, and the denied certificates can be
+  [read again](#reading-the-file-again) while it runs. To change any other
+  setting, stop the server and start it again.
 
 ## `listen`: where, and as whom
 
@@ -187,6 +212,8 @@ Each is a whole number, 1 or more.
 | `handshake_timeout_seconds` | 10 | How long the whole TLS handshake may take | The connection is closed |
 | `idle_timeout_seconds` | 60 | How long a connection may say nothing: between two requests, and between two parts of one | The connection is closed |
 | `shutdown_timeout_seconds` | 10 | How long the requests being answered have to end when the server is told to stop | The server stops without them |
+| `password_failures` | 5 | Wrong passwords in a row, of one [user](#users-and-passwords) from one address, that bring no wait. 100 at most | The next one brings a wait of a second, and each one after it doubles it |
+| `password_longest_wait_seconds` | 900 | The longest of those waits | It grows no more |
 
 A client that keeps a connection open and silent for longer than
 `idle_timeout_seconds` finds it closed, and connects again.
@@ -213,16 +240,27 @@ key, nobody gets in.
 |---|---|
 | `name` | The name of the client, of your choice. It is what the log says, and who owns what the client creates. 1024 bytes at most, and written once |
 | `certificate_sha256` | Enrols one certificate: its SHA-256 fingerprint, 64 hexadecimal digits, with or without `:` |
+| `issuer_and_serial_number` | Enrols one certificate too, by two things: `issuer_file`, a PEM file with the certificate of the authority that signed it and nothing else, which must be one of `client_ca_file`; and `serial_number`, in hexadecimal, with or without `:` |
 | `issuer_and_subject_of` | Enrols a certificate and those that renew it: a PEM file with a certificate of the client. Two clients cannot have the same subject from the same authority, in whatever file |
 | `operations` | The operations the client may ask for, named as KMIP writes them in JSON and XML: `DiscoverVersions`, `GetAttributes` |
 | `process_with_keys` | Special permissions, none unless they are written: `Deactivated` and `Compromised`, the states other than *Active* in which the client may still decrypt with its keys. Never encrypt. See below |
+| `users` | The users of the client, each with a `name` and a `password_hash`. None unless they are written, and then each request has to give one. See [below](#users-and-passwords) |
 
-Each client has `certificate_sha256` or `issuer_and_subject_of`, one of
-the two.
+Each client has `certificate_sha256`, `issuer_and_serial_number` or
+`issuer_and_subject_of`, one of the three.
 
 ```bash
 openssl x509 -in client.pem -noout -fingerprint -sha256
+openssl x509 -in client.pem -noout -serial
 ```
+
+**Which to choose.**
+
+| | Who gets in | When it is renewed | Choose it |
+|---|---|---|---|
+| `certificate_sha256` | That certificate, and nobody else whatever an authority signs | It has to be written again | **Unless you have a reason not to.** It trusts nobody |
+| `issuer_and_serial_number` | The certificate with that number. The authority must not give a number twice | It has to be written again | When you have the list of the authority, and not the certificates |
+| `issuer_and_subject_of` | Every certificate the authority signs with that subject, now and later | Nothing to do | When certificates are renewed often, by an authority that gives that subject to that client alone. A stolen certificate is still good after it is renewed: [deny it](#denied_certificates-a-stolen-certificate) |
 
 **How a certificate is compared.** Never by a text: two different names
 can be written as the same text, and an authority chooses what it writes.
@@ -230,6 +268,9 @@ can be written as the same text, and an authority chooses what it writes.
 - `certificate_sha256`: the SHA-256 of the whole certificate. That
   certificate and no other. A certificate that renews it has another
   fingerprint and needs its own entry.
+- `issuer_and_serial_number`: the number the authority signed in the
+  certificate, and the **key of the authority**. As below, its name is not
+  looked at.
 - `issuer_and_subject_of`: the server takes two things from the file. The
   **subject**, as its bytes (the DER encoding); and the **key of the
   authority** that signed the certificate, which must be one of
@@ -238,16 +279,16 @@ can be written as the same text, and an authority chooses what it writes.
   looked at: another authority with the same name is another authority.
   The certificate in the file may have expired; one with no subject is
   refused.
-- A certificate that fits a fingerprint and an issuer and subject is the
-  client of the fingerprint.
+- A certificate that fits several is the client of the most exact: the
+  fingerprint, then the serial number, then the subject.
 
 **What gets nothing.** These connections end without one byte of KMIP:
 
 - a certificate that no authority of `client_ca_file` signed, one that has
   expired and one that is not valid yet: the TLS handshake fails, enrolled
   or not;
-- a certificate of the right authority that is not enrolled: the handshake
-  ends and the connection is closed. Nothing is read from it. The log has
+- a certificate of the right authority that is not enrolled, or that is
+  denied: the handshake ends and the connection is closed. Nothing is read from it. The log has
   its fingerprint, to enrol it if it should be a client.
 
 **What is not written is denied.** A client that asks for an operation
@@ -287,7 +328,83 @@ stays in the audit trail.
 A client sees the objects it owns. One it may not see is answered as one
 that does not exist: *Object Not Found*, with the same words.
 
-To take a client out, remove it from the file and start the server again.
+To take a client out, remove it from the file and have the server
+[read it again](#reading-the-file-again).
+
+### Users and passwords
+
+They are off: a client is its certificate, and a request that brings a
+credential is refused. **A client that has `users` has to give the name and the
+password of one of them in each request**, in the *Username and Password*
+credential of KMIP, besides its certificate:
+
+- A password without its certificate never gets in. The connection ends before
+  a request is read.
+- Nor does it with the certificate of another client. A user is looked up among
+  those of the client the certificate is of.
+- A user has no permissions of its own. What it may do and see are the client's.
+  The audit trail says which user it was.
+
+| Setting of a user | What it is |
+|---|---|
+| `name` | What the client sends as *Username*. Written once in each client, 1024 bytes at most, and not `(unknown)` |
+| `password_hash` | The hash of its password, made by `kmipkit-server hash-password`. A password written here is an error |
+
+```bash
+kmipkit-server hash-password                 # asks for it twice, and does not show it
+kmipkit-server hash-password < password-file # one line
+```
+
+The command writes the hash and nothing else. A password has 8 characters or
+more. The hash is PBKDF2 with HMAC-SHA-256, a random salt and 600000 iterations
+(NIST SP 800-132, with the cost OWASP gives), and says its own cost: one of less
+than 600000 iterations is refused.
+
+**Which requests need it.** All, but for one with no credential in which every item is
+*Query* or *Discover Versions*: KMIP says that questions about what a server
+does "SHOULD NOT require authentication". They still need the certificate and
+the permission. Another kind of credential, or more than one, is refused.
+
+**Whoever guesses waits.** After `password_failures` wrong ones in a row of a user
+from an address, the next brings a wait of one second, and each one after it
+doubles it, up to `password_longest_wait_seconds`. During the wait not even the
+right password is looked at. A right one starts the count again. What this does
+not stop is somebody with the certificate and many addresses: each has its own
+count.
+
+**Every refusal is the same**, *Authentication Not Successful* with the same
+words, whether the user is not there, the password is wrong or it has to wait. A
+user that is not there takes as long as a wrong password, too. The log and the
+audit trail write such a user as `(unknown)`, and never what was sent: people
+type passwords where the name goes.
+
+**It costs time.** The first request of a connection takes a tenth of a second or more
+of a processor more; the next ones do not. Keep connections open.
+
+## `denied_certificates`: a stolen certificate
+
+A list. A certificate in it gets nothing, whatever client it is enrolled as: it
+wins over everything in `clients`. Each entry has `issuer_and_serial_number` or
+`certificate_sha256`, as in a client.
+
+```yaml
+denied_certificates:
+  - issuer_and_serial_number:
+      issuer_file: clients-ca.pem
+      serial_number: "4C:01:9A:77:D0"
+```
+
+Write it and have the server [read the file again](#reading-the-file-again): the
+connections that certificate has open are closed.
+
+**Deny by serial number.** A fingerprint is of the whole file, and somebody who has a
+certificate signed with ECDSA can write it in a second form that is as valid and
+has another fingerprint. If its client is enrolled by `issuer_and_subject_of`, the
+second form gets in. The serial number is in what the authority signed, and
+cannot be changed. The server warns if the file has both.
+
+If the client is enrolled by `certificate_sha256`, take that line out: nothing
+else is needed.
 
 ## `catalogue`: PostgreSQL
 
@@ -507,7 +624,9 @@ server stamps it.
 
 - `info`: the address, what was refused and why, what *Interop* and *Log*
   were told, and each operation the journal settles.
-- `error`: a backend that is down, a catalogue that fails in the middle
+- `warn`: a wrong password, with its address, client and user; a connection of a certificate that is not enrolled or is denied, with
+  its fingerprint, and one that is closed because the clients are others.
+- `error`: a file that could not be read again, a backend that is down, a catalogue that fails in the middle
   of an operation, and a key that may have been left in a backend with
   nobody knowing.
 - `debug`: each connection and each request, with its *Server Correlation
@@ -528,12 +647,70 @@ escaped: a client cannot write a line of its own in the log.
 | A batch | Its items in order. After a failure the batch stops, or goes on if the request says *Continue* |
 | *Batch Error Continuation Option* *Undo*, with an item before the last that cannot be undone | *Feature Not Supported*, and nothing is performed. What can be undone is in [decision 0024](decisions/0024-the-undo-of-a-batch.md): what changes nothing, and what changes the catalogue alone |
 | *Asynchronous Indicator* *Mandatory* | *Feature Not Supported* |
-| Credentials in the header | *Authentication Not Successful*: a client is its certificate, and a password nobody checks is not accepted |
+| Credentials in the header, from a client with no `users` | *Authentication Not Successful*: a client is its certificate, and a password nobody checks is not accepted |
+| No credential, a wrong one, one of another kind or more than one, from a client with `users` | *Authentication Not Successful*, for every item. With none, a request of *Query* and *Discover Versions* alone is answered ([Users and passwords](#users-and-passwords)) |
 | A critical *Message Extension* | *Unknown Message Extension*, for every item of the request |
 | A response larger than *Maximum Response Size* | The item that makes it larger fails with *Response Too Large* |
 
 The reasons are in
 [decision 0013](decisions/0013-what-the-door-answers-when-it-cannot-do-what-it-is-asked.md).
+
+## Reading the file again
+
+```bash
+kill -HUP <the process of the server>     # or: systemctl reload kmipkit-server
+```
+
+`SIGHUP` makes the server read the file again and take its `clients`, with their
+permissions and users, and its `denied_certificates`. **Nothing else**: another
+address, limit, authority, certificate of the server, catalogue or plugin waits
+for the next start. A new authority in `client_ca_file` too, so a client of one is
+enrolled and does not get in until then.
+
+- **The whole file is checked, as when it starts.** Look first with `validate`.
+- **If it is not valid nothing changes.** The server goes on with the clients it
+  had. It says `THE CONFIGURATION WAS NOT READ AGAIN` in the log, as an error, at
+  once and every minute, and its [status](#status_socket-whether-it-can-serve) is
+  *degraded*, until a `SIGHUP` finds a good file. So a certificate that was to be
+  denied may still be getting in: look at the log after each change.
+- **The change is in the audit trail before it is made**: a line for each thing
+  that goes out and each that comes in, with the operation `Configuration` and no
+  client. A client that changed is in both. A user is there by its name, and a new
+  password as the same user out and in. If the lines cannot be written the change
+  is not made, the server says it in the same way and tries again every minute.
+- **The connections of a certificate that is no longer the same client are
+  closed.** What it had asked for and was being done ends, and is not answered. The
+  other connections stay, with their new permissions from the next request on.
+- A lab does not read its file again: `SIGHUP` ends it.
+
+## `status_socket`: whether it can serve
+
+`kmipkit-server health <address>` says that a server is alive. With
+`status_socket`, the path of a Unix socket the server makes, it also says whether
+it can serve:
+
+```bash
+kmipkit-server status /run/kmipkit-server/status.sock
+```
+
+```text
+alive
+can serve
+degraded: the configuration was not read again: /etc/kmipkit-server/server.yaml: clients[1].name: is missing
+backend: ok
+```
+
+- The second line is `can serve`, or `cannot serve: ` and why: PostgreSQL does not
+  answer, or the backend is down.
+- The third is `nothing is degraded`, or `degraded: ` and why. A server that is
+  degraded goes on serving.
+- The fourth is the backend alone, as the task of the journal last found it
+  (`journal.interval_seconds`).
+- The command ends with 0 if it can serve, degraded or not, and with 1 if it cannot
+  or nobody answers. **To be told of a file that was not read, look for
+  `degraded`.**
+- Only the user of the server, and root, can ask. Without the setting there is no
+  socket, and the log is the only place that says it.
 
 ## Stopping
 
@@ -556,11 +733,16 @@ of the two times before it kills it: the unit of systemd gives 90 seconds, and
   little at a time is cut then.
 - No setting for the version of TLS or its cipher suites.
 - No encrypted private key, and no PKCS#12.
-- No reload: a change to the file needs a restart.
-- No list of revoked certificates. A client is taken out of the file.
+- Only the clients and the denied certificates are read again: any other change
+  to the file needs a restart.
+- **No list of revoked certificates (CRL) and no OCSP.** What an authority revoked
+  still gets in, until the file denies it.
 - One certificate, or one issuer and subject, per client.
+- The wrong passwords are counted in the memory of the server: they are forgotten
+  when it stops, and two servers do not add theirs.
 - No JSON, XML or HTTPS.
-- No credentials in a request, no asynchronous operations.
+- No credential but a user name and its password, and no operation that makes
+  users: they are written in the file. No asynchronous operations.
 - No *Undo* of what reaches the backend: a key that is made, given or
   destroyed, a state or an attribute the backend keeps.
 - Linux and other Unix systems only.

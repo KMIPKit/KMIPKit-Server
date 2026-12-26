@@ -521,6 +521,7 @@ impl Core {
         self.audit_line(&AuditLine {
             request: call.request,
             client: Some(call.client.to_owned()),
+            user: call.user.map(str::to_owned),
             operation: call.item.operation.to_string(),
             object: Some(id.clone()),
             outcome: Some(said),
@@ -560,6 +561,7 @@ impl Core {
         let line = |outcome: Option<String>| AuditLine {
             request: call.request,
             client: Some(call.client.to_owned()),
+            user: call.user.map(str::to_owned),
             operation: call.item.operation.to_string(),
             object: Some(id.clone()),
             outcome,
@@ -932,6 +934,7 @@ impl Core {
         let line = AuditLine {
             request: call.request,
             client: Some(call.client.to_owned()),
+            user: call.user.map(str::to_owned),
             operation: call.item.operation.to_string(),
             object: Some(object.id.clone()),
             outcome: Some(outcome(None)),

@@ -22,8 +22,10 @@ kmipkit-plugin-check = { path = "../../contract/kmipkit-plugin-check" }
 # A plugin in a process of its own
 # (docs/decisions/0030-a-plugin-in-another-process.md).
 kmipkit-server-grpc = { path = "../kmipkit-server-grpc" }
-# Turns the core dumps off, and tells the plugin of a lab to stop. In the build already, through the package above.
-rustix = { version = "1.1", features = ["process"] }
+# Turns the core dumps off, tells the plugin of a lab to stop, gives the socket of
+# the status its mode and hides a password that is typed. In the build already,
+# through the package above.
+rustix = { version = "1.1", features = ["fs", "process", "termios"] }
 # Writes the settings of the plugin as the JSON text the contract gives it
 # (docs/decisions/0017-the-journal-and-the-gate.md). In the build already,
 # through the software plugin.

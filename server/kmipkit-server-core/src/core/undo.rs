@@ -39,6 +39,7 @@ impl Core {
     pub(super) fn undo_steps(
         &self,
         client: &str,
+        user: Option<&str>,
         request: RequestId,
         steps: &[Step],
     ) -> Result<(), Refusal> {
@@ -58,6 +59,7 @@ impl Core {
                     &[AuditLine {
                         request,
                         client: Some(client.to_owned()),
+                        user: user.map(str::to_owned),
                         operation: format!("undo: {}", step.operation),
                         object: Some(id.clone()),
                         outcome: Some("success".to_owned()),

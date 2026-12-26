@@ -215,7 +215,9 @@ asks for nothing, and leaves no line in the audit trail; in the log, one at
 `debug`.
 
 It does not say how PostgreSQL or the backend are. A server with its
-database down attends, and answers errors.
+database down attends, and answers errors. `kmipkit-server status`, for a
+server whose file has a `status_socket`, says that
+([`configuration.md`](configuration.md#status_socket-whether-it-can-serve)).
 
 ## A server that is not a lab
 
@@ -279,6 +281,12 @@ sudo systemctl enable --now kmipkit-server
   system does not enable a second with that name.
 - **A plugin that is started again is found by the server** in some seconds,
   which goes on running.
+- **After a change of the clients or of the denied certificates**, `sudo systemctl
+  reload kmipkit-server` has the server read them, with no restart. `systemctl` says
+  that the server was told, and not that the file was good: look at the log, or at
+  the status
+  ([`configuration.md`](configuration.md#reading-the-file-again)).
+- **For a `status_socket`** the unit makes the folder `/run/kmipkit-server`.
 - **The server is not started again if it ends with an error.** That is how
   it ends when the plugin refuses its settings, and a wrong PIN that is
   tried many times locks a token. So it does when PostgreSQL is not there
