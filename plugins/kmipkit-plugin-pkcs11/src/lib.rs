@@ -133,8 +133,9 @@ enum Work {
     Crypt(crypt::Work),
     /// Signed, or its signature verified: hashed here, with no session.
     Hash(Hashing),
-    Mac(Session),
-    VerifyMac(Session),
+    /// With the bytes the MAC has.
+    Mac(Session, usize),
+    VerifyMac(Session, usize),
 }
 
 impl From<Hashing> for Work {
@@ -394,28 +395,33 @@ impl Pkcs11Backend {
         Found::new(reference, key.label, key.facts)
     }
 
-    /// The mechanism of a MAC of the parameters.
-    fn mac_of(parameters: &CryptographicParameters) -> Result<Mechanism<'static>, BackendError> {
+    /// The mechanism of a MAC of the parameters, and the bytes of the MAC.
+    fn mac_of(
+        parameters: &CryptographicParameters,
+    ) -> Result<(Mechanism<'static>, usize), BackendError> {
         let named = parameters.cryptographic_algorithm;
         let known = MACS.iter().find(|(mac, ..)| named == Some((*mac).into()));
-        Ok(match known.map(|(_, mechanism, _)| *mechanism) {
-            Some(MechanismType::SHA224_HMAC) => Mechanism::Sha224Hmac,
-            Some(MechanismType::SHA256_HMAC) => Mechanism::Sha256Hmac,
-            Some(MechanismType::SHA384_HMAC) => Mechanism::Sha384Hmac,
-            Some(MechanismType::SHA512_HMAC) => Mechanism::Sha512Hmac,
-            _ => return Err(unsupported("the plugin asks a token for HMAC with SHA-2")),
-        })
+        let no = || unsupported("the plugin asks a token for HMAC with SHA-2");
+        let (_, mechanism, bytes) = known.ok_or_else(no)?;
+        let mechanism = match *mechanism {
+            MechanismType::SHA224_HMAC => Mechanism::Sha224Hmac,
+            MechanismType::SHA256_HMAC => Mechanism::Sha256Hmac,
+            MechanismType::SHA384_HMAC => Mechanism::Sha384Hmac,
+            MechanismType::SHA512_HMAC => Mechanism::Sha512Hmac,
+            _ => return Err(no()),
+        };
+        Ok((mechanism, *bytes as usize))
     }
 
     /// Gives the token what is MACed. `verifies`: to compare it with the MAC
-    /// of `end`, and not to make it.
+    /// of `end`, and not to make it. `end` is given the bytes a MAC has.
     fn macced<T>(
         &self,
         ctx: &Context<'_>,
         (id, key): (&ObjectId, &KeyRef),
         (step, parameters, data): (&Step, &CryptographicParameters, &[u8]),
         verifies: bool,
-        end: impl FnOnce(&Session) -> Result<T, Error>,
+        end: impl FnOnce(&Session, usize) -> Result<T, Error>,
     ) -> Result<MacStep<T>, BackendError> {
         let _turn = self.enter(ctx)?;
         let reference = self.reference(key)?;
@@ -424,9 +430,9 @@ impl Pkcs11Backend {
             return Err(unsupported("a token makes a MAC with a key made for one"));
         }
         let of = id.0.as_bytes();
-        let (name, session) = match step {
+        let (name, session, bytes) = match step {
             Step::Whole | Step::Begin => {
-                let mechanism = Self::mac_of(parameters)?;
+                let (mechanism, bytes) = Self::mac_of(parameters)?;
                 let session = self.token.session(ctx)?;
                 let handle = handle(&session, &reference, id)?;
                 match verifies {
@@ -434,14 +440,13 @@ impl Pkcs11Backend {
                     false => session.sign_init(&mechanism, handle),
                 }
                 .map_err(read)?;
-                (None, session)
+                (None, session, bytes)
             }
             Step::Continue(stream) | Step::Finish(stream) => {
                 let (name, work) = self.streams.take(stream, of)?;
                 match (work, verifies) {
-                    (Work::Mac(session), false) | (Work::VerifyMac(session), true) => {
-                        (Some(name), session)
-                    }
+                    (Work::Mac(session, bytes), false)
+                    | (Work::VerifyMac(session, bytes), true) => (Some(name), session, bytes),
                     _ => return Err(other_use()),
                 }
             }
@@ -457,13 +462,13 @@ impl Pkcs11Backend {
             .map_err(read)?;
         }
         if matches!(step, Step::Whole | Step::Finish(_)) {
-            let answer = end(&session).map_err(read)?;
+            let answer = end(&session, bytes).map_err(read)?;
             self.token.give_back(session);
             return Ok(MacStep::All(answer));
         }
         let work = match verifies {
-            true => Work::VerifyMac(session),
-            false => Work::Mac(session),
+            true => Work::VerifyMac(session, bytes),
+            false => Work::Mac(session, bytes),
         };
         self.streams.put(name, of, work).map(MacStep::More)
     }
@@ -672,8 +677,17 @@ impl Backend for Pkcs11Backend {
         let uses = keys::usage_template(reference.kind.class(), *mask)?;
         self.token.with(ctx, |session| {
             let handle = handle(session, &reference, id)?;
+            // Only what changes: a token that lets a use be taken away and
+            // not given may refuse to write one the key already has.
+            let kinds: Vec<_> = uses.iter().map(Attribute::attribute_type).collect();
+            let has = session.get_attributes(handle, &kinds).map_err(read)?;
+            let new = |it: &&Attribute| !has.contains(it);
+            let changes: Vec<_> = uses.iter().filter(new).cloned().collect();
             in_time(ctx)?;
-            session.update_attributes(handle, &uses).map_err(change)
+            if changes.is_empty() {
+                return Ok(());
+            }
+            session.update_attributes(handle, &changes).map_err(change)
         })
     }
 
@@ -772,7 +786,9 @@ impl Backend for Pkcs11Backend {
         req: &Mac<'_>,
     ) -> Result<Maced, BackendError> {
         let request = (&req.step, req.parameters, req.data);
-        match self.macced(ctx, (id, key), request, false, Session::sign_final)? {
+        match self.macced(ctx, (id, key), request, false, |session, _| {
+            session.sign_final()
+        })? {
             MacStep::More(stream) => Ok(Maced::more(stream)),
             MacStep::All(mac) => Ok(Maced::new(mac)),
         }
@@ -789,8 +805,9 @@ impl Backend for Pkcs11Backend {
         // `checked` has seen that it is there with the last piece.
         let given = req.mac.unwrap_or_default();
         let request = (&req.step, req.parameters, req.data);
-        let compare = |session: &Session| match session.verify_final(given) {
-            Ok(()) => Ok(true),
+        let compare = |session: &Session, bytes| match session.verify_final(given) {
+            // Its length is not left to the token.
+            Ok(()) => Ok(given.len() == bytes),
             Err(Error::Pkcs11(RvError::SignatureInvalid | RvError::SignatureLenRange, _)) => {
                 Ok(false)
             }
