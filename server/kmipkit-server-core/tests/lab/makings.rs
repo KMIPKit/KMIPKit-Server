@@ -283,7 +283,6 @@ impl Lab {
     }
 }
 
-/// The *Re-key* of this key, with nothing more.
 /// An *Import* of `object` as `id`.
 pub fn importing(
     id: &str,
@@ -457,6 +456,7 @@ pub fn bytes_of(object: &ManagedObject) -> Vec<u8> {
     }
 }
 
+/// The *Re-key* of this key, with nothing more.
 pub fn of_key(id: &str) -> ReKeyRequest {
     ReKeyRequest {
         unique_identifier: Some(Identifier::Id(id.to_owned())),
