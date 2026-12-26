@@ -306,3 +306,218 @@ fn same(store: &dyn Store, piece: &mut Vec<(u64, Value)>) -> Result<(), Unverifi
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Error;
+
+    use kmipkit_server_core::store::chain::AuditKey;
+    use kmipkit_server_core::store::{AuditLine, RequestId};
+    use kmipkit_server_postgres::testing::TestCatalogue;
+
+    use super::*;
+
+    /// A catalogue, and a folder outside it.
+    struct Lab {
+        catalogue: TestCatalogue,
+        store: PgStore,
+        folder: PathBuf,
+    }
+
+    impl Lab {
+        fn new() -> Lab {
+            let catalogue = TestCatalogue::new();
+            let program = std::env::current_exe().unwrap();
+            let folder = program.with_file_name(&catalogue.config().schema);
+            std::fs::create_dir(&folder).unwrap();
+            Lab {
+                store: catalogue.open("software").unwrap(),
+                catalogue,
+                folder,
+            }
+        }
+
+        fn write(&self, count: u8) {
+            let line = |number| AuditLine {
+                request: RequestId([number; 16]),
+                client: Some("a \"client\"\n".to_owned()),
+                operation: "Create".to_owned(),
+                object: None,
+                outcome: Some("failed: ItemNotFound".to_owned()),
+            };
+            let mut transaction = self.store.begin().unwrap();
+            let lines: Vec<_> = (0..count).map(line).collect();
+            transaction.audit("default", &lines).unwrap();
+            transaction.commit().unwrap();
+        }
+
+        fn sql(&self, statement: &str) {
+            self.catalogue.client().batch_execute(statement).unwrap();
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.folder.join(name).to_str().unwrap().to_owned()
+        }
+
+        fn trail(&self) -> Trail<'_> {
+            Trail::new(&self.store, Some(Outside::File(self.path("audit").into())))
+        }
+
+        /// Writes lines, and sends them to the file `audit`.
+        fn send(&self, count: u8) {
+            self.write(count);
+            let mut trail = self.trail();
+            trail.pass(|| ());
+            assert_eq!(trail.failure, None);
+        }
+
+        /// The files against the catalogue: from where to where, and how
+        /// many lines are others.
+        fn compare(&self, files: &[&str]) -> Result<(u64, u64, u64), Unverified> {
+            let files: Vec<_> = files.iter().map(|name| self.path(name)).collect();
+            let files: Vec<_> = files.iter().map(String::as_str).collect();
+            compare(&self.store, &files).map(|found| (found.first, found.last, found.others))
+        }
+
+        fn broken(&self, files: &[&str]) -> String {
+            match self.compare(files) {
+                Err(Unverified::Broken(why)) => why,
+                other => panic!("it was not found: {other:?}"),
+            }
+        }
+
+        fn chain(&self) -> Result<u64, Unverified> {
+            chain::verify(&self.store, &AuditKey::default()).map(|head| head.place)
+        }
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.folder).ok();
+        }
+    }
+
+    /// The server falls after the outside took some lines and before the
+    /// catalogue knew: they are sent again, and a line it was half way
+    /// through is not mixed with them.
+    #[test]
+    fn a_cut_between_the_two_repeats_lines_and_loses_none() -> Result<(), Error> {
+        let lab = Lab::new();
+        lab.send(5);
+        assert_eq!(lab.compare(&["audit"]), Ok((1, 5, 0)));
+        lab.sql("UPDATE audit_chain SET sent = 2");
+        let mut file = OpenOptions::new().append(true).open(lab.path("audit"))?;
+        file.write_all(b"{\"version\":1,\"place\":3,\"num")?;
+        lab.send(1);
+        let sent = std::fs::read_to_string(lab.path("audit"))?;
+        assert_eq!(sent.lines().count(), 5 + 1 + 4);
+        assert_eq!(lab.compare(&["audit"]), Ok((1, 6, 1)));
+        Ok(())
+    }
+
+    /// While the outside takes nothing the lines wait, and it is said once.
+    #[test]
+    fn what_the_outside_does_not_take_waits_for_it() {
+        let lab = Lab::new();
+        let folder = PathBuf::from(lab.path("later"));
+        let mut trail = Trail::new(&lab.store, Some(Outside::File(folder.join("audit"))));
+        lab.write(3);
+        let sent = std::cell::Cell::new(0);
+        let told = || sent.set(sent.get() + 1);
+        for _ in 0..2 {
+            assert!(!trail.pass(told));
+            assert!(
+                trail
+                    .failure
+                    .as_ref()
+                    .unwrap()
+                    .contains("cannot be sent out")
+            );
+        }
+        assert_eq!((sent.get(), lab.store.audit_head().unwrap().sent), (0, 0));
+        // They are in the chain all the same.
+        assert_eq!(lab.chain(), Ok(3));
+        std::fs::create_dir(&folder).unwrap();
+        trail.pass(told);
+        assert_eq!((sent.get(), &trail.failure), (1, &None));
+        assert_eq!(lab.compare(&["later/audit"]), Ok((1, 3, 0)));
+    }
+
+    /// The file is moved by whoever rotates it, and the next lines are in a
+    /// new one. All of them, or the last, can be compared; with one out of
+    /// the middle, it is said.
+    #[test]
+    fn a_file_that_is_moved_is_followed_by_another() {
+        let lab = Lab::new();
+        for name in ["audit.1", "audit.2", "audit.3"] {
+            lab.send(2);
+            std::fs::rename(lab.path("audit"), lab.path(name)).unwrap();
+        }
+        let all = ["audit.1", "audit.2", "audit.3"];
+        assert_eq!(lab.compare(&all), Ok((1, 6, 0)));
+        assert_eq!(lab.compare(&all[2..]), Ok((5, 6, 0)));
+        let why = lab.broken(&["audit.1", "audit.3"]);
+        assert_eq!(why, "line 3 is not in the files, and 5 is");
+        let unread = |files: &[&str]| matches!(lab.compare(files), Err(Unverified::Unread(_)));
+        assert!(unread(&["audit.4"]));
+        std::fs::write(lab.path("empty"), "nothing of ours\n").unwrap();
+        assert!(unread(&["empty"]));
+    }
+
+    /// Without a key, who can write the table can make a chain that fits.
+    /// The lines that were sent out say it is another.
+    #[test]
+    fn a_chain_that_fits_and_is_another_is_found_with_the_file() {
+        let lab = Lab::new();
+        lab.send(6);
+        // The end cut, and where the chain ends written to match.
+        lab.sql(
+            "DELETE FROM audit WHERE place > 4; UPDATE audit_chain \
+             SET place = 4, hash = (SELECT hash FROM audit WHERE audit.place = 4)",
+        );
+        assert_eq!(lab.chain(), Ok(4));
+        assert_eq!(
+            lab.broken(&["audit"]),
+            "line 5 was sent out and is not in the catalogue"
+        );
+        // The server finds it too, the next time it sends something.
+        let mut trail = lab.trail();
+        trail.pass(|| ());
+        assert!(trail.failure.unwrap().contains("somebody cut it"));
+
+        // The second line changed, and all the hashes made again.
+        let lab = Lab::new();
+        lab.send(6);
+        let mut line = lab.store.audit_chained((1, i64::MAX), 1).unwrap().remove(0);
+        line.audited.line.outcome = Some("success".to_owned());
+        let hash = AuditKey::default().line(line.number, &line.tenant, &line.audited);
+        let hash: String = hash.unwrap().iter().map(|b| format!("{b:02x}")).collect();
+        lab.sql(&format!(
+            "UPDATE audit SET outcome = 'success', line_hash = decode('{hash}', 'hex') \
+             WHERE place = 2; \
+             UPDATE audit SET place = NULL, hash = NULL; \
+             UPDATE audit_chain SET place = 0, hash = decode(repeat('00', 32), 'hex')"
+        ));
+        assert_eq!(lab.store.chain_audit(100), Ok(6));
+        assert_eq!(lab.chain(), Ok(6));
+        let why = lab.broken(&["audit"]);
+        assert!(
+            why.starts_with("line 2 is not the one that was sent out"),
+            "{why}"
+        );
+    }
+
+    /// More lines than one piece has, in the catalogue and in the file.
+    #[test]
+    fn a_long_trail_is_read_in_pieces() {
+        let lab = Lab::new();
+        for _ in 0..9 {
+            lab.write(250);
+        }
+        let mut trail = lab.trail();
+        while trail.pass(|| ()) {}
+        assert_eq!(trail.failure, None);
+        assert_eq!(lab.chain(), Ok(2250));
+        assert_eq!(lab.compare(&["audit"]), Ok((1, 2250, 0)));
+    }
+}

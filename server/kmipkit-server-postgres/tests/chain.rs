@@ -35,7 +35,8 @@ fn with_key(catalogue: &TestCatalogue, key: &AuditKey) -> PostgresConfig {
 #[test]
 fn whoever_writes_in_the_table_is_found() {
     // Constraints stop honest programs, and not who owns the table.
-    let open = "DROP INDEX audit_place; ALTER TABLE audit DROP CONSTRAINT audit_chained; ";
+    let open = "DROP INDEX audit_place; ALTER TABLE audit DROP CONSTRAINT audit_chained; \
+                ALTER TABLE audit ALTER COLUMN seq DROP IDENTITY; ";
     let copy = "INSERT INTO audit (seq, at, tenant, request, operation, line_hash, place, hash) \
                 OVERRIDING SYSTEM VALUE \
                 SELECT 100, at, tenant, request, operation, line_hash";

@@ -702,6 +702,173 @@ fn a_key_is_created_and_destroyed_and_the_catalogue_says_so_after_a_restart() {
     assert!(!log.lines().any(|line| line.starts_with("ERROR")), "{log}");
 }
 
+/// `audit verify`: what it ends with, and all it says.
+fn audit_verify(folder: &Folder, configuration: &str, sent: &[&str]) -> (Option<i32>, String) {
+    folder.write("server.yaml", configuration, 0o644);
+    let mut verify = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
+    verify.args(["audit", "verify"]);
+    verify.arg(folder.path.join("server.yaml"));
+    verify.args(sent.iter().map(|name| folder.path.join(name)));
+    let output = verify.output().unwrap();
+    let said = [output.stdout, output.stderr].concat();
+    (output.status.code(), String::from_utf8(said).unwrap())
+}
+
+/// With a key and a file, as an auditor finds them: the server running, then
+/// stopped, then with a line changed by whoever has the database.
+#[test]
+fn the_audit_trail_is_checked_by_its_command() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let key = "5e".repeat(32);
+    folder.write("audit.key", &format!("{key}\n"), 0o600);
+    let served = folder.served(&catalogue);
+    let configuration = format!("{served}audit:\n  key_file: audit.key\n  send_to: audit.jsonl\n");
+    let (server, said, mut log, port) = folder.start(&configuration);
+    let mut client = connect(&folder, port);
+    let key_made = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
+    let id = key_made
+        .cryptographic_usage_mask(CryptographicUsageMask::ENCRYPT)
+        .send()
+        .unwrap()
+        .unique_identifier;
+    let (code, checked) = audit_verify(&folder, &configuration, &[]);
+    assert_eq!(code, Some(0), "{checked}");
+    assert!(checked.contains("the chain fits: "), "{checked}");
+    client.destroy(id).send().unwrap();
+    stop(server, said, &mut log);
+
+    // The file is of the server's user alone, and has every line: what the
+    // last request wrote too.
+    let sent = folder.path.join("audit.jsonl");
+    let mode = std::fs::metadata(&sent).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let (code, checked) = audit_verify(&folder, &configuration, &["audit.jsonl"]);
+    assert_eq!(code, Some(0), "{checked}");
+    // Discover Versions, and two of each.
+    assert!(checked.contains("fits: lines 1 to 5,"), "{checked}");
+    assert!(checked.contains("0 more lines wait"), "{checked}");
+    assert!(!checked.contains("it has no key"), "{checked}");
+    let sent = std::fs::read_to_string(&sent).unwrap();
+    log.push_str(&(sent + &checked));
+    assert!(!log.contains(&key), "{log}");
+
+    let mut sql = catalogue.client();
+    sql.batch_execute("UPDATE audit SET client = 'app' WHERE place = 3")
+        .unwrap();
+    let (code, checked) = audit_verify(&folder, &configuration, &["audit.jsonl"]);
+    assert_eq!(code, Some(3), "{checked}");
+    assert!(checked.contains("BROKEN: line 3 was changed"), "{checked}");
+
+    // Another key, no file, no catalogue: nobody can say. And a mistake in
+    // the settings is one.
+    let unread = |configuration: &str, sent: &[&str]| {
+        let (code, checked) = audit_verify(&folder, configuration, sent);
+        assert_eq!(code, Some(4), "{checked}");
+        assert!(checked.contains("not checked: "), "{checked}");
+    };
+    unread(&served, &[]);
+    unread(&folder.configuration(), &[]);
+    let (code, _) = audit_verify(&folder, "catalogue: 1\n", &[]);
+    assert_eq!(code, Some(1));
+    sql.batch_execute("UPDATE audit SET client = 'lab' WHERE place = 3")
+        .unwrap();
+    unread(&configuration, &["nothing.jsonl"]);
+}
+
+/// While the audit trail cannot be sent out the server goes on and says so,
+/// or performs nothing if the file says it.
+#[test]
+fn an_audit_that_cannot_be_sent_is_said_or_stops_the_server_from_performing() {
+    let create = |client: &mut Client| {
+        let key = client.create_symmetric_key(CryptographicAlgorithm::Aes, 256);
+        let key = key.cryptographic_usage_mask(CryptographicUsageMask::ENCRYPT);
+        key.send().err().and_then(|error| refused::<()>(Err(error)))
+    };
+    for limit in ["", "  refuse_after_seconds: 1\n"] {
+        let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+        let configuration = folder.served(&catalogue);
+        let configuration = format!("{configuration}audit:\n  send_to: away/audit\n{limit}");
+        let (server, said, mut log, port) = folder.start(&configuration);
+        let mut client = connect(&folder, port);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let answer = create(&mut client);
+        match limit {
+            "" => assert_eq!(answer, None),
+            _ => {
+                assert_eq!(answer, Some(ResultReason::GeneralFailure));
+                // What the server says of itself is still answered.
+                let query = client.query([QueryFunction::QueryOperations]).send();
+                assert!(query.is_ok());
+                std::fs::create_dir(folder.path.join("away")).unwrap();
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while create(&mut client).is_some() {
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "it does not perform again"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        stop(server, said, &mut log);
+        let waits = "ERROR the audit trail waits in the catalogue: it cannot be sent out";
+        assert_eq!(log.matches(waits).count(), 1, "{log}");
+        assert_eq!(log.contains("sent out again"), !limit.is_empty(), "{log}");
+    }
+}
+
+/// On the standard output there are the lines, and nothing else.
+#[test]
+fn the_audit_trail_goes_to_the_standard_output() {
+    let (folder, catalogue) = (Folder::new(), TestCatalogue::new());
+    let configuration = folder.served(&catalogue);
+    let configuration = format!("{configuration}audit:\n  send_to: stdout\n");
+    let mut command = folder.command("run", &configuration);
+    let sent = std::fs::File::create(folder.path.join("stdout")).unwrap();
+    command.stdout(sent);
+    let (server, said, mut log, port) = listening(command);
+    drop(connect(&folder, port));
+    stop(server, said, &mut log);
+    let (code, checked) = audit_verify(&folder, &configuration, &["stdout"]);
+    assert_eq!(code, Some(0), "{checked}");
+    assert!(checked.contains("fits: lines 1 to 1,"), "{checked}");
+    assert!(checked.contains("it has no key"), "{checked}");
+    assert!(!checked.contains("are not of the audit trail"), "{checked}");
+}
+
+#[test]
+fn the_audit_is_a_setting_like_any_other() {
+    let folder = Folder::new();
+    let valid = folder.configuration();
+    folder.write("good.key", &"0b".repeat(32), 0o600);
+    folder.write("open.key", &"0b".repeat(32), 0o644);
+    folder.write("short.key", "a password", 0o600);
+    let with = |lines: &str| format!("{valid}audit:\n  {lines}\n");
+    assert_eq!(folder.validate(&with("key_file: good.key")), None);
+    let sent = "send_to: audit.jsonl\n  refuse_after_seconds: 60";
+    assert_eq!(folder.validate(&with(sent)), None);
+    for (lines, why) in [
+        ("key_file: open.key", "key_file: others than its owner"),
+        (
+            "key_file: short.key",
+            "key_file: it must hold 64 hexadecimal",
+        ),
+        ("key_file: none.key", "key_file: "),
+        ("send_to: \"\"", "send_to: is empty"),
+        (
+            "refuse_after_seconds: 60",
+            "refuse_after_seconds: needs send_to",
+        ),
+        (
+            "send_to: a\n  refuse_after_seconds: 0",
+            "refuse_after_seconds: must be a whole number",
+        ),
+        ("colour: blue", "colour: is not a setting"),
+    ] {
+        folder.refused(&with(lines), &format!("audit.{why}"));
+    }
+}
+
 /// A number of a key as a client may write it, with a zero byte before it.
 fn number(number: &openssl::bn::BigNumRef) -> Vec<u8> {
     [&[0][..], &number.to_vec()].concat()
@@ -1768,6 +1935,8 @@ fn anything_else_on_the_command_line_is_how_to_use_it() {
         vec!["lab", "lab.yaml"],
         vec!["health"],
         vec!["check-plugin"],
+        vec!["audit", "verify"],
+        vec!["audit", "a.yaml"],
     ] {
         let server = Command::new(env!("CARGO_BIN_EXE_kmipkit-server"));
         let output = { server }.args(&arguments).output().unwrap();
