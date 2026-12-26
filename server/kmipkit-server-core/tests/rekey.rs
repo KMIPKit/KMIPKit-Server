@@ -181,7 +181,7 @@ fn a_new_key_takes_the_attributes_and_the_names_of_the_old_one_in_every_version(
         assert_eq!(of(&was, LinkType::ReplacedObjectLink), None);
         // And it is another key.
         assert_ne!(lab.get(version, &new, None).unwrap(), first);
-        assert_eq!(lab.locate(version, vec![name("a")]), [new.clone()]);
+        assert_eq!(lab.locate(version, vec![name("a")]), [new.as_str()]);
         lab.change(&new, no_names()).unwrap();
     }
     lab.settled();

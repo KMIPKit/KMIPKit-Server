@@ -341,7 +341,7 @@ pub fn a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(lab: &Lab) {
                 assert_eq!(lab.stored(old), *before, "{call}: {why}");
             }
             for (old, name) in olds.iter().zip(names) {
-                assert_eq!(has(name), [old.clone()], "{call}: {why}");
+                assert_eq!(has(name), [old.as_str()], "{call}: {why}");
             }
             assert_eq!(lab.objects().len(), objects, "{call}: {why}");
         };
@@ -369,7 +369,7 @@ pub fn a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(lab: &Lab) {
         assert_eq!(lab.objects().len(), objects + olds.len());
         assert_eq!(lab.keys().len(), keys + 1);
         assert_eq!(lab.state(&new), State::Active);
-        assert_eq!(has(&name), [new.clone()]);
+        assert_eq!(has(&name), [new.as_str()]);
         for old in &olds {
             assert_eq!(lab.state(old), State::Active);
         }
@@ -383,7 +383,7 @@ pub fn a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(lab: &Lab) {
         let (objects, keys) = (lab.objects().len(), lab.keys().len());
         let as_it_was = |why: &str| {
             assert_eq!(lab.stored(&new), before, "{call}: {why}");
-            assert_eq!(has(&name), [new.clone()], "{call}: {why}");
+            assert_eq!(has(&name), [new.as_str()], "{call}: {why}");
             assert_eq!(lab.objects().len(), objects, "{call}: {why}");
         };
         let mut cuts = vec![(call, Cut::Refused(ErrorKind::NoSpace))];
@@ -413,14 +413,14 @@ pub fn a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(lab: &Lab) {
         lab.store.lose_the_answer_at(writes);
         let last = again(lab, &new).unwrap();
         lab.store.fail_at(0);
-        assert_eq!(has(&name), [last.clone()]);
+        assert_eq!(has(&name), [last.as_str()]);
         // Not saved, and the catalogue gone: the task undoes the new key.
         lab.store.fail_at(writes);
         lab.store.and_go_away();
         assert_eq!(again(lab, &last), Err(ResultReason::GeneralFailure));
         lab.store.away(false);
         lab.store.fail_at(0);
-        assert_eq!(has(&name), [last.clone()]);
+        assert_eq!(has(&name), [last.as_str()]);
         assert_eq!(lab.keys().len(), keys + 2);
         lab.pass();
         assert_eq!(lab.keys().len(), keys + 1);
