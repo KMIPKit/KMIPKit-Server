@@ -9,6 +9,7 @@
 //! answers, and no error holds the password, a reference of a key or a
 //! value of a row.
 
+mod chain;
 mod config;
 mod schema;
 mod sql;

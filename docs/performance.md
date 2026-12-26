@@ -51,6 +51,39 @@ backend and commits its result ([`journal.md`](journal.md)).
   first column 53 273 lines of *Get* took 34 288 commits, most of them
   with one client, and in the second 42 227 took 15 784.
 
+## The chain of the audit trail
+
+Measured on 2026-12-26, on the same laptop: the server before the chain
+([decision 0063](decisions/0063-the-chain-of-the-audit-trail.md)) and with it,
+in turns, three times each, 4 seconds each time, with
+`catalogue.idle_connections: 32`. Each number is the middle one of the three.
+**The same program gave numbers up to a fifth apart from one time to the next**,
+so only the first and the last row say something.
+
+| Operation | At once | Before | With the chain |
+|---|---:|---:|---:|
+| *Encrypt*, 64 bytes | 1 | 436/s, 2.22 ms | 385/s, 2.57 ms |
+| *Create* of an AES-256 key | 1 | 94/s, 10.49 ms | 92/s, 10.73 ms |
+| *Get*, with a pool | 1 | 268/s | 249/s |
+| *Get*, with a pool | 4 | 753/s | 714/s |
+| *Get*, with a pool | 16 | 1176/s | 1785/s |
+
+- **A request takes about a third of a millisecond more.** The number and the time
+  of a line are asked of PostgreSQL before it is written, because they are in its
+  hash. The hash itself is not seen.
+- **With many clients at once it is faster than before**: the lines that go in a
+  group are written with one statement, and were written with one each.
+- No request waits for the chain. The task that gives the lines their places kept
+  up with all of these.
+
+With 300 000 lines that were in the catalogue before the chain, and no key:
+
+| What | Time |
+|---|---:|
+| The schema change, which makes the hash of each, when the server starts | 7.3 s |
+| Giving them their places, with the server attending | 7.4 s |
+| `kmipkit-server audit verify` | 1.0 s, with 15 MB of memory |
+
 ## What was not measured
 
 - *Encrypt* with several clients at once: `kmipkit-bench` does not. It
@@ -60,6 +93,8 @@ backend and commits its result ([`journal.md`](journal.md)).
   other.
 - A batch of 100, which the tool tries and the server refuses
   (`limits.max_batch_items` is 64).
+- The chain with a key, and the audit trail sent out, which is done by a task
+  apart from the requests.
 - Anything on machines apart, or for longer than some seconds.
 
 ## To measure it again

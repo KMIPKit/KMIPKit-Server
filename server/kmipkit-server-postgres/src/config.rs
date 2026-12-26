@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use kmipkit::Secret;
 use kmipkit_server_core::store::StoreError;
+use kmipkit_server_core::store::chain::AuditKey;
 use openssl::ssl::{SslConnector, SslMethod, SslVersion};
 use postgres::Client;
 use postgres::config::SslMode;
@@ -46,6 +47,9 @@ pub struct PostgresConfig {
     /// How many connections stay open when nobody uses them. Four unless
     /// told.
     pub idle_connections: usize,
+    /// The key of the chain of the audit trail. None unless told. A
+    /// catalogue keeps for good the one it was first opened with, or none.
+    pub audit_key: AuditKey,
 }
 
 impl PostgresConfig {
@@ -67,6 +71,7 @@ impl PostgresConfig {
             connect_timeout: Duration::from_secs(10),
             statement_timeout: Duration::from_secs(30),
             idle_connections: 4,
+            audit_key: AuditKey::default(),
         }
     }
 

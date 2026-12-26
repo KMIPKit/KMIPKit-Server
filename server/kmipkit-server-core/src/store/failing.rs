@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use super::chain::{AuditHead, Chained};
 use super::{
     AuditLine, Audited, JournalEnd, JournalEntry, JournalId, JournalKind, Object, ObjectId, Search,
     Store, StoreError, Stored, Transaction,
@@ -84,15 +85,40 @@ impl FailingStore {
     }
 }
 
+impl FailingStore {
+    /// The catalogue, unless it is away.
+    fn there(&self) -> Result<&dyn Store, StoreError> {
+        match self.away.load(Ordering::SeqCst) {
+            true => Err(StoreError::Unavailable("away on purpose".to_owned())),
+            false => Ok(&*self.inner),
+        }
+    }
+}
+
 impl Store for FailingStore {
     fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError> {
-        if self.away.load(Ordering::SeqCst) {
-            return Err(StoreError::Unavailable("away on purpose".to_owned()));
-        }
         Ok(Box::new(FailingTransaction {
             store: self,
-            inner: Some(self.inner.begin()?),
+            inner: Some(self.there()?.begin()?),
         }))
+    }
+
+    // The chain is not of any request: its writes are not counted.
+
+    fn chain_audit(&self, most: u32) -> Result<u32, StoreError> {
+        self.there()?.chain_audit(most)
+    }
+
+    fn audit_head(&self) -> Result<AuditHead, StoreError> {
+        self.there()?.audit_head()
+    }
+
+    fn audit_chained(&self, after: (u64, i64), most: u32) -> Result<Vec<Chained>, StoreError> {
+        self.there()?.audit_chained(after, most)
+    }
+
+    fn audit_sent(&self, place: u64) -> Result<(), StoreError> {
+        self.there()?.audit_sent(place)
     }
 }
 

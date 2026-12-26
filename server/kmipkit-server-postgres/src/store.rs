@@ -2,26 +2,31 @@
 //! docs/decisions/0010-postgresql-18-and-the-postgres-crate.md.
 
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use kmipkit::protocol::Enumerated;
 use kmipkit::spec::{Enumeration, State, Tag};
 use kmipkit_server_core::store::UNIQUE_NAME;
+use kmipkit_server_core::store::chain::{AuditHead, AuditKey, Chained};
 use kmipkit_server_core::store::{
     Attribute, AuditLine, Audited, JournalEnd, JournalEntry, JournalId, JournalKind, KeyClass,
-    KeyRef, Match, Object, ObjectId, RequestId, Search, SearchKey, Store, StoreError, Stored,
-    Transaction,
+    KeyRef, Match, Object, ObjectId, Search, SearchKey, Store, StoreError, Stored, Transaction,
 };
 use postgres::error::SqlState;
 use postgres::types::ToSql;
 use postgres::{Client, Row};
 
 use crate::config::{Connection, PostgresConfig, unavailable};
-use crate::{schema, sql};
+use crate::{chain, schema, sql};
 
 /// The longest identifier, tenant, owner, client, operation or name of an
 /// attribute, in bytes. They are in indexes, which refuse long texts.
 const MAX_NAME_BYTES: usize = 1024;
+
+/// The longest outcome of an audit line, in bytes: 64 KiB. Those of a
+/// request are a few words; that of a change of the configuration has what
+/// the operator wrote of a client.
+const MAX_OUTCOME_BYTES: usize = 64 << 10;
 
 /// The longest text or binary value, in bytes: 64 MiB. PostgreSQL holds
 /// more, and a KMIP message of that size is already past any limit a
@@ -41,6 +46,7 @@ pub struct PgStore {
     connection: Connection,
     idle: Mutex<Vec<Client>>,
     keep: usize,
+    audit_key: AuditKey,
 }
 
 impl PgStore {
@@ -62,15 +68,30 @@ impl PgStore {
         client
             .batch_execute("SET statement_timeout = 0")
             .map_err(unavailable)?;
-        schema::prepare(&mut client, &config.schema, plugin)?;
+        schema::prepare(&mut client, &config.schema, plugin, &config.audit_key)?;
         client
             .batch_execute("RESET statement_timeout")
             .map_err(unavailable)?;
-        Ok(PgStore {
+        Ok(PgStore::on(connection, client, config))
+    }
+
+    /// Opens a catalogue to look at it, as `audit verify` does: nothing is
+    /// made and nothing is changed, so a role that may only read is enough.
+    /// It refuses one whose schema is not exactly that of this program.
+    pub fn look(config: &PostgresConfig) -> Result<PgStore, StoreError> {
+        let connection = config.connection()?;
+        let mut client = connection.connect()?;
+        schema::look(&mut client, &config.audit_key)?;
+        Ok(PgStore::on(connection, client, config))
+    }
+
+    fn on(connection: Connection, client: Client, config: &PostgresConfig) -> PgStore {
+        PgStore {
             connection,
             idle: Mutex::new(vec![client]),
             keep: config.idle_connections,
-        })
+            audit_key: config.audit_key.clone(),
+        }
     }
 
     fn idle(&self) -> std::sync::MutexGuard<'_, Vec<Client>> {
@@ -83,10 +104,9 @@ impl PgStore {
             idle.push(client);
         }
     }
-}
 
-impl Store for PgStore {
-    fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError> {
+    /// A transaction that starts with this statement.
+    fn started(&self, begin: &str) -> Result<PgTransaction<'_>, StoreError> {
         // A connection that was idle may have died meanwhile (the database
         // restarted): it is dropped and the next one tried. A new one that
         // fails is the answer.
@@ -97,22 +117,56 @@ impl Store for PgStore {
                 Some(client) => client,
                 None => self.connection.connect()?,
             };
-            match client.batch_execute(sql::BEGIN) {
+            match client.batch_execute(begin) {
                 Ok(()) => {
-                    return Ok(Box::new(PgTransaction {
+                    return Ok(PgTransaction {
                         store: self,
                         client: Some(client),
                         failed: false,
-                    }));
+                    });
                 }
                 Err(error) if fresh => return Err(unavailable(error)),
                 Err(_) => {}
             }
         }
     }
+
+    /// One step on the chain of the audit trail, in a transaction of its own.
+    fn chain<T>(
+        &self,
+        work: impl FnOnce(&mut Client) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut transaction = Box::new(self.started(sql::BEGIN_CHAIN)?);
+        let done = transaction.step(work)?;
+        transaction.commit()?;
+        Ok(done)
+    }
 }
 
-/// One transaction of PostgreSQL, at the level `SERIALIZABLE`.
+impl Store for PgStore {
+    fn begin(&self) -> Result<Box<dyn Transaction + '_>, StoreError> {
+        Ok(Box::new(self.started(sql::BEGIN)?))
+    }
+
+    fn chain_audit(&self, most: u32) -> Result<u32, StoreError> {
+        self.chain(|client| chain::place(client, &self.audit_key, most))
+    }
+
+    fn audit_head(&self) -> Result<AuditHead, StoreError> {
+        self.chain(chain::head)
+    }
+
+    fn audit_chained(&self, after: (u64, i64), most: u32) -> Result<Vec<Chained>, StoreError> {
+        self.chain(|client| chain::chained(client, after, most))
+    }
+
+    fn audit_sent(&self, place: u64) -> Result<(), StoreError> {
+        self.chain(|client| chain::sent(client, place))
+    }
+}
+
+/// One transaction of PostgreSQL, at the level `SERIALIZABLE` unless it is of
+/// the chain of the audit trail.
 struct PgTransaction<'a> {
     store: &'a PgStore,
     /// `None` once committed.
@@ -406,6 +460,7 @@ impl Transaction for PgTransaction<'_> {
     }
 
     fn audit(&mut self, tenant: &str, lines: &[AuditLine]) -> Result<(), StoreError> {
+        let key = &self.store.audit_key;
         self.step(|client| {
             name("the tenant", tenant)?;
             for line in lines {
@@ -420,27 +475,10 @@ impl Transaction for PgTransaction<'_> {
                     name("the identifier of the object", &object.0)?;
                 }
                 if let Some(outcome) = &line.outcome {
-                    text("the outcome of an audit line", outcome)?;
+                    within("the outcome of an audit line", outcome, MAX_OUTCOME_BYTES)?;
                 }
             }
-            for line in lines {
-                let object = line.object.as_ref().map(|object| &object.0);
-                let request: &[u8] = &line.request.0;
-                let added = client.execute(
-                    sql::INSERT_AUDIT,
-                    &[
-                        &tenant,
-                        &request,
-                        &line.client,
-                        &line.operation,
-                        &object,
-                        &line.outcome,
-                        &line.user,
-                    ],
-                );
-                added.map_err(error)?;
-            }
-            Ok(())
+            chain::add(client, key, tenant, lines)
         })
     }
 
@@ -451,22 +489,7 @@ impl Transaction for PgTransaction<'_> {
     ) -> Result<Vec<Audited>, StoreError> {
         self.step(|client| {
             let rows = client.query(sql::SELECT_AUDIT, &[&tenant, &object.0]);
-            let audited = |row: &Row| {
-                let request: Vec<u8> = get(row, 1)?;
-                let request = <[u8; 16]>::try_from(request).map_err(|_| shape())?;
-                Ok(Audited {
-                    at: get::<SystemTime>(row, 0)?,
-                    line: AuditLine {
-                        request: RequestId(request),
-                        client: get(row, 2)?,
-                        operation: get(row, 3)?,
-                        object: get::<Option<String>>(row, 4)?.map(ObjectId),
-                        outcome: get(row, 5)?,
-                        user: get(row, 6)?,
-                    },
-                })
-            };
-            rows.map_err(error)?.iter().map(audited).collect()
+            rows.map_err(error)?.iter().map(chain::audited).collect()
         })
     }
 
@@ -785,9 +808,14 @@ fn name(what: &str, value: &str) -> Result<(), StoreError> {
     if value.is_empty() {
         return Err(StoreError::Invalid(format!("{what} is empty")));
     }
-    if value.len() > MAX_NAME_BYTES {
+    within(what, value, MAX_NAME_BYTES)
+}
+
+/// A text of so many bytes at most.
+fn within(what: &str, value: &str, most: usize) -> Result<(), StoreError> {
+    if value.len() > most {
         return Err(StoreError::Invalid(format!(
-            "{what} has {} bytes: at most {MAX_NAME_BYTES}",
+            "{what} has {} bytes: at most {most}",
             value.len()
         )));
     }
@@ -849,16 +877,19 @@ fn unknown(what: &str) -> StoreError {
 
 // --- What comes out -------------------------------------------------------------
 
-fn get<'a, T: postgres::types::FromSql<'a>>(row: &'a Row, column: usize) -> Result<T, StoreError> {
+pub(crate) fn get<'a, T: postgres::types::FromSql<'a>>(
+    row: &'a Row,
+    column: usize,
+) -> Result<T, StoreError> {
     row.try_get(column).map_err(|_| shape())
 }
 
 /// A row that is not as this package writes them.
-fn shape() -> StoreError {
+pub(crate) fn shape() -> StoreError {
     StoreError::Unavailable("a row of the catalogue is not as this program writes them".to_owned())
 }
 
-fn unsigned(number: i64) -> Result<u64, StoreError> {
+pub(crate) fn unsigned(number: i64) -> Result<u64, StoreError> {
     u64::try_from(number).map_err(|_| shape())
 }
 
@@ -921,7 +952,7 @@ fn journal_entry(row: &Row) -> Result<JournalEntry, StoreError> {
 // --- Errors ---------------------------------------------------------------------
 
 /// An error of PostgreSQL, as the core understands it.
-fn error(failure: postgres::Error) -> StoreError {
+pub(crate) fn error(failure: postgres::Error) -> StoreError {
     let Some(database) = failure.as_db_error() else {
         return unavailable(failure);
     };

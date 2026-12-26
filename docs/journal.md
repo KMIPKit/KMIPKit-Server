@@ -376,6 +376,8 @@ Every call to the plugin goes through `Gate`:
   ([decision 0028](decisions/0028-a-key-that-is-not-active.md)). Never the message of an error, a value or a reference: what the backend
   said is in the row of the journal
   (`what_a_backend_says_is_not_in_the_audit_trail`).
+- **Each line has its place in a chain of hashes**, about a second after it
+  is saved, and may be sent out of the catalogue: [`audit.md`](audit.md).
 - A request the door refuses whole, because it cannot be read, is in the
   log of the server and not in the audit trail: it has no client's item
   to audit.

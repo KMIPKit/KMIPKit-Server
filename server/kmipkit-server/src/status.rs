@@ -20,6 +20,7 @@ pub fn text(
     catalogue: Result<(), String>,
     backend: &Health,
     configuration: Option<String>,
+    (audit, audit_stops): (Option<String>, bool),
 ) -> String {
     let (mut cannot, mut degraded) = (Vec::new(), Vec::new());
     if let Err(why) = catalogue {
@@ -38,6 +39,11 @@ pub fn text(
     };
     if let Some(why) = configuration {
         degraded.push(format!("the configuration was not read again: {why}"));
+    }
+    match audit.map(|why| format!("the audit trail waits in the catalogue: {why}")) {
+        Some(why) if audit_stops => cannot.push(why),
+        None if audit_stops => cannot.push("the audit trail is not sent out".to_owned()),
+        why => degraded.extend(why),
     }
     let serves = match cannot.is_empty() {
         true => CAN_SERVE.to_owned(),
@@ -137,21 +143,38 @@ mod tests {
 
     #[test]
     fn it_says_whether_it_can_serve_and_what_is_degraded() {
-        let well = text(Ok(()), &Health::Ok, None);
+        let well = text(Ok(()), &Health::Ok, None, (None, false));
         assert_eq!(well, "alive\ncan serve\nnothing is degraded\nbackend: ok\n");
-        let said = text(Ok(()), &Health::Ok, Some("a.yaml: wrong\nalive".to_owned()));
+        let said = text(
+            Ok(()),
+            &Health::Ok,
+            Some("a.yaml: wrong\nalive".to_owned()),
+            (None, false),
+        );
         assert!(said.starts_with(
             "alive\ncan serve\ndegraded: the configuration was not read again: a.yaml: wrong alive\n"
         ));
         let slow = Health::Degraded("slow".to_owned());
-        let said = text(Ok(()), &slow, None);
+        let said = text(Ok(()), &slow, None, (None, false));
         assert!(
             said.ends_with("can serve\ndegraded: the backend: slow\nbackend: degraded: slow\n")
         );
         let down = Health::Down("no token".to_owned());
-        let said = text(Err("not available".to_owned()), &down, None);
+        let said = text(Err("not available".to_owned()), &down, None, (None, false));
         assert!(said.contains(
             "\ncannot serve: the catalogue: not available; the backend is down: no token\n"
         ));
+        let full = || Some("the disk is full".to_owned());
+        let waits = "the audit trail waits in the catalogue: the disk is full";
+        let said = text(Ok(()), &Health::Ok, None, (full(), false));
+        assert!(
+            said.contains(&format!("can serve\ndegraded: {waits}\n")),
+            "{said}"
+        );
+        let said = text(Ok(()), &Health::Ok, None, (full(), true));
+        assert!(
+            said.contains(&format!("\ncannot serve: {waits}\n")),
+            "{said}"
+        );
     }
 }

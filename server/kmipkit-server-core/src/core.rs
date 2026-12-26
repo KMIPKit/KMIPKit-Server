@@ -110,6 +110,10 @@ pub struct Settings {
     /// Whether a signature with SHA-1 is verified. It is never made. True:
     /// NIST SP 800-131A Rev. 2, section 9, allows it for "legacy use".
     pub verify_sha1: bool,
+    /// For how long the audit trail may fail to be sent out of the
+    /// catalogue ([`Core::audit_is_sent`]) before the server performs
+    /// nothing more. `None`, for ever: the server says so and goes on.
+    pub audit_refuse_after: Option<Duration>,
 }
 
 impl Default for Settings {
@@ -129,6 +133,7 @@ impl Default for Settings {
             streams_per_client: 16,
             rsa_most_bits: 4096,
             verify_sha1: true,
+            audit_refuse_after: None,
         }
     }
 }
@@ -151,6 +156,8 @@ pub struct Core {
     trail: trail::Trail,
     /// How the backend was when the task last asked it.
     health: Mutex<Health>,
+    /// When the audit trail was last sent out.
+    audit_sent: Mutex<Instant>,
 }
 
 impl Core {
@@ -219,7 +226,26 @@ impl Core {
             streams: Mutex::default(),
             trail: trail::Trail::default(),
             health: Mutex::new(Health::Ok),
+            audit_sent: Mutex::new(Instant::now()),
         }
+    }
+
+    /// Told by the task that sends the audit trail out, each time it did.
+    pub fn audit_is_sent(&self) {
+        *self
+            .audit_sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// Whether it has not been sent for longer than the operator allows.
+    pub fn audit_is_stuck(&self) -> bool {
+        let sent = self
+            .audit_sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let most = self.settings.audit_refuse_after;
+        most.is_some_and(|most| sent.elapsed() > most)
     }
 
     /// The plugin of the server.
@@ -501,6 +527,10 @@ impl Operations for Core {
     }
 
     fn perform(&self, call: &mut Call<'_>) -> Result<Vec<Ttlv>, Refusal> {
+        if self.audit_is_stuck() {
+            let why = "the audit trail is not being sent out, so nothing is performed";
+            return self.refuse(call, Refusal::new(ResultReason::GeneralFailure, why));
+        }
         match call.item.operation.known() {
             Some(Operation::Create) => self.create(call),
             Some(Operation::CreateKeyPair) => self.create_key_pair(call),

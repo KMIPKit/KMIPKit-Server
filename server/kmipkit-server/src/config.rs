@@ -14,10 +14,12 @@ use kmipkit_server_core::core;
 use kmipkit_server_core::door::{
     Clients, Enrolment, Limits, PasswordHash, Settings, WrittenPermissions,
 };
+use kmipkit_server_core::store::chain::AuditKey;
 use kmipkit_server_grpc::Socket;
 use kmipkit_server_postgres::PostgresConfig;
 use saphyr_parser::{Event, Parser, ScalarStyle};
 
+use crate::audit::Outside;
 use crate::lab::{self, Lab};
 use crate::program::Program;
 
@@ -31,6 +33,8 @@ pub struct Config {
     pub permissions: WrittenPermissions,
     /// Where the catalogue is.
     pub catalogue: PostgresConfig,
+    /// Where the audit trail is sent, if it is.
+    pub audit: Option<Outside>,
     /// The plugin of the server.
     pub plugin: Plugin,
     /// The times of a call to the plugin and of the journal.
@@ -95,6 +99,17 @@ pub fn load_plugin(path: &Path) -> Result<Plugin, String> {
     load_with(path, |file, folder| {
         let mut file = Section::of(String::new(), file)?;
         plugin(&mut file, folder, true)
+    })
+}
+
+/// Reads the blocks `catalogue` and `audit` of a file, and nothing else of
+/// it: who checks the audit trail needs no other secret of the server.
+pub fn load_catalogue(path: &Path) -> Result<PostgresConfig, String> {
+    load_with(path, |file, folder| {
+        let mut file = Section::of(String::new(), file)?;
+        let mut catalogue = catalogue(&mut file, folder)?;
+        catalogue.audit_key = audit(&mut file, folder)?.key;
+        Ok(catalogue)
     })
 }
 
@@ -249,6 +264,76 @@ fn plugin(file: &mut Section, folder: &Path, lab: bool) -> Result<Plugin, String
     })
 }
 
+/// The block `catalogue`.
+fn catalogue(file: &mut Section, folder: &Path) -> Result<PostgresConfig, String> {
+    let mut section = file.section("catalogue")?.ok_or("catalogue: is missing")?;
+    let password_file = section.file("password_file", folder)?;
+    let password = secret(&password_file).map_err(|why| section.wrong("password_file", &why))?;
+    let (host, database) = (section.required("host")?, section.required("database")?);
+    let mut catalogue = PostgresConfig::new(host, database, section.required("user")?, password);
+    if let Some(port) = section.number("port", u64::from(u16::MAX))? {
+        catalogue.port = port as u16;
+    }
+    if let Some(schema) = section.text("schema")? {
+        catalogue.schema = schema;
+    }
+    if let Some(ca_file) = section.text("ca_file")? {
+        catalogue.ca_file = Some(folder.join(ca_file));
+    }
+    if let Some(seconds) = section.number("connect_timeout_seconds", DAY)? {
+        catalogue.connect_timeout = Duration::from_secs(seconds);
+    }
+    if let Some(seconds) = section.number("statement_timeout_seconds", DAY)? {
+        catalogue.statement_timeout = Duration::from_secs(seconds);
+    }
+    if let Some(connections) = section.number("idle_connections", 1024)? {
+        catalogue.idle_connections = connections as usize;
+    }
+    section.end()?;
+    let checked = catalogue.check();
+    checked.map_err(|error| format!("catalogue: {error}"))?;
+    Ok(catalogue)
+}
+
+/// The block `audit`.
+struct Audit {
+    key: AuditKey,
+    send_to: Option<Outside>,
+    refuse_after: Option<Duration>,
+}
+
+fn audit(file: &mut Section, folder: &Path) -> Result<Audit, String> {
+    let mut audit = Audit {
+        key: AuditKey::default(),
+        send_to: None,
+        refuse_after: None,
+    };
+    let Some(mut section) = file.section("audit")? else {
+        return Ok(audit);
+    };
+    if section.has("key_file") {
+        let key = secret(&section.file("key_file", folder)?);
+        let key = key.map_err(|why| section.wrong("key_file", &why))?;
+        let why = "it must hold 64 hexadecimal digits, as openssl rand -hex 32 makes them";
+        audit.key = AuditKey::from_hex(&key).ok_or_else(|| section.wrong("key_file", why))?;
+    }
+    if let Some(place) = section.text("send_to")? {
+        audit.send_to = Some(match &*place {
+            "" => return Err(section.wrong("send_to", "is empty")),
+            "stdout" => Outside::Stdout,
+            file => Outside::File(folder.join(file)),
+        });
+    }
+    if let Some(seconds) = section.number("refuse_after_seconds", DAY)? {
+        if audit.send_to.is_none() {
+            return Err(section.wrong("refuse_after_seconds", "needs send_to"));
+        }
+        audit.refuse_after = Some(Duration::from_secs(seconds));
+    }
+    section.end()?;
+    Ok(audit)
+}
+
 fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
     let mut file = Section::of(String::new(), file)?;
 
@@ -391,34 +476,14 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         clients.deny(certificate);
     }
 
-    let mut section = file.section("catalogue")?.ok_or("catalogue: is missing")?;
-    let password_file = section.file("password_file", folder)?;
-    let password = secret(&password_file).map_err(|why| section.wrong("password_file", &why))?;
-    let (host, database) = (section.required("host")?, section.required("database")?);
-    let mut catalogue = PostgresConfig::new(host, database, section.required("user")?, password);
-    if let Some(port) = section.number("port", u64::from(u16::MAX))? {
-        catalogue.port = port as u16;
-    }
-    if let Some(schema) = section.text("schema")? {
-        catalogue.schema = schema;
-    }
-    if let Some(ca_file) = section.text("ca_file")? {
-        catalogue.ca_file = Some(folder.join(ca_file));
-    }
-    if let Some(seconds) = section.number("connect_timeout_seconds", DAY)? {
-        catalogue.connect_timeout = Duration::from_secs(seconds);
-    }
-    if let Some(seconds) = section.number("statement_timeout_seconds", DAY)? {
-        catalogue.statement_timeout = Duration::from_secs(seconds);
-    }
-    if let Some(connections) = section.number("idle_connections", 1024)? {
-        catalogue.idle_connections = connections as usize;
-    }
-    section.end()?;
-    let checked = catalogue.check();
-    checked.map_err(|error| format!("catalogue: {error}"))?;
+    let mut catalogue = catalogue(&mut file, folder)?;
+    let audit = audit(&mut file, folder)?;
+    catalogue.audit_key = audit.key;
 
-    let mut core = core::Settings::default();
+    let mut core = core::Settings {
+        audit_refuse_after: audit.refuse_after,
+        ..core::Settings::default()
+    };
     let plugin = plugin(&mut file, folder, lab)?;
     if let Some(timeout) = plugin.timeout {
         core.call_timeout = timeout;
@@ -507,6 +572,7 @@ fn read(file: Node, folder: &Path, lab: bool) -> Result<Config, String> {
         clients,
         permissions,
         catalogue,
+        audit: audit.send_to,
         plugin,
         core,
         status_socket,
