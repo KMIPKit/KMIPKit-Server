@@ -6,6 +6,9 @@
 -- label. NULL: it is the identifier.
 ALTER TABLE objects ADD COLUMN key_label text;
 
+-- To find the object of a key the backend has.
+CREATE INDEX objects_by_label ON objects (key_label) WHERE key_label IS NOT NULL;
+
 -- The same, of the key an operation is about.
 ALTER TABLE journal ADD COLUMN key_label text;
 

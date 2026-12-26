@@ -224,6 +224,13 @@ pub fn an_object_comes_back_as_it_went(opener: &Opener<'_>) {
         read(store.as_ref(), TENANT, &certificate.id).map(|stored| stored.object),
         Some(certificate)
     );
+    // By its label, which is its identifier only when it has no other.
+    let labelled = |tenant, label| change(store.as_ref(), |t| t.labelled(tenant, &id(label)));
+    let found = Ok(Some(id("certificate")));
+    assert_eq!(labelled(TENANT, "another name"), found);
+    assert_eq!(labelled(OTHER_TENANT, "another name"), Ok(None));
+    assert_eq!(labelled(TENANT, "certificate"), Ok(None));
+    assert_eq!(labelled(TENANT, &full.id.0), Ok(Some(full.id.clone())));
     assert_eq!(read(store.as_ref(), TENANT, &id("absent")), None);
 }
 
@@ -1352,10 +1359,13 @@ pub fn the_journal_has_one_operation_open_per_object(opener: &Opener<'_>) {
     let entry = entry.expect("the journal").expect("open");
     assert_eq!(Ok(entry.id), next);
     assert_eq!((entry.kind, entry.label()), (JournalKind::Replace, &label));
+    let labelled = || change(store.as_ref(), |t| t.labelled(TENANT, &label));
+    assert_eq!(labelled(), Ok(Some(object.clone())));
     change(store.as_ref(), |t| {
         t.journal_close(TENANT, entry.id, JournalEnd::Done, None)
     })
     .expect("ending it too");
+    assert_eq!(labelled(), Ok(None));
     // Ended once: whoever comes second is told.
     for end in [JournalEnd::Done, JournalEnd::Failed, JournalEnd::Undone] {
         assert_eq!(
@@ -1695,7 +1705,6 @@ pub fn the_objects_with_a_key_come_in_pages_and_their_keys_are_known(open: &Open
     known.sort_by_key(|key| key.0.len());
     assert_eq!(known, [asked[0].clone(), asked[3].clone()]);
     assert_eq!(store.known_keys(TENANT, &[]), Ok(Vec::new()));
-    let label = id("in the backend");
     change(store.as_ref(), |t| {
         for (key, of) in [(&asked[0], Some("b")), (&asked[3], Some("d"))] {
             assert_eq!(t.object_of_key(TENANT, key)?, of.map(id));
@@ -1703,21 +1712,7 @@ pub fn the_objects_with_a_key_come_in_pages_and_their_keys_are_known(open: &Open
         // Of nobody, and of another tenant.
         assert_eq!(t.object_of_key(TENANT, &asked[1])?, None);
         assert_eq!(t.object_of_key(TENANT, &asked[2])?, None);
-        assert_eq!(t.labelled(TENANT, &id("a"))?, Some(id("a")));
-        assert_eq!(t.labelled(TENANT, &id("e"))?, None);
-        assert_eq!(t.labelled(TENANT, &label)?, None);
-        let object = Object {
-            label: Some(label.clone()),
-            ..key("f")
-        };
-        t.insert_object(TENANT, &object)?;
-        assert_eq!(t.labelled(TENANT, &label)?, Some(id("f")));
-        // Its key is not called as it is.
-        assert_eq!(t.labelled(TENANT, &id("f"))?, None);
-        let making = id("being made");
         let minute = Duration::from_secs(60);
-        t.journal_open(TENANT, &id("g"), Some(&making), JournalKind::Import, minute)?;
-        assert_eq!(t.labelled(TENANT, &making)?, Some(id("g")));
         t.journal_open(TENANT, &id("h"), None, JournalKind::Create, minute)?;
         assert_eq!(t.labelled(TENANT, &id("h"))?, Some(id("h")));
         Ok(())

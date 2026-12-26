@@ -160,13 +160,14 @@ macro_rules! journal_entry {
 
 pub(crate) const JOURNAL_OPEN_ON: &str = journal_entry!("tenant = $1 AND object_id = $2");
 
+/// The object whose key has this label, or that an open operation is about.
+/// Without a label of its own, a key has the identifier of its object.
 pub(crate) const LABELLED: &str = "\
-    SELECT id FROM objects \
-        WHERE tenant = $1 AND (id = $2 AND key_label IS NULL OR key_label = $2) \
+    SELECT id FROM objects WHERE tenant = $1 \
+        AND (key_label = $2 OR (id = $2 AND key_label IS NULL)) \
     UNION ALL \
-    SELECT object_id FROM journal \
-        WHERE phase = 'open' AND tenant = $1 \
-            AND (object_id = $2 AND key_label IS NULL OR key_label = $2) \
+    SELECT object_id FROM journal WHERE tenant = $1 AND phase = 'open' \
+        AND (key_label = $2 OR (object_id = $2 AND key_label IS NULL)) \
     LIMIT 1";
 
 pub(crate) const OBJECT_OF_KEY: &str =

@@ -21,6 +21,12 @@ It says no more. Three things follow from it that no other operation has:
 - A replacement destroys a key and makes another under one identifier.
 
 No mandatory case of the OASIS profiles this server is played with uses them.
+Of the cases that do, played by hand: in KMIP 3.0 TC-IMPEXP-1 to 4 pass. In 2.0
+and 2.1 the same four carry the dates of a day in 2018, which no server answers;
+with the date of today they pass, but TC-IMPEXP-3 of 2.0, which has a *Short
+Unique Identifier* written in it. TC-IMPEXP-5 fails in the three: its *Export* is
+of a certificate this server registered, and a *Register* here does not give it a
+*Cryptographic Algorithm*.
 
 ## Decision
 
@@ -38,7 +44,9 @@ No mandatory case of the OASIS profiles this server is played with uses them.
    before the new one came: a cut between the two would leave neither.
 2. **Everything that says something of a key to the backend uses that label**:
    the uses of the key, *Get*, *Destroy* and *Obliterate*, the changes of state and
-   of attributes, and the task that settles the journal. The row of the journal has
+   of attributes, the task that settles the journal, and the comparison with the
+   backend ([decision 0064](0064-the-catalogue-and-the-backend-compared.md)), which
+   looks for the object of a key it does not know by that label. The row of the journal has
    both, the identifier and the label. A *Re-key* tells the backend nothing of the
    old key, and its new one has its identifier as its label. The audit trail says
    the identifier alone, which is the name a client knows.

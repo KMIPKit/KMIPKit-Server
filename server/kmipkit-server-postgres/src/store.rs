@@ -487,11 +487,9 @@ impl Transaction for PgTransaction<'_> {
 
     fn labelled(&mut self, tenant: &str, label: &ObjectId) -> Result<Option<ObjectId>, StoreError> {
         self.step(|client| {
-            text("the label of the key", &label.0)?;
+            text("a label", &label.0)?;
             let row = client.query_opt(sql::LABELLED, &[&tenant, &label.0]);
-            row.map_err(error)?
-                .map(|row| get(&row, 0).map(ObjectId))
-                .transpose()
+            Ok(row.map_err(error)?.map(|row| ObjectId(row.get(0))))
         })
     }
 

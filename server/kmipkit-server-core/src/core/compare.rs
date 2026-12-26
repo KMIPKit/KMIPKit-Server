@@ -542,8 +542,9 @@ impl Core {
         })
     }
 
-    /// One call of the comparison or of the adoption, again if the backend could not answer it.
-    /// The error is that it did not, or that the comparison is to stop.
+    /// One call of the comparison or of the adoption, again if the backend
+    /// could not answer it. The error is that it did not, or that it is to
+    /// stop.
     pub(super) fn ask<T>(
         &self,
         stop: &dyn Fn() -> bool,

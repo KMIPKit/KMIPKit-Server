@@ -210,7 +210,7 @@ fn the_lines_of_before_enter_the_chain() {
         let Err(StoreError::Invalid(why)) = PgStore::look(&config) else {
             panic!("it is not this program's yet");
         };
-        assert!(why.contains("lacks 2 schema changes"), "{why}");
+        assert!(why.contains("lacks 3 schema changes"), "{why}");
 
         let store = PgStore::open(&config, "software").unwrap();
         assert_eq!(store.audit_head().unwrap().waiting, 2503);

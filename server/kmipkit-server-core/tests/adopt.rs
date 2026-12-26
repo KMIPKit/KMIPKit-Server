@@ -372,8 +372,7 @@ fn thousands_of_keys_are_adopted() {
         stranger(&lab, &format!("key {number}"));
     }
     let start = Instant::now();
-    let mut n = 0;
-    lab.core.adopt(&asked(true), &|| false, &mut |_| { n += 1; if n % 500 == 0 { println!("{n} at {:?}", start.elapsed()); } }).unwrap();
+    assert_eq!(counts(adopted(&lab, &asked(true)).0), (0, 3000, 0));
     let took = start.elapsed();
     println!("3000 keys in {took:?}");
     let start = Instant::now();

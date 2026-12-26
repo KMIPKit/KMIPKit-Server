@@ -286,8 +286,8 @@ pub trait Transaction {
         object: &ObjectId,
     ) -> Result<Option<JournalEntry>, StoreError>;
 
-    /// The object whose key has this label in the backend, or on which an
-    /// operation is open whose key has it. One of them, if there are several.
+    /// The object whose key has this label in the backend
+    /// ([`Object::label`]), or that an open operation is about with it.
     fn labelled(&mut self, tenant: &str, label: &ObjectId) -> Result<Option<ObjectId>, StoreError>;
 
     /// The object of the tenant whose key has this reference. A key has one
