@@ -233,6 +233,10 @@ const RULES: &[Rule] = &[
     server(Tag::ShortUniqueIdentifier),
     server(Tag::State),
     server(Tag::UniqueIdentifier),
+    // What an Import says of a certificate (decision 0065).
+    server(Tag::X509CertificateIdentifier),
+    server(Tag::X509CertificateIssuer),
+    server(Tag::X509CertificateSubject),
     // Section 4.59: "as long as Get Usage Allocation has not been
     // performed": `change::not_used_yet`.
     once(Tag::UsageLimits).free(),
@@ -854,6 +858,7 @@ mod tests {
             class: None,
             format: None,
             public: None,
+            label: None,
             attributes: attributes
                 .iter()
                 .map(|given| kept(given).unwrap())

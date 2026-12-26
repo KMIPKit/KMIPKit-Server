@@ -630,3 +630,19 @@ released yet.
   - Schema change 5, made when the server starts: the lines that are there enter
     the chain. An older server does not open the catalogue after it.
   - The outcome of a line has 64 KiB at most. It had 64 MiB.
+- ***Import* and *Export*** (decision 0065), in KMIP 2.0, 2.1 and 3.0: an object
+  goes from one server to another with its identifier and all its attributes.
+  - *Import* takes the attributes as they come, those a server sets too, and
+    refuses what the object shows to be false, an object that is destroyed and a
+    key that is wrapped. An object may come *Deactivated* or *Compromised*, and is
+    used as such.
+  - *Replace Existing* puts the new object in the place of the old one, in any
+    state, and destroys its key. A cut leaves one or the other, whole.
+  - *Export* refuses what *Get* refuses. Of a destroyed object it gives the
+    attributes: an object that is destroyed keeps now the form of its key, without
+    the key.
+  - A client needs the new permissions `Import` and `Export`, and `Destroy` too to
+    replace what is not destroyed.
+  - The label of an imported key in the backend is one of the server and not the
+    identifier. Schema change 6, made when the server starts, adds the column. An
+    older server does not open the catalogue after it.

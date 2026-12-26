@@ -113,6 +113,13 @@ fn a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one() {
     makings::a_re_key_that_is_cut_leaves_the_old_key_or_the_new_one(&lab);
 }
 
+#[test]
+#[ignore = "needs a real plugin: KMIPKIT_TEST_PLUGIN and KMIPKIT_TEST_PLUGIN_SETTINGS"]
+fn an_import_that_is_cut_leaves_what_there_was_or_the_new_object() {
+    let (lab, _program) = real(Settings::default());
+    makings::an_import_that_is_cut_leaves_what_there_was_or_the_new_object(&lab);
+}
+
 /// Clients that do not stop, and the process of the plugin killed again and
 /// again under them, whatever it was doing.
 #[test]

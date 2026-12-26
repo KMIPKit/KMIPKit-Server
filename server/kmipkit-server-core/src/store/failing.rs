@@ -201,10 +201,12 @@ impl Transaction for FailingTransaction<'_> {
         &mut self,
         tenant: &str,
         object: &ObjectId,
+        label: Option<&ObjectId>,
         kind: JournalKind,
         deadline: Duration,
     ) -> Result<JournalId, StoreError> {
-        self.write()?.journal_open(tenant, object, kind, deadline)
+        self.write()?
+            .journal_open(tenant, object, label, kind, deadline)
     }
 
     fn journal_close(

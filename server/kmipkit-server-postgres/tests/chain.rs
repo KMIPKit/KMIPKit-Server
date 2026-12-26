@@ -199,7 +199,9 @@ fn the_lines_of_before_enter_the_chain() {
         let mut client = catalogue.client();
         let before = "DROP TABLE audit_chain; ALTER TABLE audit DROP COLUMN line_hash, \
                       DROP COLUMN place, DROP COLUMN hash; \
-                      DELETE FROM schema_migrations WHERE version = 5; \
+                      ALTER TABLE objects DROP COLUMN key_label; \
+                      ALTER TABLE journal DROP COLUMN key_label; \
+                      DELETE FROM schema_migrations WHERE version >= 5; \
                       INSERT INTO audit (tenant, request, operation) \
                       SELECT 'default', decode(repeat('0a', 16), 'hex'), 'Get' \
                       FROM generate_series(1, 2500)";
@@ -208,7 +210,7 @@ fn the_lines_of_before_enter_the_chain() {
         let Err(StoreError::Invalid(why)) = PgStore::look(&config) else {
             panic!("it is not this program's yet");
         };
-        assert!(why.contains("lacks 1 schema changes"), "{why}");
+        assert!(why.contains("lacks 2 schema changes"), "{why}");
 
         let store = PgStore::open(&config, "software").unwrap();
         assert_eq!(store.audit_head().unwrap().waiting, 2503);

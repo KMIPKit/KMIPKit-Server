@@ -26,7 +26,7 @@ What works today, in KMIP 2.0, 2.1 and 3.0:
 
 - *Discover Versions*, *Query*, *Interop* and *Log*;
 - *Create* of a symmetric key, *Create Key Pair*, *Re-key*, *Re-key Key Pair*,
-  *Register*, *Get*, *Activate*, *Revoke* and *Destroy*, and in KMIP 3.0 *Obliterate*;
+  *Register*, *Import*, *Export*, *Get*, *Activate*, *Revoke* and *Destroy*, and in KMIP 3.0 *Obliterate*;
 - *Locate*, *Check*, and *Get Attributes*, *Get Attribute List*, *Add*,
   *Modify*, *Set*, *Adjust* and *Delete Attribute*;
 - *Encrypt* and *Decrypt* with a symmetric key ([`crypt.md`](crypt.md));
@@ -327,6 +327,13 @@ or empty, unless a client must decrypt something with a key that was revoked:
 and how to find these uses in the audit trail. Take the permission out when
 the data has been encrypted again with a new key. A lab gives it to none of
 its clients.
+
+**`Import` and `Export` are permissions of their own**, and `Register` and `Get`
+do not bring them ([`objects.md`](objects.md)). Give `Import` only to a client
+that moves objects from another server: it chooses the identifier, the dates and
+the state of what it brings, so it can bring a key with a past that nobody here
+saw. The audit trail says *Import*. To replace an object that is not destroyed
+the client needs `Destroy` too.
 
 ***Obliterate* is given by name, as any other.** It removes an object for
 good, with its key and its attributes, in any state
