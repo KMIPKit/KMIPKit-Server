@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use kmipkit::protocol::credential::Credential;
 use kmipkit::protocol::message::{RequestBatchItem, RequestMessage, ResponseMessage};
 use kmipkit::spec::{
     BatchErrorContinuationOption, Enumeration, InteropFunction, Operation, QueryFunction,
@@ -20,8 +21,8 @@ use kmipkit::ttlv::{self, Ttlv};
 use kmipkit::{Client, Error, Version};
 use kmipkit_server_core::door::testing::{Authority, Identity};
 use kmipkit_server_core::door::{
-    Call, Clients, Door, Enrolment, Limits, NoOperations, Operations, Refusal, Settings,
-    WrittenPermissions,
+    Call, Clients, Door, Enrolment, Limits, NoOperations, Operations, PasswordHash, Refusal,
+    Settings, WrittenPermissions,
 };
 use openssl::ssl::{SslConnector, SslMethod, SslStream};
 use openssl::x509::X509;
@@ -145,6 +146,15 @@ impl Lab {
 
     /// A TLS connection with nothing of KMIP on it, or why there is none.
     fn connect(&self, identity: &Identity) -> Result<SslStream<TcpStream>, String> {
+        self.connect_from("127.0.0.1", identity)
+    }
+
+    /// The same, from this address of this machine and to it.
+    fn connect_from(
+        &self,
+        address: &str,
+        identity: &Identity,
+    ) -> Result<SslStream<TcpStream>, String> {
         let mut tls = SslConnector::builder(SslMethod::tls_client()).unwrap();
         let authority = X509::from_pem(&self.authority.pem()).unwrap();
         tls.cert_store_mut().add_cert(authority).unwrap();
@@ -152,7 +162,7 @@ impl Lab {
         tls.set_certificate(&certificate).unwrap();
         let key = openssl::pkey::PKey::private_key_from_pem(&identity.key_pem()).unwrap();
         tls.set_private_key(&key).unwrap();
-        let tcp = TcpStream::connect(("127.0.0.1", self.port)).map_err(|e| e.to_string())?;
+        let tcp = TcpStream::connect((address, self.port)).map_err(|e| e.to_string())?;
         tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let tls = tls.build().connect("localhost", tcp);
         tls.map_err(|error| error.to_string())
@@ -533,4 +543,102 @@ fn stopping_does_not_wait_longer_than_its_limit() {
     let took = lab.stop();
     assert!(took >= Duration::from_millis(200), "{took:?}");
     assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// The clients are others while the door is open: each connection of a
+/// certificate that is no longer the same client is closed, and no other.
+#[test]
+fn a_certificate_that_is_denied_loses_its_connections() {
+    let slow = Slow(Duration::from_millis(500));
+    let lab = Lab::start_with(Limits::default(), Box::new(slow));
+    let renewed = lab.authority.issue("app");
+    let query = request(Operation::Query);
+    let open = |identity: &Identity| {
+        let mut connection = lab.connect(identity).unwrap();
+        assert!(exchange(&mut connection, &query).is_some());
+        connection
+    };
+    let (mut stays, mut denied) = (open(&lab.lab), open(&lab.app));
+    let mut kept = open(&renewed);
+
+    // The same clients, with one certificate of `app` denied, and less for
+    // `lab` to do.
+    let fingerprint = |of: &Identity| Enrolment::fingerprint(&of.fingerprint()).unwrap();
+    let authorities = lab.authority.pem();
+    let clients = |name: &str| {
+        let mut clients = Clients::default();
+        clients.enrol(name, fingerprint(&lab.lab));
+        let like = Enrolment::issuer_and_subject_of(&lab.app.certificate_pem(), &authorities);
+        clients.enrol("app", like.unwrap());
+        clients.deny(fingerprint(&lab.app));
+        clients
+    };
+    let may = |name: &str, operations: &[Operation]| {
+        let mut permissions = WrittenPermissions::default();
+        permissions.allow(name, operations.to_vec());
+        permissions.allow("app", vec![Operation::Query]);
+        Box::new(permissions)
+    };
+    let less = may("lab", &[Operation::Query, Operation::Create]);
+    assert_eq!(lab.door.replace(clients("lab"), less), 1);
+    assert!(is_closed(&mut denied));
+    assert!(!lab.answers(&lab.app));
+    assert!(exchange(&mut kept, &query).is_some());
+    // The connection that stays has the new permissions.
+    let answer = exchange(&mut stays, &request(Operation::Interop)).unwrap();
+    assert_eq!(reason(&answer), Some(ResultReason::PermissionDenied));
+
+    // A request being performed when its certificate becomes another client:
+    // its answer is not sent.
+    stays.write_all(&request(Operation::Create)).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let same = may("another", &[Operation::Query]);
+    assert_eq!(lab.door.replace(clients("another"), same), 1);
+    assert!(read(&mut stays).is_none());
+    assert!(lab.answers(&lab.lab));
+    // And one that is no longer enrolled, once the one above has gone.
+    lab.has_connections(1);
+    let nobody = Box::new(WrittenPermissions::default());
+    assert_eq!(lab.door.replace(Clients::default(), nobody), 1);
+    assert!(is_closed(&mut kept));
+    lab.has_connections(0);
+}
+
+/// Over a connection: the password is asked for with each request, and the
+/// failures are of the address they come from.
+#[test]
+fn whoever_guesses_a_password_waits_at_its_address() {
+    let limits = short(|limits| limits.password_failures = 1);
+    let lab = Lab::start_at("[::]:0", limits, Box::new(NoOperations));
+    let mut clients = Clients::default();
+    let fingerprint = Enrolment::fingerprint(&lab.lab.fingerprint());
+    clients.enrol("lab", fingerprint.unwrap());
+    let hash = PasswordHash::of("that of ana").unwrap();
+    clients.add_user("lab", "ana", hash).unwrap();
+    let mut permissions = WrittenPermissions::default();
+    permissions.allow("lab", vec![Operation::Query]);
+    lab.door.replace(clients, Box::new(permissions));
+
+    let ask = |connection: &mut SslStream<TcpStream>, password: &str| {
+        let item = RequestBatchItem::new(Operation::Query, Vec::new());
+        let mut request = RequestMessage::new(Version::V2_1, vec![item]);
+        request.header.credentials = vec![Credential::UsernameAndPassword {
+            username: "ana".to_owned(),
+            password: Some(password.into()),
+        }];
+        let request = ttlv::encode(&request.encode().unwrap()).unwrap();
+        reason(&exchange(connection, &request).unwrap())
+    };
+    let refused = Some(ResultReason::AuthenticationNotSuccessful);
+    let mut proven = lab.connect(&lab.lab).unwrap();
+    assert_eq!(ask(&mut proven, "that of ana"), None);
+    let mut guesses = lab.connect(&lab.lab).unwrap();
+    // The second brings a wait of a second: the right one is not looked at.
+    for password in ["wrong", "wrong", "that of ana"] {
+        assert_eq!(ask(&mut guesses, password), refused);
+    }
+    // Not from another address, nor on the connection that had proved it.
+    let mut elsewhere = lab.connect_from("::1", &lab.lab).unwrap();
+    assert_eq!(ask(&mut elsewhere, "that of ana"), None);
+    assert_eq!(ask(&mut proven, "that of ana"), None);
 }

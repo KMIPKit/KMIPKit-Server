@@ -109,7 +109,7 @@ these that passed.
 | BL-M-11-30 | It registers a private key to encrypt with, of RSA of 1024 bits: as BL-M-7-30, with `CKA_ENCRYPT` |
 | BL-M-13-30 | It registers a DSA key of 512 bits, which the plugin does not keep (decision 0035) |
 | BL-M-14-30 | As BL-M-1-30 |
-| BL-M-15-30 | Users: it enters with the user name and password of an administrator and asks Create Credential (KMIP 3.0, section 6.1.9), of a password. The server knows a client by its certificate and takes no credentials (decision 0014) |
+| BL-M-15-30 | Users: it enters with the user name and password of an administrator and asks Create Credential (KMIP 3.0, section 6.1.9), of a password. The users of this server are written in its file, and the lab has none (decision 0062) |
 | BL-M-16-30 | Users: as BL-M-15-30, with the credential of a certificate (KMIP 3.0, section 6.1.9) |
 | BL-M-17-30 | Users: as BL-M-15-30, and Create User (KMIP 3.0, section 6.1.13) with a password |
 | BL-M-18-30 | Users: as BL-M-15-30, and Create User (KMIP 3.0, section 6.1.13) with a certificate |

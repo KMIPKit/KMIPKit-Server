@@ -6,6 +6,14 @@ Do not put production keys behind it. What `kmipkit-server lab` starts has
 test certificates and a test master key, and is not for a real key at all
 ([`docs/installation.md`](docs/installation.md)).
 
+## If the certificate of a client is stolen
+
+It is that client, for whoever has it and its key, until you deny it: the server
+asks for no list of revoked certificates (CRL) and no OCSP.
+[`docs/configuration.md`](docs/configuration.md#denied_certificates-a-stolen-certificate)
+says how, without a restart. Whoever administers the machine or the database of
+the server is not kept from anything.
+
 ## Reporting a vulnerability
 
 **Do not open a public issue.** Report it privately with GitHub's

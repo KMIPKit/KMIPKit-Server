@@ -7,10 +7,15 @@
 //! `kmipkit-server create-master-key <file>` makes a master key for the
 //! software plugin. `docs/configuration.md` describes the file.
 //!
+//! `kmipkit-server hash-password` makes the hash of a password of a user, which
+//! it reads from the standard input. While it runs, `SIGHUP` reads the file
+//! again: its clients, users and denied certificates.
+//!
 //! `kmipkit-server lab <file> <folder>` runs a laboratory: a server whose
 //! certificates and master key are test ones, made by it.
 //! `kmipkit-server health <address>` says whether a server attends there,
 //! for whatever watches it. `docs/installation.md` has both.
+//! `kmipkit-server status <socket>` says whether that server can serve.
 //! `kmipkit-server check-plugin <file>` checks the plugin of a file against
 //! the contract, through its process: `docs/plugin-author.md`.
 
@@ -31,15 +36,26 @@ use kmipkit_server_postgres::PgStore;
 
 use crate::config::Config;
 use crate::lab::Lab;
+use crate::reload::Reload;
+use crate::status::Status;
 
 mod config;
 mod lab;
+mod password;
 mod plugin;
 mod program;
+mod reload;
+mod status;
 
 /// What the server says each time it starts, whatever the level of its log.
 const NOTICE: &str = "KMIPKit-Server is NOT FOR PRODUCTION: it has had no external audit, and it \
                       must not hold keys that protect anything real.";
+
+/// What it says next: what who may come in is not checked against.
+const NOT_COVERED: &str = "It does not cover: a stolen certificate, which is the client until the \
+                           file denies it and is read again (no CRL and no OCSP is asked); and \
+                           whoever administers this machine or its database, who can use or \
+                           change what is in them.";
 
 fn main() -> ExitCode {
     // Before anything is read: every command but `health` has a secret.
@@ -48,15 +64,17 @@ fn main() -> ExitCode {
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let done = match arguments.as_slice() {
         ["run", file] => {
-            eprintln!("{NOTICE}");
-            config::load(Path::new(file)).and_then(|config| run(config, false))
+            eprintln!("{NOTICE}\n{NOT_COVERED}");
+            let file = Path::new(file);
+            config::load(file).and_then(|config| run(config, Some(file)))
         }
         ["lab", file, folder] => {
-            eprintln!("{NOTICE}");
-            eprintln!("{}", lab::NOTICE);
+            eprintln!("{NOTICE}\n{}\n{NOT_COVERED}", lab::NOTICE);
             lab(Path::new(file), Path::new(folder))
         }
         ["health", address] => health(address),
+        ["status", socket] => status::ask(socket),
+        ["hash-password"] => password::hash(),
         ["check-plugin", file, asked @ ..] => check_asked(asked)
             .and_then(|(json, endurance)| check_plugin(Path::new(file), json, endurance)),
         ["validate", file] => config::load(Path::new(file)).map(|_| println!("{file}: valid")),
@@ -65,8 +83,10 @@ fn main() -> ExitCode {
             eprintln!("usage: kmipkit-server run <configuration file>");
             eprintln!("       kmipkit-server validate <configuration file>");
             eprintln!("       kmipkit-server create-master-key <new file>");
+            eprintln!("       kmipkit-server hash-password   (reads it from the standard input)");
             eprintln!("       kmipkit-server lab <lab file> <folder>");
             eprintln!("       kmipkit-server health <address and port>");
+            eprintln!("       kmipkit-server status <status_socket of the server>");
             eprintln!("       kmipkit-server check-plugin <file with the block plugin>");
             eprintln!("           [--json <file for the report>] [--endurance <seconds>]");
             return ExitCode::from(2);
@@ -84,7 +104,7 @@ fn main() -> ExitCode {
 /// A laboratory: what is not in its folder is made, and it serves.
 fn lab(file: &Path, folder: &Path) -> Result<(), String> {
     let config = config::load_lab(file, &Lab::make(folder)?)?;
-    run(config, true)
+    run(config, None)
 }
 
 /// Whether a server attends at `address`. It says nothing to it and closes
@@ -176,14 +196,21 @@ fn log_from(level: log::LevelFilter) -> Result<(), String> {
     Ok(())
 }
 
-/// Serves until it is told to stop.
-fn run(config: Config, in_lab: bool) -> Result<(), String> {
+/// Serves until it is told to stop. `file` is what it reads again when it is
+/// told to; a lab has none, and ends with its terminal.
+fn run(config: Config, file: Option<&Path>) -> Result<(), String> {
     log_from(config.log_level)?;
+    let in_lab = file.is_none();
 
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         let registered = signal_hook::flag::register(signal, Arc::clone(&stop));
         registered.map_err(|error| format!("the stop signals cannot be caught: {error}"))?;
+    }
+    let read_again = Arc::new(AtomicBool::new(false));
+    if !in_lab {
+        signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&read_again))
+            .map_err(|error| format!("SIGHUP cannot be caught: {error}"))?;
     }
 
     // Who the plugin is, then the catalogue, then the backend: a catalogue
@@ -217,6 +244,7 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
              until it is back"
         ),
     }
+    let written = config.written();
     let core = Arc::new(Core::new(Box::new(catalogue), gate, config.core));
 
     let permissions = Box::new(config.permissions);
@@ -226,8 +254,23 @@ fn run(config: Config, in_lab: bool) -> Result<(), String> {
     if in_lab && !address.ip().is_loopback() {
         log::warn!("the lab was asked to listen beyond this machine: {address}");
     }
+    let status = config.status_socket.as_deref().map(Status::open);
+    let status = status.transpose()?;
+    let reload = Reload::default();
     log::info!("listening on {address}");
     std::thread::scope(|scope| {
+        if let Some(file) = file {
+            let (reload, core, door) = (&reload, &*core, &door);
+            let flags = (&*read_again, &*stop);
+            scope.spawn(move || reload.run((file, written), (core, door), flags));
+        }
+        if let Some(status) = &status {
+            scope.spawn(|| {
+                status.run(&stop, || {
+                    status::text(core.catalogue_attends(), &core.backend(), reload.failed())
+                });
+            });
+        }
         // The task of the journal: what an earlier run left half done is
         // settled now, and what this one leaves, every few seconds.
         scope.spawn(|| core.run(&stop));
